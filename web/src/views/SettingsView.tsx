@@ -16,11 +16,14 @@ import {
   triggerImport,
 } from '../lib/api';
 import { DataManagementView } from './DataManagementView';
+import { Lang, t, translateDashboardTitle } from '../lib/i18n';
 
 interface Props {
   bootstrap: BootstrapData;
   selectedCarId: number;
   styleTheme: string;
+  lang: Lang;
+  onChangeLang: (lang: Lang) => Promise<void>;
   onChangeStyleTheme: (style: string) => void;
   onSelectCarId: (carId: number) => void;
   onNavigateHome: () => void;
@@ -40,6 +43,8 @@ export function SettingsView({
   bootstrap,
   selectedCarId,
   styleTheme,
+  lang,
+  onChangeLang,
   onChangeStyleTheme,
   onSelectCarId,
   onNavigateHome,
@@ -208,8 +213,8 @@ export function SettingsView({
     <div>
       <nav class="breadcrumb" aria-label="breadcrumbs">
         <ul>
-          <li><a onClick={onNavigateHome}>Home</a></li>
-          <li class="is-active"><a aria-current="page">Settings</a></li>
+          <li><a onClick={onNavigateHome}>{t(lang, 'nav.home')}</a></li>
+          <li class="is-active"><a aria-current="page">{t(lang, 'nav.settings')}</a></li>
         </ul>
       </nav>
 
@@ -217,17 +222,17 @@ export function SettingsView({
         <ul>
           <li class={tab === 'general' ? 'is-active' : ''}>
             <a role="tab" aria-selected={tab === 'general'} onClick={() => setTab('general')}>
-              General &amp; Vehicle
+              {t(lang, 'set.tab_general')}
             </a>
           </li>
           <li class={tab === 'account' ? 'is-active' : ''}>
             <a role="tab" aria-selected={tab === 'account'} onClick={() => setTab('account')}>
-              Tesla Account &amp; Import
+              {t(lang, 'set.tab_auth')}
             </a>
           </li>
           <li class={tab === 'advanced' ? 'is-active' : ''}>
             <a role="tab" aria-selected={tab === 'advanced'} onClick={() => setTab('advanced')}>
-              Advanced · Data &amp; Cloud Backup
+              {t(lang, 'set.tab_advanced')}
             </a>
           </li>
         </ul>
@@ -245,21 +250,28 @@ export function SettingsView({
           {bootstrap.cars.length > 1 && (
             <div class="tabs is-centered is-boxed">
               <ul>
-                {bootstrap.cars.map((c) => (
-                  <li key={c.car.id} class={c.car.id === selectedCarId ? 'is-active' : ''}>
-                    <a onClick={() => onSelectCarId(c.car.id)}>{c.car.name || c.car.vin}</a>
-                  </li>
-                ))}
+                {[...bootstrap.cars]
+                  .sort((a, b) => Number(b.settings.enabled) - Number(a.settings.enabled) || a.car.id - b.car.id)
+                  .map((c) => (
+                    <li key={c.car.id} class={c.car.id === selectedCarId ? 'is-active' : ''}>
+                      <a onClick={() => onSelectCarId(c.car.id)}>
+                        {c.car.name || c.car.vin}
+                        {!c.settings.enabled && (
+                          <span class="is-size-7 has-text-grey ml-1">({t(lang, 'common.disabled')})</span>
+                        )}
+                      </a>
+                    </li>
+                  ))}
               </ul>
             </div>
           )}
 
           {cs && (
             <div class="box">
-              <h2 class="title is-5 mb-3">Data Collection &amp; Sleep Mode</h2>
+              <h2 class="title is-5 mb-3">{t(lang, 'set.col_sleep')}</h2>
               <div class="field is-horizontal center-vertically">
                 <div class="field-label is-normal is-paddingless">
-                  <label class="label">Enabled</label>
+                  <label class="label">{t(lang, 'set.enabled')}</label>
                 </div>
                 <div class="field-body">
                   <div class="field">
@@ -279,7 +291,7 @@ export function SettingsView({
                 <>
                   <div class="field is-horizontal center-vertically">
                     <div class="field-label is-normal">
-                      <label class="label">Time to Try Sleeping</label>
+                      <label class="label">{t(lang, 'set.sleep_try')}</label>
                     </div>
                     <div class="field-body">
                       <div class="field">
@@ -299,7 +311,7 @@ export function SettingsView({
 
                   <div class="field is-horizontal center-vertically">
                     <div class="field-label is-normal">
-                      <label class="label">Idle Time Before Trying to Sleep</label>
+                      <label class="label">{t(lang, 'set.sleep_idle')}</label>
                     </div>
                     <div class="field-body">
                       <div class="field">
@@ -323,7 +335,7 @@ export function SettingsView({
 
               <div class="field is-horizontal">
                 <div class="field-label is-normal is-paddingless">
-                  <label class="label">Requirements</label>
+                  <label class="label">{t(lang, 'set.req')}</label>
                 </div>
                 <div class="field-body">
                   <div class="field">
@@ -334,7 +346,7 @@ export function SettingsView({
                         checked={cs.req_not_unlocked}
                         onChange={(e) => saveCar({ req_not_unlocked: (e.target as HTMLInputElement).checked })}
                       />
-                      Vehicle must be locked
+                      {t(lang, 'set.req_locked')}
                     </label>
                     <label class="checkbox mr-4">
                       <input
@@ -343,7 +355,7 @@ export function SettingsView({
                         checked={cs.free_supercharging}
                         onChange={(e) => saveCar({ free_supercharging: (e.target as HTMLInputElement).checked })}
                       />
-                      Free Supercharging
+                      {t(lang, 'set.req_free_suc')}
                     </label>
                     <label class="checkbox mr-4">
                       <input
@@ -352,7 +364,7 @@ export function SettingsView({
                         checked={cs.use_streaming_api}
                         onChange={(e) => saveCar({ use_streaming_api: (e.target as HTMLInputElement).checked })}
                       />
-                      Use Streaming API
+                      {t(lang, 'set.req_stream')}
                     </label>
                     <label class="checkbox">
                       <input
@@ -361,7 +373,7 @@ export function SettingsView({
                         checked={cs.lfp_battery}
                         onChange={(e) => saveCar({ lfp_battery: (e.target as HTMLInputElement).checked })}
                       />
-                      LFP Battery
+                      {t(lang, 'set.req_lfp')}
                     </label>
                   </div>
                 </div>
@@ -369,7 +381,7 @@ export function SettingsView({
 
               <div class="field is-horizontal center-vertically">
                 <div class="field-label is-normal">
-                  <label class="label">Usable kWh (New)</label>
+                  <label class="label">{t(lang, 'set.usable_kwh')}</label>
                 </div>
                 <div class="field-body">
                   <div class="field">
@@ -378,7 +390,7 @@ export function SettingsView({
                       step="0.1"
                       class="input"
                       value={cs.usable_kwh_new ?? ''}
-                      placeholder="Auto-estimate"
+                      placeholder={t(lang, 'set.auto_est')}
                       onBlur={(e) => {
                         const raw = (e.target as HTMLInputElement).value.trim();
                         saveCar({ usable_kwh_new: raw === '' ? null : Number(raw) });
@@ -391,23 +403,35 @@ export function SettingsView({
           )}
 
           <div class="box">
-            <h2 class="title is-5 mb-3">General Settings</h2>
+            <h2 class="title is-5 mb-3">{t(lang, 'set.general')}</h2>
 
             <div class="field is-horizontal center-vertically">
               <div class="field-label is-normal">
-                <label class="label">Language &amp; Theme</label>
+                <label class="label">{t(lang, 'set.lang_theme')}</label>
               </div>
               <div class="field-body">
                 <div class="field is-grouped is-grouped-multiline">
                   <div class="control">
                     <div class="select">
                       <select
+                        aria-label={t(lang, 'set.lang_label')}
+                        value={lang}
+                        onChange={(e) => onChangeLang((e.target as HTMLSelectElement).value as Lang)}
+                      >
+                        <option value="en">Language: English</option>
+                        <option value="zh">语言：简体中文</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="control">
+                    <div class="select">
+                      <select
                         value={gs.theme_mode}
                         onChange={(e) => saveGlobal({ theme_mode: (e.target as HTMLSelectElement).value })}
                       >
-                        <option value="system">Theme: System</option>
-                        <option value="dark">Theme: Dark</option>
-                        <option value="light">Theme: Light</option>
+                        <option value="system">{t(lang, 'set.theme_sys')}</option>
+                        <option value="dark">{t(lang, 'set.theme_dark')}</option>
+                        <option value="light">{t(lang, 'set.theme_light')}</option>
                       </select>
                     </div>
                   </div>
@@ -417,10 +441,10 @@ export function SettingsView({
                         value={styleTheme}
                         onChange={(e) => onChangeStyleTheme((e.target as HTMLSelectElement).value)}
                       >
-                        <option value="default">Style: Official TeslaMate</option>
-                        <option value="midnight">Style: Tesla Midnight</option>
-                        <option value="nord">Style: Nordic Slate</option>
-                        <option value="amber">Style: Cockpit Amber</option>
+                        <option value="default">{t(lang, 'set.style_default')}</option>
+                        <option value="midnight">{t(lang, 'set.style_midnight')}</option>
+                        <option value="nord">{t(lang, 'set.style_nord')}</option>
+                        <option value="amber">{t(lang, 'set.style_amber')}</option>
                       </select>
                     </div>
                   </div>
@@ -430,7 +454,7 @@ export function SettingsView({
 
             <div class="field is-horizontal center-vertically">
               <div class="field-label is-normal">
-                <label class="label">Preferred Range</label>
+                <label class="label">{t(lang, 'set.pref_range')}</label>
               </div>
               <div class="field-body">
                 <div class="select">
@@ -440,8 +464,8 @@ export function SettingsView({
                       saveGlobal({ preferred_range: (e.target as HTMLSelectElement).value as 'ideal' | 'rated' })
                     }
                   >
-                    <option value="ideal">ideal</option>
-                    <option value="rated">rated</option>
+                    <option value="ideal">{t(lang, 'set.range_ideal')}</option>
+                    <option value="rated">{t(lang, 'set.range_rated')}</option>
                   </select>
                 </div>
               </div>
@@ -449,7 +473,7 @@ export function SettingsView({
 
             <div class="field is-horizontal center-vertically">
               <div class="field-label is-normal">
-                <label class="label">Units</label>
+                <label class="label">{t(lang, 'set.units')}</label>
               </div>
               <div class="field-body">
                 <div class="field is-grouped is-grouped-multiline">
@@ -644,9 +668,9 @@ export function SettingsView({
           <div class="box">
             <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
               <div>
-                <h2 class="title is-5 mb-1">Incremental Cloud Backup (Content-Defined Deduplication)</h2>
+                <h2 class="title is-5 mb-1">{t(lang, 'cloud.title')}</h2>
                 <p class="is-size-7 has-text-grey">
-                  FastCDC streams <code>pg_dump</code> into content-addressed SHA-256 chunks, gzip + AES-256-GCM encrypts locally, and uploads only new delta chunks to Google Cloud / Google Drive / S3 / WebDAV.
+                  {t(lang, 'cloud.desc')}
                 </p>
               </div>
               <div class="buttons mb-0">
@@ -666,7 +690,7 @@ export function SettingsView({
                     }
                   }}
                 >
-                  Test Connection
+                  {t(lang, 'cloud.test')}
                 </button>
                 <button
                   type="button"
@@ -684,7 +708,7 @@ export function SettingsView({
                     }
                   }}
                 >
-                  Run Incremental Snapshot
+                  {t(lang, 'cloud.run_now')}
                 </button>
               </div>
             </div>
@@ -707,7 +731,7 @@ export function SettingsView({
               <form onSubmit={saveCloudConfig} class="mb-4">
                 <div class="columns is-multiline">
                   <div class="column is-4">
-                    <label class="label is-small">Provider</label>
+                    <label class="label is-small">{t(lang, 'cloud.provider')}</label>
                     <div class="select is-small is-fullwidth">
                       <select
                         value={cloudForm.provider}
@@ -723,7 +747,7 @@ export function SettingsView({
                     </div>
                   </div>
                   <div class="column is-4">
-                    <label class="label is-small">Remote Prefix / Folder</label>
+                    <label class="label is-small">{t(lang, 'cloud.prefix')}</label>
                     <input
                       type="text"
                       class="input is-small"
@@ -739,7 +763,7 @@ export function SettingsView({
                         checked={!!cloudForm.encrypt}
                         onChange={(e) => setCloudForm({ ...cloudForm, encrypt: (e.target as HTMLInputElement).checked })}
                       />
-                      AES-256-GCM Client Encryption (via ENCRYPTION_KEY)
+                      {t(lang, 'cloud.encrypt')}
                     </label>
                   </div>
 
@@ -961,19 +985,19 @@ export function SettingsView({
               <table class="table is-striped is-hoverable is-fullwidth is-narrow is-size-7 tm-resp-table">
                 <thead>
                   <tr>
-                    <th>Snapshot ID</th>
-                    <th>Created</th>
-                    <th>Raw Size</th>
-                    <th>Uploaded Delta</th>
-                    <th>Dedup %</th>
-                    <th class="has-text-right">Actions</th>
+                    <th>{t(lang, 'cloud.th_id')}</th>
+                    <th>{t(lang, 'cloud.th_created')}</th>
+                    <th>{t(lang, 'cloud.th_raw')}</th>
+                    <th>{t(lang, 'cloud.th_delta')}</th>
+                    <th>{t(lang, 'cloud.th_dedup')}</th>
+                    <th class="has-text-right">{t(lang, 'cloud.th_actions')}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {cloudSnaps.length === 0 && (
                     <tr>
                       <td colSpan={6} class="has-text-centered has-text-grey py-3">
-                        No remote cloud snapshots listed yet
+                        {t(lang, 'cloud.empty')}
                       </td>
                     </tr>
                   )}
@@ -1037,9 +1061,9 @@ export function SettingsView({
           <div class="box">
             <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
               <div>
-                <h2 class="title is-5 mb-1">Generic Grafana Dashboard Engine</h2>
+                <h2 class="title is-5 mb-1">{t(lang, 'gf.engine_title')}</h2>
                 <p class="is-size-7 has-text-grey">
-                  {gfList.length} Grafana JSON definitions loaded (built-in official dashboards + synced/custom JSONs).
+                  {t(lang, 'gf.engine_sub', { n: gfList.length })}
                 </p>
               </div>
               <button
@@ -1060,7 +1084,7 @@ export function SettingsView({
                   }
                 }}
               >
-                Sync Upstream Grafana JSONs from GitHub
+                {t(lang, 'gf.sync_btn')}
               </button>
             </div>
 
@@ -1069,7 +1093,7 @@ export function SettingsView({
                 <input
                   type="text"
                   class="input is-small is-tabular"
-                  placeholder="Paste Grafana dashboard JSON here to import as custom dashboard…"
+                  placeholder={t(lang, 'gf.import_ph')}
                   value={customJson}
                   onInput={(e) => setCustomJson((e.target as HTMLInputElement).value)}
                 />
@@ -1094,7 +1118,7 @@ export function SettingsView({
                     }
                   }}
                 >
-                  Import JSON
+                  {t(lang, 'gf.import_btn')}
                 </button>
               </div>
             </div>
@@ -1102,7 +1126,7 @@ export function SettingsView({
             <div class="tags mb-0">
               {gfList.map((d) => (
                 <span key={d.uid} class={`tag ${d.source === 'builtin' ? '' : 'is-link is-light'}`}>
-                  {d.title} ({d.panel_count})
+                  {translateDashboardTitle(lang, d.title)} ({d.panel_count})
                   {d.source !== 'builtin' && (
                     <button
                       type="button"
@@ -1122,6 +1146,7 @@ export function SettingsView({
           <DataManagementView
             carId={selectedCarId}
             cars={bootstrap.cars}
+            lang={lang}
             onCarsChanged={onUpdated}
           />
         </div>

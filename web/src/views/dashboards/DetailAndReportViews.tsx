@@ -19,6 +19,7 @@ import {
 } from '../../lib/api';
 import { UPlotChart } from '../../components/UPlotChart';
 import { OsmMap, StatPanel } from '../../components/GrafanaWidgets';
+import { Lang, t } from '../../lib/i18n';
 
 function useThemeColors() {
   const readDark = () =>
@@ -65,10 +66,12 @@ function LazyEChartBlock({ option, height }: { option: any; height: number }) {
 export function DriveDetailPanel({
   driveId,
   settings,
+  lang = 'en',
   onClose,
 }: {
   driveId: number;
   settings: GlobalSettings;
+  lang?: Lang;
   onClose?: () => void;
 }) {
   const [detail, setDetail] = useState<ColumnarDriveTelemetry | null>(null);
@@ -136,17 +139,17 @@ export function DriveDetailPanel({
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
       <div class="box py-3 px-4 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-0" style={{ gap: '0.5rem' }}>
         <div>
-          <h2 class="title is-5 mb-1">Drive Details #{detail.drive_id}</h2>
+          <h2 class="title is-5 mb-1">{t(lang, 'detail.drive_title', { id: detail.drive_id })}</h2>
           <p class="is-size-7 has-text-grey">
-            {detail.ts.length.toLocaleString()} telemetry points
+            {detail.ts.length.toLocaleString()} {lang === 'zh' ? '个轨迹采样点' : 'telemetry points'}
             {detail.start_km != null && detail.end_km != null
-              ? ` · Odometer ${fmtLen(detail.start_km, uLen, 0)} → ${fmtLen(detail.end_km, uLen, 0)}`
+              ? ` · ${fmtLen(detail.start_km, uLen, 0)} → ${fmtLen(detail.end_km, uLen, 0)}`
               : ''}
           </p>
         </div>
         {onClose && (
           <button type="button" class="button is-small" onClick={onClose}>
-            ← Back to Drives
+            {t(lang, 'detail.back')}
           </button>
         )}
       </div>
@@ -269,10 +272,12 @@ export function DriveDetailPanel({
 export function ChargeDetailPanel({
   chargeId,
   settings,
+  lang = 'en',
   onClose,
 }: {
   chargeId: number;
   settings: GlobalSettings;
+  lang?: Lang;
   onClose?: () => void;
 }) {
   const [curve, setCurve] = useState<ColumnarChargeTelemetry | null>(null);
@@ -327,15 +332,15 @@ export function ChargeDetailPanel({
       <div class="box py-3 px-4 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-0" style={{ gap: '0.5rem' }}>
         <div>
           <h2 class="title is-5 mb-1">
-            Charge Details #{curve.charge_id} {curve.location ? `· ${curve.location}` : ''}
+            {t(lang, 'detail.charge_title', { id: curve.charge_id })} {curve.location ? `· ${curve.location}` : ''}
           </h2>
           <p class="is-size-7 has-text-grey">
-            {curve.ts.length} samples · Outside avg {fmtTemp(curve.outside_temp_avg, uTemp)}
+            {curve.ts.length} {lang === 'zh' ? '个采样点' : 'samples'} · {fmtTemp(curve.outside_temp_avg, uTemp)}
           </p>
         </div>
         {onClose && (
           <button type="button" class="button is-small" onClick={onClose}>
-            ← Back to Charges
+            {t(lang, 'detail.back')}
           </button>
         )}
       </div>
@@ -353,7 +358,7 @@ export function ChargeDetailPanel({
         <div class="column is-5">
           <form class="box" onSubmit={saveCost}>
             <h3 class="title is-6 mb-2">
-              Edit Charge Cost (Current: {curve.cost != null ? curve.cost.toFixed(2) : '—'})
+              {t(lang, 'detail.edit_cost')} ({curve.cost != null ? curve.cost.toFixed(2) : '—'})
             </h3>
             <div class="field has-addons mb-2">
               <div class="control">
@@ -427,7 +432,7 @@ export function ChargeDetailPanel({
   );
 }
 
-export function MonthlyReportDashboardView({ carId, settings }: { carId: number; settings: GlobalSettings }) {
+export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { carId: number; settings: GlobalSettings; lang?: Lang }) {
   const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [rep, setRep] = useState<MonthlyReport | null>(null);
   const [fp, setFp] = useState<FootprintResponse | null>(null);
@@ -444,7 +449,7 @@ export function MonthlyReportDashboardView({ carId, settings }: { carId: number;
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
       <div class="box py-2 px-4 is-flex is-justify-content-space-between is-align-items-center mb-0">
-        <span class="has-text-weight-semibold">Monthly Report &amp; GPS Footprint</span>
+        <span class="has-text-weight-semibold">{t(lang, 'report.title')}</span>
         <input
           type="month"
           class="input is-small"

@@ -412,12 +412,21 @@ export function apiUrl(path: string): string {
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(apiUrl(url), {
+  const target = apiUrl(url);
+  const opts: RequestInit = {
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
-  });
+  };
+  let res = await fetch(target, opts);
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    await new Promise((r) => setTimeout(r, 600));
+    res = await fetch(target, opts);
+  }
   if (!res.ok) {
     const txt = await res.text();
+    if (txt.trimStart().startsWith('<')) {
+      throw new Error(`HTTP ${res.status} — service temporarily unavailable, please retry`);
+    }
     throw new Error(txt || `HTTP ${res.status}`);
   }
   return res.json();

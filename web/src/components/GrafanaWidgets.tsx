@@ -3,6 +3,7 @@ import L from 'leaflet';
 import type { OverviewStateSpan, TimeRangeQuery, VehicleSummary } from '../lib/api';
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../lib/coords';
 import { addBaseTileLayer } from '../lib/tiles';
+import { Lang, t, translateVehicleState } from '../lib/i18n';
 
 /** Official TeslaMate wordmark SVG from elixir/priv/static/images/logo.svg */
 export function TmLogoSvg({ height = 16 }: { height?: number }) {
@@ -40,54 +41,54 @@ function StatusIcon({
   );
 }
 
-export function CarStatusIcons({ car }: { car: VehicleSummary }) {
+export function CarStatusIcons({ car, lang = 'en' }: { car: VehicleSummary; lang?: Lang }) {
   return (
     <div class="icons is-flex is-align-items-center" style={{ gap: '0.25rem', flexWrap: 'wrap' }}>
       {car.is_climate_on && (
         <StatusIcon
-          title={car.is_preconditioning ? 'Preconditioning' : 'Climate On'}
+          title={car.is_preconditioning ? t(lang, 'icon.preconditioning') : t(lang, 'icon.climate')}
           colorClass="has-text-info"
           path="M12 2a3 3 0 0 1 3 3c0 1.4-1 2.6-2.3 2.9l-.2 2.4l2.1-1.2a3 3 0 1 1 3 5.2c-1.2.7-2.7.4-3.6-.6l-2-1.2v2.4a3 3 0 1 1-2 0v-2.4l-2 1.2a3 3 0 1 1-3-5.2l2.1 1.2-.2-2.4A3 3 0 0 1 12 2Z"
         />
       )}
       {car.sentry_mode && (
         <StatusIcon
-          title="Sentry Mode"
+          title={t(lang, 'icon.sentry')}
           colorClass="has-text-danger"
           path="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5M12 17a5 5 0 1 1 0-10a5 5 0 0 1 0 10m0-8a3 3 0 1 0 0 6a3 3 0 0 0 0-6Z"
         />
       )}
       {car.plugged_in && (
         <StatusIcon
-          title={car.charge_port_door_open ? 'Plugged in (Charge port open)' : 'Plugged in'}
+          title={car.charge_port_door_open ? t(lang, 'icon.plugged_open') : t(lang, 'icon.plugged')}
           colorClass="has-text-success"
           path="M16 7V3h-2v4h-4V3H8v4C6.9 7 6 7.9 6 9v5.5L9.5 18v3h5v-3l3.5-3.5V9c0-1.1-.9-2-2-2Z"
         />
       )}
       {car.doors_open && (
         <StatusIcon
-          title="Doors open"
+          title={t(lang, 'icon.doors_open')}
           colorClass="has-text-warning"
           path="M19 19V5a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v14H3v2h18v-2h-2m-4-6h-2v-2h2v2Z"
         />
       )}
       {car.windows_open && (
         <StatusIcon
-          title="Windows open"
+          title={t(lang, 'icon.windows_open')}
           colorClass="has-text-warning"
           path="M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2m0 16H5v-6h14v6m0-8H5V5h14v6Z"
         />
       )}
       {(car.trunk_open || car.frunk_open) && (
         <StatusIcon
-          title={car.trunk_open ? 'Trunk open' : 'Frunk open'}
+          title={car.trunk_open ? t(lang, 'icon.trunk_open') : t(lang, 'icon.frunk_open')}
           colorClass="has-text-warning"
           path="M18.92 6.01C18.72 5.42 18.16 5 17.5 5h-11c-.66 0-1.21.42-1.42 1.01L3 12v8a1 1 0 0 0 1 1h1a1 1 0 0 0 1-1v-1h12v1a1 1 0 0 0 1 1h1a1 1 0 0 0 1-1v-8l-2.08-5.99M6.5 16a1.5 1.5 0 1 1 0-3a1.5 1.5 0 0 1 0 3m11 0a1.5 1.5 0 1 1 0-3a1.5 1.5 0 0 1 0 3M5 11l1.5-4.5h11L19 11H5Z"
         />
       )}
       {car.locked !== null && (
         <StatusIcon
-          title={car.locked ? 'Locked' : 'Unlocked'}
+          title={car.locked ? t(lang, 'icon.locked') : t(lang, 'icon.unlocked')}
           colorClass={car.locked ? '' : 'has-text-warning'}
           path={
             car.locked
@@ -98,14 +99,14 @@ export function CarStatusIcons({ car }: { car: VehicleSummary }) {
       )}
       {car.update_available && (
         <StatusIcon
-          title={`Software update available${car.update_version ? `: ${car.update_version}` : ''}`}
+          title={`${t(lang, 'icon.update')}${car.update_version ? `: ${car.update_version}` : ''}`}
           colorClass="has-text-success"
           path="M12 2a10 10 0 1 0 0 20a10 10 0 0 0 0-20m1 10h3l-4 4l-4-4h3V8h2v4Z"
         />
       )}
       {!car.healthy && (
         <StatusIcon
-          title="Health warning: logger error or stale connection"
+          title={t(lang, 'icon.unhealthy')}
           colorClass="has-text-danger"
           path="M13 13h-2V7h2m0 10h-2v-2h2M12 2L1 21h22L12 2Z"
         />
@@ -151,15 +152,17 @@ const STATE_COLORS: Record<string, string> = {
 export function StateTimelinePanel({
   title = 'States',
   spans,
+  lang = 'en',
 }: {
   title?: string;
   spans: OverviewStateSpan[];
+  lang?: Lang;
 }) {
   if (!spans.length) {
     return (
       <div class="gf-panel">
         <div class="gf-panel-title">{title}</div>
-        <div class="is-size-7 has-text-centered py-4 has-text-grey">No state spans in range</div>
+        <div class="is-size-7 has-text-centered py-4 has-text-grey">{t(lang, 'common.no_data')}</div>
       </div>
     );
   }
@@ -180,7 +183,7 @@ export function StateTimelinePanel({
                 width: `${pct}%`,
                 backgroundColor: STATE_COLORS[s.state] || '#5794f2',
               }}
-              title={`${s.state}: ${new Date(s.start_ms).toLocaleString()} → ${new Date(s.end_ms).toLocaleString()}`}
+              title={`${translateVehicleState(lang, s.state).label}: ${new Date(s.start_ms).toLocaleString()} → ${new Date(s.end_ms).toLocaleString()}`}
             />
           );
         })}
@@ -189,7 +192,7 @@ export function StateTimelinePanel({
         {Object.entries(STATE_COLORS).map(([k, col]) => (
           <span key={k} class="is-inline-flex is-align-items-center" style={{ gap: '0.3rem' }}>
             <span style={{ width: '9px', height: '9px', background: col, borderRadius: '2px', display: 'inline-block' }} />
-            <span>{k}</span>
+            <span>{translateVehicleState(lang, k).label}</span>
           </span>
         ))}
       </div>
@@ -200,18 +203,20 @@ export function StateTimelinePanel({
 export function TimeRangeBar({
   value,
   onChange,
+  lang = 'en',
 }: {
   value: TimeRangeQuery;
   onChange: (next: TimeRangeQuery) => void;
+  lang?: Lang;
 }) {
   const presets = [
-    { key: '6h', label: '6h' },
-    { key: '24h', label: '24h' },
-    { key: '7d', label: '7d' },
-    { key: '30d', label: '30d' },
-    { key: '90d', label: '90d' },
-    { key: '1y', label: '1y' },
-    { key: 'all', label: 'All' },
+    { key: '6h', label: t(lang, 'range.6h') },
+    { key: '24h', label: t(lang, 'range.24h') },
+    { key: '7d', label: t(lang, 'range.7d') },
+    { key: '30d', label: t(lang, 'range.30d') },
+    { key: '90d', label: t(lang, 'range.90d') },
+    { key: '1y', label: t(lang, 'range.1y') },
+    { key: 'all', label: t(lang, 'range.all') },
   ];
   const [fromIn, setFromIn] = useState(value.from || '');
   const [toIn, setToIn] = useState(value.to || '');
@@ -260,7 +265,7 @@ export function TimeRangeBar({
               }
             }}
           >
-            Apply
+            {t(lang, 'common.apply')}
           </button>
         </div>
       </div>

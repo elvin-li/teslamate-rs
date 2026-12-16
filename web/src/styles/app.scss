@@ -105,7 +105,13 @@ nav.navbar {
     z-index: 1060;
     max-height: 75vh;
     overflow-y: auto;
+    background-color: #ffffff;
   }
+}
+
+.tm-dash-container {
+  max-width: 1560px;
+  margin: 0 auto;
 }
 
 // Isolate Leaflet's internal z-index: 400..1000 panes inside its wrapper

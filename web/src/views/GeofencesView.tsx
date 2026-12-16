@@ -1,10 +1,12 @@
 import { useState } from 'preact/hooks';
 import { api, Geofence, VehicleSummary } from '../lib/api';
 import { OsmMap } from '../components/GrafanaWidgets';
+import { Lang, t } from '../lib/i18n';
 
 interface Props {
   geofences: Geofence[];
   summaries: Record<string, VehicleSummary>;
+  lang: Lang;
   onNavigateHome: () => void;
   onUpdated: () => Promise<void>;
 }
@@ -19,7 +21,7 @@ const EMPTY_FORM: Omit<Geofence, 'id'> = {
   billing_type: 'per_kwh',
 };
 
-export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated }: Props) {
+export function GeofencesView({ geofences, summaries, lang, onNavigateHome, onUpdated }: Props) {
   const firstSummary = Object.values(summaries)[0];
   const [editId, setEditId] = useState<number | null>(null);
   const [form, setForm] = useState<Omit<Geofence, 'id'>>(() => ({
@@ -97,16 +99,16 @@ export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated 
     <div>
       <nav class="breadcrumb" aria-label="breadcrumbs">
         <ul>
-          <li><a onClick={onNavigateHome}>Home</a></li>
-          <li class="is-active"><a aria-current="page">Geo-Fences</a></li>
+          <li><a onClick={onNavigateHome}>{t(lang, 'nav.home')}</a></li>
+          <li class="is-active"><a aria-current="page">{t(lang, 'nav.geofences')}</a></li>
         </ul>
       </nav>
 
       <div class="title-with-addon">
-        <h1 class="title is-4 mb-0">Geo-Fences</h1>
+        <h1 class="title is-4 mb-0">{t(lang, 'geo.title')}</h1>
         {editId != null && (
           <button type="button" class="button is-small is-link is-light" onClick={startNew}>
-            + Create New Geo-Fence
+            {t(lang, 'geo.new_btn')}
           </button>
         )}
       </div>
@@ -132,24 +134,24 @@ export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated 
               }
             />
             <div class="px-3 py-2 is-size-7 has-text-grey">
-              Click map to set WGS-84 coordinates (GCJ-02 clicks convert automatically).
+              {t(lang, 'geo.hint_click')}
             </div>
           </div>
 
           <form class="box" onSubmit={submitForm}>
             <h2 class="title is-6 mb-3">
-              {editId == null ? 'New Geo-Fence' : `Edit Geo-Fence #${editId}`}
+              {editId == null ? t(lang, 'geo.form_new') : t(lang, 'geo.form_edit', { id: editId })}
             </h2>
 
             <div class="field">
-              <label class="label is-small">Name</label>
+              <label class="label is-small">{t(lang, 'geo.name')}</label>
               <div class="control">
                 <input
                   type="text"
                   required
                   class="input is-small"
                   value={form.name}
-                  placeholder="Home / Work / Supercharger"
+                  placeholder={t(lang, 'geo.name_ph')}
                   onInput={(e) => setForm({ ...form, name: (e.target as HTMLInputElement).value })}
                 />
               </div>
@@ -158,7 +160,7 @@ export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated 
             <div class="columns is-mobile mb-0">
               <div class="column pb-1">
                 <div class="field">
-                  <label class="label is-small">Latitude</label>
+                  <label class="label is-small">{t(lang, 'geo.lat')}</label>
                   <input
                     type="number"
                     step="any"
@@ -171,7 +173,7 @@ export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated 
               </div>
               <div class="column pb-1">
                 <div class="field">
-                  <label class="label is-small">Longitude</label>
+                  <label class="label is-small">{t(lang, 'geo.lon')}</label>
                   <input
                     type="number"
                     step="any"
@@ -185,7 +187,7 @@ export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated 
             </div>
 
             <div class="field">
-              <label class="label is-small">Radius: {form.radius} m</label>
+              <label class="label is-small">{t(lang, 'geo.radius', { r: form.radius })}</label>
               <input
                 type="range"
                 min="25"
@@ -199,7 +201,7 @@ export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated 
 
             <div class="columns is-mobile mb-2">
               <div class="column">
-                <label class="label is-small">Billing</label>
+                <label class="label is-small">{t(lang, 'geo.billing')}</label>
                 <div class="select is-small is-fullwidth">
                   <select
                     value={form.billing_type}
@@ -210,13 +212,13 @@ export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated 
                       })
                     }
                   >
-                    <option value="per_kwh">Per kWh</option>
-                    <option value="per_minute">Per min</option>
+                    <option value="per_kwh">{t(lang, 'geo.per_kwh')}</option>
+                    <option value="per_minute">{t(lang, 'geo.per_min')}</option>
                   </select>
                 </div>
               </div>
               <div class="column">
-                <label class="label is-small">Cost / unit</label>
+                <label class="label is-small">{t(lang, 'geo.cost_unit')}</label>
                 <input
                   type="number"
                   step="any"
@@ -230,7 +232,7 @@ export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated 
                 />
               </div>
               <div class="column">
-                <label class="label is-small">Session fee</label>
+                <label class="label is-small">{t(lang, 'geo.session_fee')}</label>
                 <input
                   type="number"
                   step="any"
@@ -247,11 +249,11 @@ export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated 
 
             <div class="buttons">
               <button type="submit" disabled={busy} class={`button is-small is-link ${busy ? 'is-loading' : ''}`}>
-                {editId == null ? 'Create' : 'Save'}
+                {editId == null ? t(lang, 'geo.btn_create') : t(lang, 'geo.btn_save')}
               </button>
               {editId != null && (
                 <button type="button" class="button is-small" onClick={startNew}>
-                  Cancel
+                  {t(lang, 'common.cancel')}
                 </button>
               )}
             </div>
@@ -263,37 +265,37 @@ export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated 
             <table class="table is-striped is-hoverable is-fullwidth is-narrow is-size-7 tm-resp-table">
               <thead>
                 <tr>
-                  <th>Name</th>
-                  <th>Position</th>
-                  <th>Radius</th>
-                  <th>Cost</th>
-                  <th class="has-text-right">Actions</th>
+                  <th>{t(lang, 'geo.th_name')}</th>
+                  <th>{t(lang, 'geo.th_center')}</th>
+                  <th>{t(lang, 'geo.th_radius')}</th>
+                  <th>{t(lang, 'geo.th_billing')}</th>
+                  <th class="has-text-right">{t(lang, 'geo.th_actions')}</th>
                 </tr>
               </thead>
               <tbody>
                 {geofences.length === 0 && (
                   <tr>
                     <td colSpan={5} class="has-text-centered has-text-grey py-4">
-                      No geo-fences configured yet.
+                      {t(lang, 'geo.empty')}
                     </td>
                   </tr>
                 )}
                 {geofences.map((g) => (
                   <tr key={g.id}>
-                    <td data-label="Name"><strong>{g.name}</strong></td>
-                    <td data-label="Position" class="is-tabular">
+                    <td data-label={t(lang, 'geo.th_name')}><strong>{g.name}</strong></td>
+                    <td data-label={t(lang, 'geo.th_center')} class="is-tabular">
                       {g.latitude.toFixed(5)}, {g.longitude.toFixed(5)}
                     </td>
-                    <td data-label="Radius">{g.radius} m</td>
-                    <td data-label="Cost" class="is-tabular">
+                    <td data-label={t(lang, 'geo.th_radius')}>{g.radius} m</td>
+                    <td data-label={t(lang, 'geo.th_billing')} class="is-tabular">
                       {g.cost_per_unit != null
                         ? `${g.cost_per_unit.toFixed(3)} / ${g.billing_type === 'per_minute' ? 'min' : 'kWh'}`
                         : '—'}
                       {g.session_fee ? ` + ${g.session_fee.toFixed(2)}` : ''}
                     </td>
-                    <td data-label="Actions" class="has-text-right" style={{ whiteSpace: 'nowrap' }}>
+                    <td data-label={t(lang, 'geo.th_actions')} class="has-text-right" style={{ whiteSpace: 'nowrap' }}>
                       <button type="button" class="button is-small is-light mr-1" onClick={() => startEdit(g)}>
-                        Edit
+                        {t(lang, 'common.edit')}
                       </button>
                       <button
                         type="button"
@@ -301,7 +303,7 @@ export function GeofencesView({ geofences, summaries, onNavigateHome, onUpdated 
                         class="button is-small is-danger is-light"
                         onClick={() => removeGeofence(g)}
                       >
-                        Delete
+                        {t(lang, 'common.delete')}
                       </button>
                     </td>
                   </tr>

@@ -7,6 +7,7 @@ import {
   VehicleSummary,
 } from './lib/api';
 import { TmLogoSvg } from './components/GrafanaWidgets';
+import { Lang, normalizeLang, t, translateDashboardTitle } from './lib/i18n';
 import { HomeView } from './views/HomeView';
 import { GeofencesView } from './views/GeofencesView';
 import { SettingsView } from './views/SettingsView';
@@ -28,7 +29,7 @@ export function App() {
   const [dashUid, setDashUid] = useState<string>('kOuP_Fggz');
   const [dashList, setDashList] = useState<GrafanaDashboardListItem[]>([]);
   const [boot, setBoot] = useState<BootstrapData | null>(null);
-  const [carId, setCarId] = useState<number>(1);
+  const [carId, setCarId] = useState<number | null>(null);
   const [summaries, setSummaries] = useState<Record<string, VehicleSummary>>({});
   const [wsConnected, setWsConnected] = useState(false);
   const [burgerOpen, setBurgerOpen] = useState(false);
@@ -36,8 +37,37 @@ export function App() {
   const [styleTheme, setStyleTheme] = useState<string>(
     () => (typeof localStorage !== 'undefined' && localStorage.getItem('tm-theme-style')) || 'default'
   );
+  const [langOverride, setLangOverride] = useState<Lang | null>(() => {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem('tm-lang');
+      if (saved === 'zh' || saved === 'en') return saved;
+    }
+    return null;
+  });
   const dropdownRef = useRef<HTMLDivElement>(null);
   const dashMenuRef = useRef<HTMLDivElement>(null);
+
+  const lang: Lang = langOverride ?? normalizeLang(boot?.settings.language);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    try {
+      localStorage.setItem('tm-lang', lang);
+    } catch {
+      // ignore
+    }
+  }, [lang]);
+
+  async function toggleLanguage(nextLang?: Lang) {
+    const target: Lang = nextLang ?? (lang === 'zh' ? 'en' : 'zh');
+    setLangOverride(target);
+    try {
+      await api.updateSettings({ language: target });
+      await refreshBootstrap();
+    } catch {
+      // keep optimistic UI language
+    }
+  }
 
   async function refreshBootstrap() {
     const [data, list] = await Promise.all([
@@ -50,7 +80,9 @@ export function App() {
     if (data.cars.length > 0) {
       const preferred =
         data.cars.find((c) => c.settings.enabled)?.car.id ?? data.cars[0].car.id;
-      setCarId((prev) => (data.cars.some((c) => c.car.id === prev) ? prev : preferred));
+      setCarId((prev) =>
+        prev != null && data.cars.some((c) => c.car.id === prev) ? prev : preferred
+      );
     }
   }
 
@@ -91,7 +123,13 @@ export function App() {
     if (mode === 'system' && typeof window !== 'undefined') {
       const mq = window.matchMedia('(prefers-color-scheme: light)');
       mq.addEventListener('change', apply);
-      return () => mq.removeEventListener('change', apply);
+      const activeCarId =
+    carId ??
+    boot?.cars.find((c) => c.settings.enabled)?.car.id ??
+    boot?.cars[0]?.car.id ??
+    1;
+
+  return () => mq.removeEventListener('change', apply);
     }
   }, [boot?.settings.theme_mode, styleTheme]);
 
@@ -115,7 +153,13 @@ export function App() {
     }
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey);
-    return () => {
+    const activeCarId =
+    carId ??
+    boot?.cars.find((c) => c.settings.enabled)?.car.id ??
+    boot?.cars[0]?.car.id ??
+    1;
+
+  return () => {
       document.removeEventListener('mousedown', onDocClick);
       document.removeEventListener('keydown', onKey);
     };
@@ -174,6 +218,12 @@ export function App() {
   // Match upstream: show primary dashboards in main navbar dropdown (internal kept in dashboard switcher)
   const navDashboards = dashList.filter((d) => d.folder !== 'Internal');
 
+  const activeCarId =
+    carId ??
+    boot?.cars.find((c) => c.settings.enabled)?.car.id ??
+    boot?.cars[0]?.car.id ??
+    1;
+
   return (
     <>
       <nav class="navbar is-dark" role="navigation" aria-label="main navigation">
@@ -190,7 +240,7 @@ export function App() {
               <TmLogoSvg height={16} />
               <span
                 class={`ws-dot ${wsConnected ? 'is-online' : 'is-offline'}`}
-                title={wsConnected ? 'Live WebSocket Connected' : 'WebSocket Reconnecting'}
+                title={wsConnected ? t(lang, 'nav.ws_connected') : t(lang, 'nav.ws_reconnecting')}
               />
             </a>
 
@@ -218,7 +268,7 @@ export function App() {
                   aria-expanded={dashOpen}
                   onClick={() => setDashOpen((v) => !v)}
                 >
-                  <span>Dashboards ▾</span>
+                  <span>{t(lang, 'nav.dashboards')} ▾</span>
                 </a>
                 <div ref={dashMenuRef} class="navbar-dropdown is-boxed">
                   {navDashboards.map((d) => (
@@ -227,7 +277,7 @@ export function App() {
                       class={`navbar-item ${section === 'dashboards' && dashUid === d.uid ? 'is-active' : ''}`}
                       onClick={() => openDashboard(d.uid)}
                     >
-                      {d.title}
+                      {translateDashboardTitle(lang, d.title)}
                     </a>
                   ))}
                   <hr class="navbar-divider" />
@@ -235,7 +285,7 @@ export function App() {
                     class={`navbar-item ${section === 'dashboards' && dashUid === 'monthly-report' ? 'is-active' : ''}`}
                     onClick={() => openDashboard('monthly-report')}
                   >
-                    Monthly Report
+                    {t(lang, 'nav.monthly_report')}
                   </a>
                 </div>
               </div>
@@ -248,7 +298,7 @@ export function App() {
                   setBurgerOpen(false);
                 }}
               >
-                Geo-Fences
+                {t(lang, 'nav.geofences')}
               </a>
 
               <a
@@ -259,7 +309,15 @@ export function App() {
                   setBurgerOpen(false);
                 }}
               >
-                Settings
+                {t(lang, 'nav.settings')}
+              </a>
+
+              <a
+                class="navbar-item mr-2 is-size-7"
+                title={t(lang, 'nav.lang_title')}
+                onClick={() => toggleLanguage()}
+              >
+                {t(lang, 'nav.lang_toggle')}
               </a>
             </div>
           </div>
@@ -267,11 +325,12 @@ export function App() {
       </nav>
 
       <main role="main" class="section">
-        <div class="container">
+        <div class={section === 'dashboards' ? 'container is-fluid tm-dash-container' : 'container'}>
           {section === 'home' && (
             <HomeView
               bootstrap={boot}
               summaries={summaries}
+              lang={lang}
               onRefreshBootstrap={refreshBootstrap}
               onOpenDashboard={openDashboard}
             />
@@ -281,9 +340,10 @@ export function App() {
             <DashboardsHost
               uid={dashUid}
               dashboards={dashList}
-              carId={carId}
+              carId={activeCarId}
               cars={boot.cars}
               settings={boot.settings}
+              lang={lang}
               onNavigateHome={() => setSection('home')}
               onSelectDashboard={(u) => setDashUid(u)}
               onSelectCarId={(cid) => setCarId(cid)}
@@ -294,6 +354,7 @@ export function App() {
             <GeofencesView
               geofences={boot.geofences}
               summaries={summaries}
+              lang={lang}
               onNavigateHome={() => setSection('home')}
               onUpdated={refreshBootstrap}
             />
@@ -302,8 +363,10 @@ export function App() {
           {section === 'settings' && (
             <SettingsView
               bootstrap={boot}
-              selectedCarId={carId}
+              selectedCarId={activeCarId}
               styleTheme={styleTheme}
+              lang={lang}
+              onChangeLang={toggleLanguage}
               onChangeStyleTheme={setStyleTheme}
               onSelectCarId={(cid) => setCarId(cid)}
               onNavigateHome={() => setSection('home')}
@@ -315,7 +378,7 @@ export function App() {
 
       <footer class="footer">
         <div class="content has-text-centered is-size-7">
-          TeslaMate-RS · Native PostgreSQL &amp; Grafana Engine
+          {t(lang, 'footer.tagline')}
         </div>
       </footer>
     </>

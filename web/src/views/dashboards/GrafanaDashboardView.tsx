@@ -6,15 +6,19 @@ import {
   NormalizedDashboard,
   TimeRangeQuery,
 } from '../../lib/api';
+import { Lang, t, translateGrafanaLabel } from '../../lib/i18n';
 import { GrafanaPanelRenderer } from '../../components/GrafanaPanelRenderer';
 
 interface Props {
   uid: string;
   carId: number;
+  carName: string;
   settings: GlobalSettings;
   timeRange: TimeRangeQuery;
+  lang: Lang;
   onOpenDrive: (id: number) => void;
   onOpenCharge: (id: number) => void;
+  onOpenDashboard: (uid: string) => void;
 }
 
 function resolveRangeMs(tr: TimeRangeQuery, defaultFrom: string): { from_ms?: number; to_ms?: number } {
@@ -42,10 +46,13 @@ function resolveRangeMs(tr: TimeRangeQuery, defaultFrom: string): { from_ms?: nu
 export function GrafanaDashboardView({
   uid,
   carId,
+  carName,
   settings,
   timeRange,
+  lang,
   onOpenDrive,
   onOpenCharge,
+  onOpenDashboard,
 }: Props) {
   const [dash, setDash] = useState<NormalizedDashboard | null>(null);
   const [vars, setVars] = useState<Record<string, string>>({});
@@ -98,7 +105,10 @@ export function GrafanaDashboardView({
     grafanaApi
       .query(uid, { from_ms, to_ms, vars: mergedVars })
       .then((r) => {
-        if (alive) setQres(r);
+        if (alive) {
+          setErr(null);
+          setQres(r);
+        }
       })
       .catch((e) => alive && setErr(String(e)));
     return () => {
@@ -107,7 +117,7 @@ export function GrafanaDashboardView({
   }, [dash, uid, carId, timeRange.range, timeRange.from, timeRange.to, JSON.stringify(vars)]);
 
   if (loading && !dash) {
-    return <div class="box has-text-centered py-6 is-size-7 has-text-grey">Loading {uid}…</div>;
+    return <div class="box has-text-centered py-6 is-size-7 has-text-grey">{t(lang, 'common.loading')}</div>;
   }
   if (err && !dash) {
     return <div class="notification is-danger is-light">{err}</div>;
@@ -126,56 +136,80 @@ export function GrafanaDashboardView({
       {(visibleTemplateVars.length > 0 || qres) && (
         <div class="box py-2 px-3 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem', marginBottom: 0 }}>
           <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.65rem' }}>
-            {visibleTemplateVars.map((tv) => (
-              <div key={tv.name} class="field is-grouped is-align-items-center mb-0">
-                <label class="label is-small mb-0 mr-1">{tv.label || tv.name}:</label>
-                {tv.options.length > 0 ? (
-                  <div class="select is-small">
-                    <select
+            {visibleTemplateVars.map((tv) => {
+              const lbl = translateGrafanaLabel(lang, tv.label || tv.name);
+              const useSelect = tv.kind !== 'textbox' && tv.options.length > 0;
+              const allOptVal = tv.all_value ?? '$__all';
+              const joinedAll = tv.options.map((o) => o.value).join(',');
+              const rawCur =
+                vars[tv.name] ??
+                tv.current ??
+                (tv.include_all ? allOptVal : tv.options[0]?.value ?? '');
+              const curVal =
+                tv.include_all &&
+                !tv.options.some((o) => o.value === rawCur) &&
+                (rawCur === '$__all' || rawCur === tv.all_value || (joinedAll && rawCur === joinedAll))
+                  ? allOptVal
+                  : rawCur;
+              return (
+                <div key={tv.name} class="field is-grouped is-align-items-center mb-0">
+                  <label class="label is-small mb-0 mr-1">{lbl}:</label>
+                  {useSelect ? (
+                    <div class="select is-small">
+                      <select
+                        value={curVal}
+                        onChange={(e) =>
+                          setVars((prev) => ({
+                            ...prev,
+                            [tv.name]: (e.target as HTMLSelectElement).value,
+                          }))
+                        }
+                      >
+                        {tv.include_all && (
+                          <option value={allOptVal}>{t(lang, 'common.all')}</option>
+                        )}
+                        {tv.options.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.text}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : (
+                    <input
+                      type="text"
+                      class="input is-small"
+                      style={{ width: '120px' }}
                       value={vars[tv.name] ?? tv.current ?? ''}
-                      onChange={(e) =>
+                      onBlur={(e) =>
                         setVars((prev) => ({
                           ...prev,
-                          [tv.name]: (e.target as HTMLSelectElement).value,
+                          [tv.name]: (e.target as HTMLInputElement).value,
                         }))
                       }
-                    >
-                      {tv.include_all && (
-                        <option value={tv.all_value ?? '$__all'}>All</option>
-                      )}
-                      {tv.options.map((o) => (
-                        <option key={o.value} value={o.value}>
-                          {o.text}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                ) : (
-                  <input
-                    type="text"
-                    class="input is-small"
-                    style={{ width: '120px' }}
-                    value={vars[tv.name] ?? tv.current ?? ''}
-                    onBlur={(e) =>
-                      setVars((prev) => ({
-                        ...prev,
-                        [tv.name]: (e.target as HTMLInputElement).value,
-                      }))
-                    }
-                  />
-                )}
-              </div>
-            ))}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          setVars((prev) => ({
+                            ...prev,
+                            [tv.name]: (e.target as HTMLInputElement).value,
+                          }));
+                        }
+                      }}
+                    />
+                  )}
+                </div>
+              );
+            })}
           </div>
 
           <div class="is-size-7 has-text-grey is-tabular">
             {qres ? (
               <span>
-                {dash.panels.length} panels · {qres.elapsed_ms} ms
-                {qres.cached ? ' · cached' : ''}
+                {dash.panels.length} {t(lang, 'common.panels')} · {qres.elapsed_ms} ms
+                {qres.cached ? ` · ${t(lang, 'common.cached')}` : ''}
               </span>
             ) : (
-              <span>Querying panels…</span>
+              <span>{t(lang, 'common.querying')}</span>
             )}
           </div>
         </div>
@@ -188,7 +222,12 @@ export function GrafanaDashboardView({
           if (p.panel_type === 'row') {
             const isCollapsed = collapsedRows[p.id] ?? p.collapsed;
             currentRowCollapsed = isCollapsed;
-            const rowTitle = p.title.replace(/\$car_id/g, `#${carId}`);
+            const rawRow = (p.title || '').trim();
+            // Hide redundant default '$car_id' row header unless it is collapsed or has a real section title
+            if (!isCollapsed && (rawRow === '' || rawRow === '$car_id' || rawRow === '${car_id}')) {
+              return null;
+            }
+            const rowTitle = translateGrafanaLabel(lang, rawRow.replace(/\$\{?car_id\}?/g, carName));
             return (
               <button
                 key={`row-${p.id}`}
@@ -198,8 +237,8 @@ export function GrafanaDashboardView({
                   setCollapsedRows((prev) => ({ ...prev, [p.id]: !isCollapsed }))
                 }
               >
-                <span>{isCollapsed ? '▸' : '▾'} {rowTitle || 'Section'}</span>
-                <span class="is-size-7 has-text-grey">{isCollapsed ? 'Collapsed' : ''}</span>
+                <span>{isCollapsed ? '▸' : '▾'} {rowTitle || carName || t(lang, 'common.section')}</span>
+                <span class="is-size-7 has-text-grey">{isCollapsed ? t(lang, 'common.collapsed') : ''}</span>
               </button>
             );
           }
@@ -216,8 +255,10 @@ export function GrafanaDashboardView({
               settings={settings}
               vars={qres?.resolved_vars || vars}
               dashUid={uid}
+              lang={lang}
               onOpenDrive={onOpenDrive}
               onOpenCharge={onOpenCharge}
+              onOpenDashboard={onOpenDashboard}
             />
           );
         })}

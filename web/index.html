@@ -9,6 +9,8 @@
         try {
           var mode = localStorage.getItem('tm-theme-mode') || 'system';
           var style = localStorage.getItem('tm-theme-style') || 'default';
+          var lang = localStorage.getItem('tm-lang');
+          if (lang) document.documentElement.lang = lang;
           var resolved =
             mode === 'light' || mode === 'dark'
               ? mode

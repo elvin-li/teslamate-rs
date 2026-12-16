@@ -6,10 +6,12 @@ import {
   dataApi,
   MaintenanceReport,
 } from '../lib/api';
+import { Lang, t } from '../lib/i18n';
 
 interface Props {
   carId: number;
   cars: CarInfo[];
+  lang?: Lang;
   onCarsChanged?: () => void;
 }
 
@@ -27,7 +29,7 @@ function fmtUnix(sec: number): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-export function DataManagementView({ carId, cars, onCarsChanged }: Props) {
+export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: Props) {
   const [backups, setBackups] = useState<BackupsStatusResponse | null>(null);
   const [report, setReport] = useState<MaintenanceReport | null>(null);
   const [verifyMap, setVerifyMap] = useState<Record<string, BackupVerifyResult>>({});
@@ -144,14 +146,14 @@ export function DataManagementView({ carId, cars, onCarsChanged }: Props) {
         <div class="box">
           <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
             <div>
-              <h3 class="title is-6 mb-1">PostgreSQL Health &amp; Table Sizes</h3>
+              <h3 class="title is-6 mb-1">{t(lang, 'dm.health_title')}</h3>
               <p class="is-size-7 has-text-grey">
-                Total DB: {fmtBytes(report.health.database_bytes)} · Orphan drives: {report.health.orphan_drives_count} · Orphan charges:{' '}
-                {report.health.orphan_charges_count} · Ghost short drives: {report.health.short_drives_count}
+                DB: {fmtBytes(report.health.database_bytes)} · {lang === 'zh' ? '孤立行程' : 'Orphan drives'}: {report.health.orphan_drives_count} · {lang === 'zh' ? '孤立充电' : 'Orphan charges'}:{' '}
+                {report.health.orphan_charges_count} · {lang === 'zh' ? '短幽灵行程' : 'Ghost short drives'}: {report.health.short_drives_count}
               </p>
             </div>
             <button type="button" onClick={refreshAll} class="button is-small">
-              Refresh Checkup
+              {t(lang, 'dm.refresh')}
             </button>
           </div>
           <div class="columns is-multiline is-mobile">
@@ -173,12 +175,12 @@ export function DataManagementView({ carId, cars, onCarsChanged }: Props) {
       <div class="box">
         <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
           <div>
-            <h3 class="title is-6 mb-1">Local Snapshot Archives (Manual / On-Demand)</h3>
+            <h3 class="title is-6 mb-1">{t(lang, 'dm.local_title')}</h3>
             <p class="is-size-7 has-text-grey">
               {backups?.enabled
-                ? `Dir: ${backups.backup_dir} · Auto-schedule: ${
-                    backups.schedule_hours > 0 ? `Every ${backups.schedule_hours}h` : 'Disabled (manual only)'
-                  } · Keep last ${backups.retention_count}`
+                ? `Dir: ${backups.backup_dir} · ${
+                    backups.schedule_hours > 0 ? `${backups.schedule_hours}h` : lang === 'zh' ? '仅手动' : 'Manual only'
+                  } · Keep ${backups.retention_count}`
                 : 'BACKUP_DIR not configured'}
             </p>
           </div>
@@ -188,7 +190,7 @@ export function DataManagementView({ carId, cars, onCarsChanged }: Props) {
             onClick={handleCreateBackup}
             class={`button is-small is-success ${backups?.running ? 'is-loading' : ''}`}
           >
-            Create Local Snapshot
+            {t(lang, 'dm.run_local')}
           </button>
         </div>
 

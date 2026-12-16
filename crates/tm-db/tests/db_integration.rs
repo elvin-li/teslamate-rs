@@ -1237,6 +1237,7 @@ async fn dashboards_all_endpoints_execute_cleanly() {
         "../../dashboards_builtin/timeline.json",
         "../../dashboards_builtin/database-info.json",
         "../../dashboards_builtin/efficiency.json",
+        "../../dashboards_builtin/visited.json",
     ] {
         let json_str = std::fs::read_to_string(file).expect(file);
         let raw: serde_json::Value = serde_json::from_str(&json_str).unwrap();
@@ -1254,6 +1255,13 @@ async fn dashboards_all_endpoints_execute_cleanly() {
             .await
             .unwrap();
         assert!(!resp.panels.is_empty(), "{file} returned 0 panels");
+        if uid == "RG_DxSmgk" {
+            for shared_pid in ["11", "12"] {
+                let sp = resp.panels.get(shared_pid).expect("visited shared panel present");
+                assert_eq!(sp.shared_from_panel_id, Some(1));
+                assert!(!sp.frames.is_empty(), "visited panel {shared_pid} missing frames");
+            }
+        }
         for (pid, pres) in &resp.panels {
             assert!(
                 pres.error.is_none(),

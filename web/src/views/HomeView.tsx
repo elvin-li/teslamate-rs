@@ -10,10 +10,12 @@ import {
   VehicleSummary,
 } from '../lib/api';
 import { CarStatusIcons, OsmMap } from '../components/GrafanaWidgets';
+import { Lang, t, translateVehicleState } from '../lib/i18n';
 
 interface Props {
   bootstrap: BootstrapData;
   summaries: Record<string, VehicleSummary>;
+  lang: Lang;
   onRefreshBootstrap: () => Promise<void>;
   onOpenDashboard: (uid: string, carId: number) => void;
 }
@@ -59,6 +61,7 @@ function stateText(state: string): { label: string; cls: string } {
 export function HomeView({
   bootstrap,
   summaries,
+  lang,
   onRefreshBootstrap,
   onOpenDashboard,
 }: Props) {
@@ -67,14 +70,16 @@ export function HomeView({
   const [incompleteMap, setIncompleteMap] = useState<Record<number, IncompleteResponse>>({});
   const [err, setErr] = useState<string | null>(null);
 
+  const activeCars = cars.filter((c) => c.settings.enabled);
+
   useEffect(() => {
-    cars.forEach((c) => {
+    activeCars.forEach((c) => {
       dashboardsApi
         .incomplete(c.car.id)
         .then((res) => setIncompleteMap((prev) => ({ ...prev, [c.car.id]: res })))
         .catch(() => {});
     });
-  }, [cars.map((c) => c.car.id).join(',')]);
+  }, [activeCars.map((c) => c.car.id).join(',')]);
 
   async function doSleep(carId: number) {
     setBusyCar(carId);
@@ -105,8 +110,17 @@ export function HomeView({
   if (cars.length === 0) {
     return (
       <div class="box has-text-centered py-6">
-        <p class="title is-5">No Vehicles Found</p>
-        <p class="subtitle is-6">Sign in with your Tesla API tokens in Settings to start logging vehicles.</p>
+        <p class="title is-5">{t(lang, 'home.no_cars')}</p>
+        <p class="subtitle is-6">{t(lang, 'home.no_cars_sub')}</p>
+      </div>
+    );
+  }
+
+  if (activeCars.length === 0) {
+    return (
+      <div class="box has-text-centered py-6">
+        <p class="title is-5">{t(lang, 'home.all_disabled')}</p>
+        <p class="subtitle is-6">{t(lang, 'home.all_disabled_sub')}</p>
       </div>
     );
   }
@@ -115,13 +129,13 @@ export function HomeView({
     <div>
       {err && <div class="notification is-danger is-light">{err}</div>}
 
-      {cars.some((c) => {
+      {activeCars.some((c) => {
         const inc = incompleteMap[c.car.id];
         return inc && (inc.drives.length > 0 || inc.charges.length > 0);
       }) && (
         <div class="notification is-warning is-light is-size-7 mb-4">
-          <strong>Incomplete Data Detected: </strong>
-          {cars.map((c) => {
+          <strong>{t(lang, 'home.incomplete_title')}</strong>
+          {activeCars.map((c) => {
             const inc = incompleteMap[c.car.id];
             if (!inc || (inc.drives.length === 0 && inc.charges.length === 0)) return null;
             return (
@@ -129,29 +143,29 @@ export function HomeView({
                 {c.car.name || c.car.vin}:{' '}
                 {inc.drives.length > 0 && (
                   <a onClick={() => onOpenDashboard('Y8upc6ZRk', c.car.id)}>
-                    {inc.drives.length} drive(s)
+                    {t(lang, 'home.incomplete_drives', { n: inc.drives.length })}
                   </a>
                 )}{' '}
                 {inc.charges.length > 0 && (
-                  <a onClick={() => onOpenDashboard('bh1_X5fWz', c.car.id)}>
-                    {inc.charges.length} charge(s)
+                  <a onClick={() => onOpenDashboard('TSmNYvRRk', c.car.id)}>
+                    {t(lang, 'home.incomplete_charges', { n: inc.charges.length })}
                   </a>
                 )}
               </span>
             );
           })}
-          <span class="is-pulled-right">Repair in Settings → Advanced</span>
+          <span class="is-pulled-right">{t(lang, 'home.incomplete_hint')}</span>
         </div>
       )}
 
-      {cars.map((info) => {
+      {activeCars.map((info) => {
         const id = info.car.id;
         const summary = summaries[String(id)];
         const carName =
           summary?.display_name ||
           info.car.name ||
           `Model ${info.car.model || ''} (${info.car.vin.slice(-6)})`;
-        const st = stateText(summary?.state || 'offline');
+        const st = translateVehicleState(lang, summary?.state || 'offline');
 
         const rawRangeKm =
           settings.preferred_range === 'rated'
@@ -192,7 +206,7 @@ export function HomeView({
                   class="is-flex is-align-items-center is-justify-content-center is-size-7 has-text-grey"
                   style={{ height: '100%', minHeight: '220px' }}
                 >
-                  Waiting for GPS position…
+                  {t(lang, 'home.waiting_gps')}
                 </div>
               )}
             </div>
@@ -208,25 +222,25 @@ export function HomeView({
                     <span title={info.car.trim_badging || undefined}>
                       {info.car.marketing_name || info.car.trim_badging || ''}
                     </span>
-                    {!info.settings.enabled && ' · (Logging disabled)'}
+                    {!info.settings.enabled && t(lang, 'home.logging_disabled')}
                   </p>
                 </div>
-                {summary && <CarStatusIcons car={summary} />}
+                {summary && <CarStatusIcons car={summary} lang={lang} />}
               </div>
 
               <div class="content">
                 {!summary ? (
-                  <p class="is-size-7 has-text-grey">Connecting telemetry…</p>
+                  <p class="is-size-7 has-text-grey">{t(lang, 'home.connecting')}</p>
                 ) : (
                   <table class="table is-narrow is-fullwidth mb-3">
                     <tbody>
                       <tr>
-                        <th>Status</th>
+                        <th>{t(lang, 'home.status')}</th>
                         <td>
                           <span class={`has-text-weight-semibold ${st.cls}`}>{st.label}</span>
                           {summary.since_unix_ms > 0 && (
                             <span class="ml-2 is-size-7 has-text-grey">
-                              for {fmtStateDuration(summary.since_unix_ms)}
+                              {t(lang, 'home.for_duration')} {fmtStateDuration(summary.since_unix_ms)}
                             </span>
                           )}
                           {summary.state === 'driving' && summary.speed != null && (
@@ -239,13 +253,13 @@ export function HomeView({
                       </tr>
 
                       <tr>
-                        <th>Range ({settings.preferred_range})</th>
+                        <th>{t(lang, 'home.range', { kind: settings.preferred_range })}</th>
                         <td class="is-tabular">
                           <span
                             class="has-tooltip-top"
                             data-tooltip={
                               projected100Km != null
-                                ? `≈ ${fmtLen(projected100Km, settings.unit_of_length, 0)} at 100%`
+                                ? `≈ ${fmtLen(projected100Km, settings.unit_of_length, 0)} ${t(lang, 'home.at_100')}`
                                 : undefined
                             }
                           >
@@ -253,7 +267,7 @@ export function HomeView({
                           </span>
                           {projected100Km != null && (
                             <span class="ml-2 is-size-7 has-text-grey">
-                              (≈ {fmtLen(projected100Km, settings.unit_of_length, 0)} at 100%)
+                              (≈ {fmtLen(projected100Km, settings.unit_of_length, 0)} {t(lang, 'home.at_100')})
                             </span>
                           )}
                         </td>
@@ -261,20 +275,20 @@ export function HomeView({
 
                       {summary.est_battery_range_km != null && (
                         <tr>
-                          <th>Estimated Range</th>
+                          <th>{t(lang, 'home.est_range')}</th>
                           <td class="is-tabular">{fmtLen(summary.est_battery_range_km, settings.unit_of_length, 0)}</td>
                         </tr>
                       )}
 
                       <tr>
-                        <th>State of Charge</th>
+                        <th>{t(lang, 'home.soc')}</th>
                         <td>
                           <div class="is-flex is-align-items-center" style={{ gap: '0.5rem' }}>
                             <strong class="is-tabular">{soc != null ? `${soc}%` : '—'}</strong>
                             {summary.usable_battery_level != null &&
                               summary.usable_battery_level !== soc && (
                                 <span class="is-size-7 has-text-grey">
-                                  ({summary.usable_battery_level}% usable)
+                                  ({summary.usable_battery_level}% {t(lang, 'home.usable')})
                                 </span>
                               )}
                             {soc != null && (
@@ -291,7 +305,7 @@ export function HomeView({
 
                       {(summary.charging_state === 'Charging' || summary.plugged_in) && (
                         <tr>
-                          <th>Charging</th>
+                          <th>{t(lang, 'home.charging')}</th>
                           <td class="is-size-7 is-tabular">
                             <div>
                               {summary.charger_power != null ? `${summary.charger_power} kW` : '—'}
@@ -302,10 +316,10 @@ export function HomeView({
                                 : ''}
                             </div>
                             <div class="has-text-grey">
-                              Added: {summary.charge_energy_added != null ? `${summary.charge_energy_added.toFixed(2)} kWh` : '—'}
-                              {summary.charge_limit_soc != null ? ` · Limit: ${summary.charge_limit_soc}%` : ''}
+                              {t(lang, 'home.added')}: {summary.charge_energy_added != null ? `${summary.charge_energy_added.toFixed(2)} kWh` : '—'}
+                              {summary.charge_limit_soc != null ? ` · ${t(lang, 'home.limit')}: ${summary.charge_limit_soc}%` : ''}
                               {summary.time_to_full_charge != null && summary.time_to_full_charge > 0
-                                ? ` · Remaining: ${fmtDurationHours(summary.time_to_full_charge)}`
+                                ? ` · ${t(lang, 'home.remaining')}: ${fmtDurationHours(summary.time_to_full_charge)}`
                                 : ''}
                             </div>
                           </td>
@@ -314,28 +328,28 @@ export function HomeView({
 
                       {summary.outside_temp != null && (
                         <tr>
-                          <th>Outside Temperature</th>
+                          <th>{t(lang, 'home.outside_temp')}</th>
                           <td class="is-tabular">{fmtTemp(summary.outside_temp, settings.unit_of_temperature)}</td>
                         </tr>
                       )}
 
                       {summary.inside_temp != null && (
                         <tr>
-                          <th>Inside Temperature</th>
+                          <th>{t(lang, 'home.inside_temp')}</th>
                           <td class="is-tabular">{fmtTemp(summary.inside_temp, settings.unit_of_temperature)}</td>
                         </tr>
                       )}
 
                       {summary.odometer != null && (
                         <tr>
-                          <th>Mileage</th>
+                          <th>{t(lang, 'home.mileage')}</th>
                           <td class="is-tabular">{fmtLen(summary.odometer, settings.unit_of_length, 0)}</td>
                         </tr>
                       )}
 
                       {hasTpms && (
                         <tr>
-                          <th>Tire Pressure</th>
+                          <th>{t(lang, 'home.tire_pressure')}</th>
                           <td class="is-tabular is-size-7">
                             FL {fmtPress(summary.tpms_pressure_fl, settings.unit_of_pressure)} · FR{' '}
                             {fmtPress(summary.tpms_pressure_fr, settings.unit_of_pressure)} · RL{' '}
@@ -347,7 +361,7 @@ export function HomeView({
 
                       {(summary.geofence || summary.latitude != null) && (
                         <tr>
-                          <th>Location</th>
+                          <th>{t(lang, 'home.location')}</th>
                           <td class="is-size-7">
                             {summary.geofence ? (
                               <span>{summary.geofence}</span>
@@ -365,7 +379,7 @@ export function HomeView({
 
                       {summary.version && (
                         <tr>
-                          <th>Version</th>
+                          <th>{t(lang, 'home.version')}</th>
                           <td class="is-size-7">
                             <a
                               href={`https://www.notateslaapp.com/software-updates/version/${encodeURIComponent(
@@ -378,7 +392,7 @@ export function HomeView({
                             </a>
                             {summary.update_available && summary.update_version && (
                               <span class="tag is-success is-light ml-2">
-                                Update: {summary.update_version}
+                                {t(lang, 'home.update')}: {summary.update_version}
                               </span>
                             )}
                           </td>
@@ -391,16 +405,16 @@ export function HomeView({
                 <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.4rem' }}>
                   <div class="buttons are-small mb-0">
                     <button type="button" class="button mb-0" onClick={() => onOpenDashboard('kOuP_Fggz', id)}>
-                      Overview
+                      {t(lang, 'home.btn_overview')}
                     </button>
                     <button type="button" class="button mb-0" onClick={() => onOpenDashboard('Y8upc6ZRk', id)}>
-                      Drives
+                      {t(lang, 'home.btn_drives')}
                     </button>
-                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('bh1_X5fWz', id)}>
-                      Charges
+                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('TSmNYvRRk', id)}>
+                      {t(lang, 'home.btn_charges')}
                     </button>
-                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('808c6f2f-d890-4a45-aa4c-d2556b07c702', id)}>
-                      Battery Health
+                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('jchmRiqUfXgTM', id)}>
+                      {t(lang, 'home.btn_battery')}
                     </button>
                   </div>
 
@@ -411,7 +425,7 @@ export function HomeView({
                       class={`button is-small is-fullwidth mt-2 ${busyCar === id ? 'is-loading' : ''}`}
                       onClick={() => doSleep(id)}
                     >
-                      try to sleep
+                      {t(lang, 'home.btn_try_sleep')}
                     </button>
                   )}
                   {canCancelSleep && (
@@ -421,7 +435,7 @@ export function HomeView({
                       class={`button is-small is-warning is-light is-fullwidth mt-2 ${busyCar === id ? 'is-loading' : ''}`}
                       onClick={() => doResume(id)}
                     >
-                      cancel sleep attempt
+                      {t(lang, 'home.btn_cancel_sleep')}
                     </button>
                   )}
                 </div>

@@ -5,6 +5,7 @@ import {
   GrafanaDashboardListItem,
   TimeRangeQuery,
 } from '../../lib/api';
+import { Lang, t, translateDashboardTitle } from '../../lib/i18n';
 import { TimeRangeBar } from '../../components/GrafanaWidgets';
 import { GrafanaDashboardView } from './GrafanaDashboardView';
 import {
@@ -19,6 +20,7 @@ interface Props {
   carId: number;
   cars: CarInfo[];
   settings: GlobalSettings;
+  lang: Lang;
   onNavigateHome: () => void;
   onSelectDashboard: (uid: string) => void;
   onSelectCarId: (carId: number) => void;
@@ -30,6 +32,7 @@ export function DashboardsHost({
   carId,
   cars,
   settings,
+  lang,
   onNavigateHome,
   onSelectDashboard,
   onSelectCarId,
@@ -44,21 +47,23 @@ export function DashboardsHost({
   }, [uid]);
 
   const currentItem = dashboards.find((d) => d.uid === uid);
+  const currentCar = cars.find((c) => c.car.id === carId);
+  const carName = currentCar?.car.name || currentCar?.car.vin || `#${carId}`;
   const title =
     driveDetailId != null
-      ? `Drive #${driveDetailId}`
+      ? t(lang, 'detail.drive_title', { id: driveDetailId })
       : chargeDetailId != null
-      ? `Charge #${chargeDetailId}`
+      ? t(lang, 'detail.charge_title', { id: chargeDetailId })
       : uid === 'monthly-report'
-      ? 'Monthly Report'
-      : currentItem?.title || uid;
+      ? t(lang, 'nav.monthly_report')
+      : translateDashboardTitle(lang, currentItem?.title || uid);
 
   return (
     <div>
       <nav class="breadcrumb mb-3" aria-label="breadcrumbs">
         <ul>
-          <li><a onClick={onNavigateHome}>Home</a></li>
-          <li><a onClick={() => onSelectDashboard('kOuP_Fggz')}>Dashboards</a></li>
+          <li><a onClick={onNavigateHome}>{t(lang, 'nav.home')}</a></li>
+          <li><a onClick={() => onSelectDashboard('kOuP_Fggz')}>{t(lang, 'nav.dashboards')}</a></li>
           <li class="is-active"><a aria-current="page">{title}</a></li>
         </ul>
       </nav>
@@ -74,10 +79,11 @@ export function DashboardsHost({
               >
                 {dashboards.map((d) => (
                   <option key={d.uid} value={d.uid}>
-                    {d.title}{d.folder === 'Internal' ? ' (Internal)' : ''}
+                    {translateDashboardTitle(lang, d.title)}
+                    {d.folder === 'Internal' ? (lang === 'zh' ? ' (内置)' : ' (Internal)') : ''}
                   </option>
                 ))}
-                <option value="monthly-report">Monthly Report (Footprint)</option>
+                <option value="monthly-report">{t(lang, 'nav.monthly_report_full')}</option>
               </select>
             </div>
 
@@ -88,18 +94,21 @@ export function DashboardsHost({
                   value={carId}
                   onChange={(e) => onSelectCarId(Number((e.target as HTMLSelectElement).value))}
                 >
-                  {cars.map((c) => (
-                    <option key={c.car.id} value={c.car.id}>
-                      {c.car.name || c.car.vin}
-                    </option>
-                  ))}
+                  {[...cars]
+                    .sort((a, b) => Number(b.settings.enabled) - Number(a.settings.enabled) || a.car.id - b.car.id)
+                    .map((c) => (
+                      <option key={c.car.id} value={c.car.id}>
+                        {c.car.name || c.car.vin}
+                        {!c.settings.enabled ? ` (${t(lang, 'common.disabled')})` : ''}
+                      </option>
+                    ))}
                 </select>
               </div>
             )}
           </div>
 
           {uid !== 'monthly-report' && (
-            <TimeRangeBar value={timeRange} onChange={setTimeRange} />
+            <TimeRangeBar value={timeRange} onChange={setTimeRange} lang={lang} />
           )}
         </div>
       )}
@@ -108,24 +117,29 @@ export function DashboardsHost({
         <DriveDetailPanel
           driveId={driveDetailId}
           settings={settings}
+          lang={lang}
           onClose={() => setDriveDetailId(null)}
         />
       ) : chargeDetailId != null ? (
         <ChargeDetailPanel
           chargeId={chargeDetailId}
           settings={settings}
+          lang={lang}
           onClose={() => setChargeDetailId(null)}
         />
       ) : uid === 'monthly-report' ? (
-        <MonthlyReportDashboardView carId={carId} settings={settings} />
+        <MonthlyReportDashboardView carId={carId} settings={settings} lang={lang} />
       ) : (
         <GrafanaDashboardView
           uid={uid}
           carId={carId}
+          carName={carName}
           settings={settings}
           timeRange={timeRange}
+          lang={lang}
           onOpenDrive={(id) => setDriveDetailId(id)}
           onOpenCharge={(id) => setChargeDetailId(id)}
+          onOpenDashboard={(u) => onSelectDashboard(u)}
         />
       )}
     </div>

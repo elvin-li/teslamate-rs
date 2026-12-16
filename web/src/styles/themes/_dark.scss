@@ -45,6 +45,17 @@
 
   .navbar.is-dark {
     border-bottom: 1px solid rgba(204, 204, 220, 0.12);
+
+    .navbar-dropdown {
+      background-color: #1c2026;
+      border: 1px solid rgba(204, 204, 220, 0.14);
+    }
+  }
+
+  .gf-info-popover {
+    background-color: #1c2026;
+    border-color: rgba(204, 204, 220, 0.22);
+    color: var(--bulma-text);
   }
 
   .breadcrumb {

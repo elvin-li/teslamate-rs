@@ -1363,7 +1363,7 @@ pub async fn query_grafana_dashboard(
                 cloned.shared_from_panel_id = Some(src_id);
                 out_panels.insert(p.id.to_string(), cloned);
             }
-        } else if let Some(res) = computed.remove(&p.id) {
+        } else if let Some(res) = computed.get(&p.id).cloned() {
             out_panels.insert(p.id.to_string(), res);
         }
     }
