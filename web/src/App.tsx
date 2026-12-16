@@ -1,29 +1,32 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { api, BootstrapData, VehicleSummary } from './lib/api';
-import { LiveView } from './views/LiveView';
-import { DrivesView } from './views/DrivesView';
-import { ChargesView } from './views/ChargesView';
-import { BatteryEfficiencyView } from './views/BatteryEfficiencyView';
+import { TmLogoSvg } from './components/GrafanaWidgets';
+import { HomeView } from './views/HomeView';
+import { GeofencesView } from './views/GeofencesView';
+import { SettingsView } from './views/SettingsView';
 import { DataManagementView } from './views/DataManagementView';
-import { GeofencesSettingsView } from './views/GeofencesSettingsView';
+import { DASHBOARD_CATALOG, DashboardsHost } from './views/dashboards/DashboardsHost';
 
-type Tab = 'live' | 'drives' | 'charges' | 'battery' | 'data' | 'settings';
+type Section = 'home' | 'dashboards' | 'geofences' | 'data' | 'settings';
 
-const TABS: [Tab, string][] = [
-  ['live', '实时座舱'],
-  ['drives', '行程回放'],
-  ['charges', '充电账单'],
-  ['battery', '电池能耗'],
-  ['data', '数据管理'],
-  ['settings', '围栏设置'],
-];
+function resolveTheme(mode: string | undefined): 'dark' | 'light' {
+  if (mode === 'light') return 'light';
+  if (mode === 'dark') return 'dark';
+  if (typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: light)').matches) {
+    return 'light';
+  }
+  return 'dark';
+}
 
 export function App() {
-  const [tab, setTab] = useState<Tab>('live');
+  const [section, setSection] = useState<Section>('home');
+  const [dashSlug, setDashSlug] = useState<string>('overview');
   const [boot, setBoot] = useState<BootstrapData | null>(null);
   const [carId, setCarId] = useState<number>(1);
   const [summaries, setSummaries] = useState<Record<string, VehicleSummary>>({});
   const [wsConnected, setWsConnected] = useState(false);
+  const [dashOpen, setDashOpen] = useState(false);
+  const dropdownRef = useRef<HTMLDivElement>(null);
 
   async function refreshBootstrap() {
     const data = await api.bootstrap();
@@ -32,12 +35,42 @@ export function App() {
     if (data.cars.length > 0) {
       const preferred =
         data.cars.find((c) => c.settings.enabled)?.car.id ?? data.cars[0].car.id;
-      setCarId((prev) => (boot && data.cars.some((c) => c.car.id === prev) ? prev : preferred));
+      setCarId((prev) => (data.cars.some((c) => c.car.id === prev) ? prev : preferred));
     }
   }
 
   useEffect(() => {
     refreshBootstrap();
+  }, []);
+
+  useEffect(() => {
+    const mode = boot?.settings.theme_mode;
+    const apply = () => {
+      document.documentElement.setAttribute('data-theme', resolveTheme(mode));
+    };
+    apply();
+    if (mode === 'system' && typeof window !== 'undefined') {
+      const mq = window.matchMedia('(prefers-color-scheme: light)');
+      mq.addEventListener('change', apply);
+      return () => mq.removeEventListener('change', apply);
+    }
+  }, [boot?.settings.theme_mode]);
+
+  useEffect(() => {
+    function onDocClick(ev: MouseEvent) {
+      if (dropdownRef.current && !dropdownRef.current.contains(ev.target as Node)) {
+        setDashOpen(false);
+      }
+    }
+    function onKey(ev: KeyboardEvent) {
+      if (ev.key === 'Escape') setDashOpen(false);
+    }
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
   }, []);
 
   useEffect(() => {
@@ -68,99 +101,175 @@ export function App() {
     };
   }, []);
 
+  function openDashboard(slug: string, cid?: number) {
+    if (cid != null) setCarId(cid);
+    setDashSlug(slug);
+    setSection('dashboards');
+    setDashOpen(false);
+  }
+
   if (!boot) {
     return (
-      <div class="min-h-screen flex items-center justify-center text-slate-400 text-sm">
-        正在加载 TeslaMate-RS…
+      <div class="min-h-screen flex items-center justify-center text-sm" style={{ color: 'var(--tm-text-muted)' }}>
+        Loading TeslaMate…
       </div>
     );
   }
 
-  const activeCar = boot.cars.find((c) => c.car.id === carId) || boot.cars[0] || null;
-  const activeSummary = summaries[String(carId)] || null;
-
   return (
     <div class="min-h-screen flex flex-col">
-      <header class="sticky top-0 z-50 border-b border-slate-800/80 bg-[#090c12]/95 backdrop-blur">
-        <div class="max-w-7xl mx-auto px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+      <nav class="tm-navbar" aria-label="main navigation">
+        <div class="tm-navbar-inner">
           <div class="flex items-center gap-3">
-            <span class="font-bold tracking-tight text-white text-base">
-              TeslaMate<span class="text-sky-400">-RS</span>
-            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setSection('home');
+                setDashOpen(false);
+              }}
+              class="flex items-center gap-2 bg-transparent border-0 p-0 cursor-pointer text-white hover:opacity-90"
+              title="TeslaMate Home"
+            >
+              <TmLogoSvg height={16} />
+            </button>
             <span
-              class={`inline-block h-2 w-2 rounded-full ${wsConnected ? 'bg-emerald-400' : 'bg-slate-600'}`}
-              title={wsConnected ? 'WebSocket 已连接' : 'WebSocket 重连中'}
+              class={`inline-block h-2 w-2 rounded-full ${wsConnected ? 'bg-emerald-400' : 'bg-zinc-500'}`}
+              title={wsConnected ? 'Live Telemetry WebSocket Connected' : 'WebSocket Reconnecting'}
             />
-            {boot.cars.length > 0 && (
-              <select
-                aria-label="选择车辆"
-                value={carId}
-                onChange={(e) => setCarId(Number(e.currentTarget.value))}
-                class="rounded-md bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-slate-100"
-              >
-                {boot.cars.map((c) => (
-                  <option key={c.car.id} value={c.car.id}>
-                    {c.car.name || c.car.vin}
-                  </option>
-                ))}
-              </select>
-            )}
           </div>
-          <nav class="flex gap-1 overflow-x-auto" aria-label="主导航">
-            {TABS.map(([id, label]) => (
+
+          <div class="flex items-center gap-1 sm:gap-2 text-sm">
+            {/* Dashboards Dropdown matching layout/root.html.heex */}
+            <div ref={dropdownRef} class="relative">
               <button
-                key={id}
                 type="button"
-                onClick={() => setTab(id)}
-                class={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                  tab === id
-                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent'
+                aria-expanded={dashOpen}
+                onClick={() => setDashOpen((v) => !v)}
+                class={`px-2.5 py-1.5 rounded text-xs sm:text-sm font-medium cursor-pointer bg-transparent border-0 transition-colors flex items-center gap-1 ${
+                  section === 'dashboards' ? 'text-white bg-white/10' : 'text-[#d8d9da] hover:text-white hover:bg-white/5'
                 }`}
               >
-                {label}
+                <span>Dashboards</span>
+                <span class="text-[10px]">▾</span>
               </button>
-            ))}
-          </nav>
-        </div>
-      </header>
+              {dashOpen && (
+                <div
+                  class="absolute right-0 mt-1 w-56 max-h-[75vh] overflow-y-auto rounded shadow-xl border py-1 z-50"
+                  style={{
+                    background: 'var(--tm-surface)',
+                    borderColor: 'var(--tm-border-strong)',
+                  }}
+                >
+                  {DASHBOARD_CATALOG.map((d) => (
+                    <button
+                      key={d.slug}
+                      type="button"
+                      onClick={() => openDashboard(d.slug)}
+                      class={`w-full text-left px-3 py-1.5 text-xs cursor-pointer border-0 bg-transparent transition-colors block ${
+                        section === 'dashboards' && dashSlug === d.slug
+                          ? 'font-semibold'
+                          : ''
+                      }`}
+                      style={{
+                        color:
+                          section === 'dashboards' && dashSlug === d.slug
+                            ? 'var(--tm-link)'
+                            : 'var(--tm-text)',
+                      }}
+                    >
+                      {d.title}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
 
-      <main class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-5 py-4">
-        {tab === 'live' && (
-          <LiveView
-            carId={carId}
-            summary={activeSummary}
-            settings={boot.settings}
-            onRefresh={refreshBootstrap}
+            <button
+              type="button"
+              onClick={() => {
+                setSection('geofences');
+                setDashOpen(false);
+              }}
+              class={`px-2.5 py-1.5 rounded text-xs sm:text-sm font-medium cursor-pointer bg-transparent border-0 transition-colors ${
+                section === 'geofences' ? 'text-white bg-white/10' : 'text-[#d8d9da] hover:text-white hover:bg-white/5'
+              }`}
+            >
+              Geo-Fences
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSection('data');
+                setDashOpen(false);
+              }}
+              class={`px-2.5 py-1.5 rounded text-xs sm:text-sm font-medium cursor-pointer bg-transparent border-0 transition-colors ${
+                section === 'data' ? 'text-white bg-white/10' : 'text-[#d8d9da] hover:text-white hover:bg-white/5'
+              }`}
+            >
+              Data &amp; Backups
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSection('settings');
+                setDashOpen(false);
+              }}
+              class={`px-2.5 py-1.5 rounded text-xs sm:text-sm font-medium cursor-pointer bg-transparent border-0 transition-colors ${
+                section === 'settings' ? 'text-white bg-white/10' : 'text-[#d8d9da] hover:text-white hover:bg-white/5'
+              }`}
+            >
+              Settings
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <main class="flex-1 tm-container w-full">
+        {section === 'home' && (
+          <HomeView
+            bootstrap={boot}
+            summaries={summaries}
+            onRefreshBootstrap={refreshBootstrap}
+            onOpenDashboard={openDashboard}
           />
         )}
-        {tab === 'drives' && (
-          <DrivesView
+
+        {section === 'dashboards' && (
+          <DashboardsHost
+            slug={dashSlug}
             carId={carId}
+            cars={boot.cars}
             settings={boot.settings}
             geofences={boot.geofences}
+            onNavigateHome={() => setSection('home')}
+            onSelectDashboard={(s) => setDashSlug(s)}
+            onSelectCarId={(cid) => setCarId(cid)}
           />
         )}
-        {tab === 'charges' && (
-          <ChargesView carId={carId} settings={boot.settings} />
+
+        {section === 'geofences' && (
+          <GeofencesView
+            geofences={boot.geofences}
+            summaries={summaries}
+            onUpdated={refreshBootstrap}
+          />
         )}
-        {tab === 'battery' && (
-          <BatteryEfficiencyView carId={carId} settings={boot.settings} />
-        )}
-        {tab === 'data' && (
+
+        {section === 'data' && (
           <DataManagementView
             carId={carId}
             cars={boot.cars}
             onCarsChanged={refreshBootstrap}
           />
         )}
-        {tab === 'settings' && (
-          <GeofencesSettingsView
-            carId={carId}
-            carSettings={activeCar?.settings ?? null}
-            settings={boot.settings}
-            geofences={boot.geofences}
-            tokenStatus={boot.token_status}
+
+        {section === 'settings' && (
+          <SettingsView
+            bootstrap={boot}
+            selectedCarId={carId}
+            onSelectCarId={(cid) => setCarId(cid)}
             onUpdated={refreshBootstrap}
           />
         )}

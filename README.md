@@ -10,8 +10,11 @@
 
 Verified on a production PostgreSQL 17 database (`11.18M+` rows in `positions`):
 
-- **Single Binary (`~6.2 MB`)**: Compile-time Brotli-11 embedded **Preact + uPlot + Leaflet Canvas** dashboard (**`~90 KB` compressed**, well under 180 KB), zero OpenSSL (`rustls`), 2-worker Tokio runtime.
-- **Minimal Memory Footprint**: **`3.78 MB`** physical footprint (`vmmap`), **`~9.2–12.3 MB`** macOS `ps` RSS (vs `384 MB` Elixir container + `~220 MB` Grafana), and automatic **0 idle PostgreSQL connections** during vehicle sleep.
+- **Single Binary (`~7.6 MB`)**: Compile-time Brotli-11 embedded **Preact + ECharts + uPlot + Leaflet Canvas** Web UI (**`288.9 KB` compressed**) with **zero external Grafana container**, zero OpenSSL (`rustls`), and a 2-worker Tokio runtime.
+- **Minimal Memory Footprint**: **`22.7 MB`** physical footprint (`vmmap`) on macOS (vs `384 MB` Elixir container + `~220 MB` Grafana), and automatic **0 idle PostgreSQL connections** during vehicle sleep.
+- **100% Native Web UI + All 20+ Grafana Dashboards Built-In**:
+  - Upstream dark/light theme parity, `#191c20` navbar with `Dashboards ▾`, live `.car.card` with status badges, **free OpenStreetMap tiles** (`tile.openstreetmap.org`, zero API key) with monochrome dark filter + optional China `GCJ-02` toggle.
+  - Full built-in Grafana suite: `Overview`, `Drives` (15-panel Drive Details w/ 50k+ pt 60fps synced `uPlot` cursor + TPMS + Speed Bands), `Charges` (11-panel Charge Details w/ inline cost editing), `Drive Stats`, `Charging Stats` (7×24 heatmap, AC/DC pie, DC curve, station map), `Battery Health`, `Efficiency`, `Trip`, `Charge Level`, `Mileage`, `Projected Range`, `States` (24h wakeup timeline), `Statistics`, `Temperatures` (quantile candlestick), `Timeline`, `Locations`, `Visited`, `Updates`, `Vampire Drain`, `Database Information`, and `Monthly Report`.
 - **93% Fewer Write Transactions**: Micro-batched `UNNEST` writes (`PositionBatcher`) flush every 15 frames / 5s or on state change & graceful `SIGTERM` shutdown with zero data loss.
 - **100% Drop-In Schema & Vault Symbiosis**:
   - Uses native Ecto `public.schema_migrations` (`migrations_ecto/*.sql`, never creates `_sqlx_migrations`).
@@ -24,7 +27,7 @@ Verified on a production PostgreSQL 17 database (`11.18M+` rows in `positions`):
 
 ## Data Backup & History Merge Management
 
-Built right into the **数据管理 (Data Management)** tab (and inline bulk selection on **Drives** / **Charges**):
+Built right into the **Data & Backups** tab (and inline bulk selection on **Drives** / **Charges**):
 
 - **Automated & On-Demand Backups**: Scheduled or manual `pg_dump` + gzip snapshots (`BACKUP_DIR`, `BACKUP_SCHEDULE_HOURS`, `BACKUP_RETENTION_COUNT`), retention pruning (preserving manually named archives), streaming browser download, and **full Gzip CRC + Ecto schema verification**.
 - **Split Drive & Charge Merge**: Auto-detects adjacent split drives (gap ≤ 15 min, ≤ 500 m) and charging sessions (gap ≤ 30 min, same location), or manually select multiple drives/charges to merge cleanly with continuous `charge_energy_added` curves and official `close_drive` / `complete_charging_process` / `recalculate_efficiency` aggregation.

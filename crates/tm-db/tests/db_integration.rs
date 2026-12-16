@@ -1100,3 +1100,129 @@ async fn maintenance_merge_repair_delete_and_car_merge() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn dashboards_all_endpoints_execute_cleanly() {
+    use chrono::Duration as ChronoDuration;
+    use tm_db::dashboards::{
+        get_battery_health_dashboard, get_charge_level_dashboard, get_charging_stats_dashboard,
+        get_database_info_dashboard, get_drive_stats_dashboard, get_efficiency_dashboard,
+        get_locations_dashboard, get_mileage_dashboard, get_overview_dashboard,
+        get_projected_range_dashboard, get_states_dashboard, get_statistics_dashboard,
+        get_temperatures_dashboard, get_timeline_table_dashboard, get_trip_dashboard,
+        get_updates_dashboard, get_visited_dashboard, list_incomplete_records,
+    };
+
+    let pool = reset_test_db().await;
+    run_migrations(&pool).await.unwrap();
+
+    let car = upsert_car(
+        &pool,
+        &CarUpsert {
+            eid: 66099,
+            vid: 66099,
+            vin: "LRW3TESTDASH00001".to_owned(),
+            name: Some("DashTest".to_owned()),
+            model: Some("3".to_owned()),
+            trim_badging: None,
+            marketing_name: None,
+            exterior_color: None,
+            spoiler_type: None,
+            wheel_type: None,
+        },
+    )
+    .await
+    .unwrap();
+    let cid = car.car.id;
+    let from = NaiveDate::from_ymd_opt(2026, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
+    let to = from + ChronoDuration::days(30);
+
+    let mut batcher = PositionBatcher::new(pool.clone());
+    let d_id = start_drive(&pool, cid, from + ChronoDuration::hours(2))
+        .await
+        .unwrap();
+    let mut p1 = sample_pos(cid, Some(d_id), from + ChronoDuration::hours(2), 100.0, 50, 20);
+    p1.ideal_battery_range_km = Some(Decimal::new(35000, 2));
+    batcher.insert_immediate(p1).await.unwrap();
+    let mut p2 = sample_pos(cid, Some(d_id), from + ChronoDuration::hours(3), 120.0, 60, 25);
+    p2.ideal_battery_range_km = Some(Decimal::new(33000, 2));
+    batcher.insert_immediate(p2).await.unwrap();
+    assert!(matches!(
+        close_drive(&pool, d_id).await.unwrap(),
+        CloseDriveOutcome::Closed(_)
+    ));
+    start_state(&pool, cid, StateStatus::Online, from + ChronoDuration::hours(1))
+        .await
+        .unwrap();
+
+    assert!(
+        get_overview_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        get_drive_stats_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
+            .await
+            .unwrap()
+            .drive_count,
+        1
+    );
+    assert!(
+        get_charging_stats_dashboard(&pool, cid, from, to, 480)
+            .await
+            .is_ok()
+    );
+    assert!(
+        get_efficiency_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
+            .await
+            .is_ok()
+    );
+    assert!(
+        get_battery_health_dashboard(&pool, cid, PreferredRange::Ideal)
+            .await
+            .is_ok()
+    );
+    assert!(
+        get_trip_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
+            .await
+            .is_ok()
+    );
+    assert!(
+        get_charge_level_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
+            .await
+            .is_ok()
+    );
+    assert!(get_mileage_dashboard(&pool, cid, from, to).await.is_ok());
+    assert!(
+        get_projected_range_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
+            .await
+            .is_ok()
+    );
+    assert!(get_states_dashboard(&pool, cid, from, to).await.is_ok());
+    assert!(
+        get_statistics_dashboard(&pool, cid, "month", PreferredRange::Ideal)
+            .await
+            .is_ok()
+    );
+    assert!(get_temperatures_dashboard(&pool, cid, from, to).await.is_ok());
+    assert_eq!(
+        get_timeline_table_dashboard(&pool, cid, from, to)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(get_locations_dashboard(&pool, cid, from, to).await.is_ok());
+    assert!(get_visited_dashboard(&pool, cid, from, to, None).await.is_ok());
+    assert!(get_updates_dashboard(&pool, cid).await.is_ok());
+    assert!(get_database_info_dashboard(&pool, cid).await.is_ok());
+    assert!(list_incomplete_records(&pool, cid).await.is_ok());
+
+    let detail = get_drive_telemetry(&pool, d_id).await.unwrap();
+    assert_eq!(detail.ts.len(), 2);
+
+    pool.close().await;
+}

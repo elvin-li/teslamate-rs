@@ -25,6 +25,18 @@ use tm_db::analytics::{
     get_footprint, get_frequent_places, get_monthly_report, list_charges, list_drives,
     list_vampire_drain, update_charge_cost,
 };
+use tm_db::dashboards::{
+    BatteryHealthDashboard, ChargingStatsDashboard, DatabaseInfoDashboard, DriveStatsDashboard,
+    EfficiencyDashboard, LocationsDashboard, MileagePoint, OverviewDashboard, OverviewPoint,
+    ProjectedRangePoint, StatesDashboard, StatisticsRow, TemperaturesDashboard, TimelineEventRow,
+    TripDashboard, UpdatesDashboard, VisitedDashboard, get_battery_health_dashboard,
+    get_charge_level_dashboard, get_charging_stats_dashboard, get_database_info_dashboard,
+    get_drive_stats_dashboard, get_efficiency_dashboard, get_locations_dashboard,
+    get_mileage_dashboard, get_overview_dashboard, get_projected_range_dashboard,
+    get_states_dashboard, get_statistics_dashboard, get_temperatures_dashboard,
+    get_timeline_table_dashboard, get_trip_dashboard, get_updates_dashboard,
+    get_visited_dashboard, list_incomplete_records,
+};
 use tm_db::maintenance::{
     MaintenanceReport, MergeCarsResult, MergeChargesResult, MergeDrivesResult, delete_charges,
     delete_drives, get_maintenance_report, merge_cars, merge_charges, merge_drives,
@@ -82,6 +94,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/maintenance/repair-orphan-drives", post(maintenance_repair_orphan_drives))
         .route("/api/maintenance/repair-orphan-charges", post(maintenance_repair_orphan_charges))
         .route("/api/maintenance/merge-cars", post(maintenance_merge_cars))
+        .route("/api/incomplete", get(incomplete_records))
+        .route("/api/dashboards/overview", get(dash_overview))
+        .route("/api/dashboards/drive-stats", get(dash_drive_stats))
+        .route("/api/dashboards/charging-stats", get(dash_charging_stats))
+        .route("/api/dashboards/efficiency", get(dash_efficiency))
+        .route("/api/dashboards/battery-health", get(dash_battery_health))
+        .route("/api/dashboards/trip", get(dash_trip))
+        .route("/api/dashboards/charge-level", get(dash_charge_level))
+        .route("/api/dashboards/mileage", get(dash_mileage))
+        .route("/api/dashboards/projected-range", get(dash_projected_range))
+        .route("/api/dashboards/states", get(dash_states))
+        .route("/api/dashboards/statistics", get(dash_statistics))
+        .route("/api/dashboards/temperatures", get(dash_temperatures))
+        .route("/api/dashboards/timeline", get(dash_timeline_table))
+        .route("/api/dashboards/locations", get(dash_locations))
+        .route("/api/dashboards/visited", get(dash_visited))
+        .route("/api/dashboards/updates", get(dash_updates))
+        .route("/api/dashboards/database-info", get(dash_database_info))
         .route("/api/geofences", post(post_geofence))
         .route("/api/geofences/{id}", put(put_geofence))
         .route("/api/geofences/{id}", delete(del_geofence))
@@ -211,21 +241,55 @@ struct DrivesQuery {
     car_id: i16,
     from: Option<String>,
     to: Option<String>,
+    range: Option<String>,
     geofence_id: Option<i32>,
     q: Option<String>,
+}
+
+fn parse_dt_bound(s: &str, default_end: bool) -> Option<NaiveDateTime> {
+    let trimmed = s.trim();
+    if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
+        return Some(dt);
+    }
+    let date_prefix = trimmed.get(..10).unwrap_or(trimmed);
+    NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| if default_end { d.and_hms_opt(23, 59, 59) } else { d.and_hms_opt(0, 0, 0) })
 }
 
 fn parse_range(from: Option<&str>, to: Option<&str>) -> (NaiveDateTime, NaiveDateTime) {
     let now = Utc::now().naive_utc();
     let start = from
-        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|s| parse_dt_bound(s, false))
         .unwrap_or_else(|| NaiveDate::from_ymd_opt(2015, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap());
     let end = to
-        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-        .and_then(|d| d.and_hms_opt(23, 59, 59))
+        .and_then(|s| parse_dt_bound(s, true))
         .unwrap_or(now);
     (start, end)
+}
+
+fn parse_list_bounds(
+    from: Option<&str>,
+    to: Option<&str>,
+    range: Option<&str>,
+) -> (NaiveDateTime, NaiveDateTime) {
+    if from.is_some_and(|s| !s.trim().is_empty()) || to.is_some_and(|s| !s.trim().is_empty()) {
+        return parse_range(from, to);
+    }
+    if let Some(r) = range.filter(|s| !s.trim().is_empty()) {
+        let now = Utc::now().naive_utc();
+        let start = match r {
+            "6h" => now - chrono::Duration::hours(6),
+            "24h" => now - chrono::Duration::hours(24),
+            "7d" => now - chrono::Duration::days(7),
+            "30d" => now - chrono::Duration::days(30),
+            "90d" => now - chrono::Duration::days(90),
+            "1y" => now - chrono::Duration::days(365),
+            _ => NaiveDate::from_ymd_opt(2015, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap(),
+        };
+        return (start, now);
+    }
+    parse_range(None, None)
 }
 
 async fn drives_list(
@@ -233,7 +297,7 @@ async fn drives_list(
     Query(q): Query<DrivesQuery>,
 ) -> ApiRes<Vec<tm_db::analytics::DriveListRow>> {
     let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let (from, to) = parse_range(q.from.as_deref(), q.to.as_deref());
+    let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
     let rows = list_drives(
         &state.pool,
         &DrivesFilter {
@@ -270,13 +334,14 @@ struct ChargesQuery {
     car_id: i16,
     from: Option<String>,
     to: Option<String>,
+    range: Option<String>,
 }
 
 async fn charges_list(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ChargesQuery>,
 ) -> ApiRes<serde_json::Value> {
-    let (from, to) = parse_range(q.from.as_deref(), q.to.as_deref());
+    let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
     let items = list_charges(&state.pool, q.car_id, from, to)
         .await
         .map_err(db_err)?;
@@ -953,6 +1018,244 @@ async fn maintenance_merge_cars(
     )
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct DashRangeQuery {
+    car_id: i16,
+    from: Option<String>,
+    to: Option<String>,
+    range: Option<String>,
+    tz_offset: Option<i32>,
+    period: Option<String>,
+    city: Option<String>,
+}
+
+fn parse_dash_bounds(q: &DashRangeQuery, default_days: i64) -> (NaiveDateTime, NaiveDateTime) {
+    let now = Utc::now().naive_utc();
+    if let (Some(f), Some(t)) = (
+        q.from.as_deref().filter(|s| !s.is_empty()),
+        q.to.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        return parse_range(Some(f), Some(t));
+    }
+    let start = match q.range.as_deref() {
+        Some("6h") => now - chrono::Duration::hours(6),
+        Some("24h") => now - chrono::Duration::hours(24),
+        Some("7d") => now - chrono::Duration::days(7),
+        Some("30d") => now - chrono::Duration::days(30),
+        Some("90d") => now - chrono::Duration::days(90),
+        Some("1y") => now - chrono::Duration::days(365),
+        Some("all") => NaiveDate::from_ymd_opt(2015, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap(),
+        _ => now - chrono::Duration::days(default_days),
+    };
+    (start, now)
+}
+
+async fn incomplete_records(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CarIdQuery>,
+) -> ApiRes<serde_json::Value> {
+    let (drives, charges) = list_incomplete_records(&state.pool, q.car_id)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "drives": drives, "charges": charges })))
+}
+
+async fn dash_overview(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<OverviewDashboard> {
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let (from, to) = parse_dash_bounds(&q, 7);
+    let res = get_overview_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_drive_stats(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<DriveStatsDashboard> {
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let (from, to) = parse_dash_bounds(&q, 90);
+    let res = get_drive_stats_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_charging_stats(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<ChargingStatsDashboard> {
+    let (from, to) = parse_dash_bounds(&q, 90);
+    let tz = q.tz_offset.unwrap_or(0);
+    let res = get_charging_stats_dashboard(&state.pool, q.car_id, from, to, tz)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_efficiency(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<EfficiencyDashboard> {
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let (from, to) = parse_dash_bounds(&q, 3650);
+    let res = get_efficiency_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_battery_health(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CarIdQuery>,
+) -> ApiRes<BatteryHealthDashboard> {
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let res = get_battery_health_dashboard(&state.pool, q.car_id, settings.preferred_range)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_trip(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<TripDashboard> {
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let (from, to) = parse_dash_bounds(&q, 7);
+    let res = get_trip_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_charge_level(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<Vec<OverviewPoint>> {
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let (from, to) = parse_dash_bounds(&q, 7);
+    let res = get_charge_level_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_mileage(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<Vec<MileagePoint>> {
+    let (from, to) = parse_dash_bounds(&q, 3650);
+    let res = get_mileage_dashboard(&state.pool, q.car_id, from, to)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_projected_range(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<Vec<ProjectedRangePoint>> {
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let (from, to) = parse_dash_bounds(&q, 90);
+    let res = get_projected_range_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_states(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<StatesDashboard> {
+    let (from, to) = parse_dash_bounds(&q, 7);
+    let res = get_states_dashboard(&state.pool, q.car_id, from, to)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_statistics(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<Vec<StatisticsRow>> {
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let period = q.period.as_deref().unwrap_or("month");
+    let res = get_statistics_dashboard(&state.pool, q.car_id, period, settings.preferred_range)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_temperatures(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<TemperaturesDashboard> {
+    let (from, to) = parse_dash_bounds(&q, 30);
+    let res = get_temperatures_dashboard(&state.pool, q.car_id, from, to)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_timeline_table(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<Vec<TimelineEventRow>> {
+    let (from, to) = parse_dash_bounds(&q, 30);
+    let res = get_timeline_table_dashboard(&state.pool, q.car_id, from, to)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_locations(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<LocationsDashboard> {
+    let (from, to) = parse_dash_bounds(&q, 3650);
+    let res = get_locations_dashboard(&state.pool, q.car_id, from, to)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_visited(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DashRangeQuery>,
+) -> ApiRes<VisitedDashboard> {
+    let (from, to) = parse_dash_bounds(&q, 3650);
+    let res = get_visited_dashboard(&state.pool, q.car_id, from, to, q.city.as_deref())
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_updates(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CarIdQuery>,
+) -> ApiRes<UpdatesDashboard> {
+    let res = get_updates_dashboard(&state.pool, q.car_id)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(res))
+}
+
+async fn dash_database_info(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CarIdQuery>,
+) -> ApiRes<DatabaseInfoDashboard> {
+    let res = get_database_info_dashboard(&state.pool, q.car_id)
+        .await
+        .map_err(db_err)?;
     Ok(Json(res))
 }
 

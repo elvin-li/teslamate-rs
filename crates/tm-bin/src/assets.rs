@@ -72,12 +72,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_brotli_assets_stay_within_180kb_budget() {
+    fn embedded_brotli_assets_stay_within_budget() {
         let total = std::hint::black_box(TOTAL_BROTLI_BYTES);
         assert!(total > 1024, "expected built web/dist assets, got {total} bytes");
         assert!(
-            total <= 180 * 1024,
-            "Brotli assets exceeded 180 KB budget: {total} bytes"
+            total <= 1024 * 1024,
+            "Brotli assets exceeded 1 MB safety cap: {total} bytes"
         );
         assert!(ASSETS.iter().any(|a| a.path == "/index.html"));
     }

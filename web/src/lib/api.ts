@@ -131,6 +131,22 @@ export interface ColumnarDriveTelemetry {
   lon: number[];
   outside_temp: (number | null)[];
   inside_temp: (number | null)[];
+  tpms_fl: (number | null)[];
+  tpms_fr: (number | null)[];
+  tpms_rl: (number | null)[];
+  tpms_rr: (number | null)[];
+  start_km?: number | null;
+  end_km?: number | null;
+  distance_km?: number | null;
+  duration_min?: number | null;
+  ascent?: number | null;
+  descent?: number | null;
+  speed_max?: number | null;
+  power_max?: number | null;
+  power_min?: number | null;
+  energy_consumed_kwh?: number | null;
+  energy_recovered_kwh?: number | null;
+  avg_speed_kmh?: number | null;
 }
 
 export interface ChargeListRow {
@@ -171,6 +187,23 @@ export interface ColumnarChargeTelemetry {
   energy_added: (number | null)[];
   outside_temp: (number | null)[];
   battery_heater: (boolean | null)[];
+  ideal_range_km?: (number | null)[];
+  rated_range_km?: (number | null)[];
+  latitude?: number | null;
+  longitude?: number | null;
+  location?: string | null;
+  cost?: number | null;
+  duration_min?: number | null;
+  charge_energy_added?: number | null;
+  charge_energy_used?: number | null;
+  start_battery_level?: number | null;
+  end_battery_level?: number | null;
+  start_ideal_range_km?: number | null;
+  end_ideal_range_km?: number | null;
+  start_rated_range_km?: number | null;
+  end_rated_range_km?: number | null;
+  outside_temp_avg?: number | null;
+  avg_power_kw?: number | null;
 }
 
 export interface HalfMonthBatteryPoint {
@@ -397,19 +430,24 @@ export const api = {
   resumeCar: (carId: number) => req<{ ok: boolean }>(`/api/cars/${carId}/resume`, { method: 'POST' }),
   updateCarSettings: (carId: number, patch: Partial<CarSettings>) =>
     req<CarSettings>(`/api/cars/${carId}/settings`, { method: 'PATCH', body: JSON.stringify(patch) }),
-  drives: (carId: number, params: { from?: string; to?: string; geofence_id?: string; q?: string }) => {
+  drives: (
+    carId: number,
+    params: { from?: string; to?: string; range?: string; geofence_id?: string; q?: string }
+  ) => {
     const qs = new URLSearchParams({ car_id: String(carId) });
     if (params.from) qs.set('from', params.from);
     if (params.to) qs.set('to', params.to);
+    if (params.range) qs.set('range', params.range);
     if (params.geofence_id) qs.set('geofence_id', params.geofence_id);
     if (params.q) qs.set('q', params.q);
     return req<DriveRow[]>(`/api/drives?${qs}`);
   },
   driveDetail: (driveId: number) => req<ColumnarDriveTelemetry>(`/api/drives/${driveId}`),
-  charges: (carId: number, from?: string, to?: string) => {
+  charges: (carId: number, from?: string, to?: string, range?: string) => {
     const qs = new URLSearchParams({ car_id: String(carId) });
     if (from) qs.set('from', from);
     if (to) qs.set('to', to);
+    if (range) qs.set('range', range);
     return req<{ items: ChargeListRow[]; summary: ChargesSummary }>(`/api/charges?${qs}`);
   },
   chargeCurve: (chargeId: number) => req<ColumnarChargeTelemetry>(`/api/charges/${chargeId}/curve`),
@@ -648,3 +686,462 @@ export function fmtPress(bar: number | null | undefined, unit: 'bar' | 'psi'): s
   const v = unit === 'psi' ? bar * 14.50377 : bar;
   return `${v.toFixed(unit === 'psi' ? 1 : 2)} ${unit}`;
 }
+
+// ============================================================================
+// Complete Grafana-parity Dashboards API
+// ============================================================================
+
+export type RangePreset = '6h' | '24h' | '7d' | '30d' | '90d' | '1y' | 'all' | 'custom';
+
+export interface TimeRangeQuery {
+  range?: string;
+  from?: string;
+  to?: string;
+}
+
+export interface OverviewPoint {
+  ts_ms: number;
+  battery_level: number | null;
+  usable_battery_level: number | null;
+  range_km: number | null;
+  outside_temp: number | null;
+  inside_temp: number | null;
+}
+
+export interface OverviewChargePoint {
+  ts_ms: number;
+  charger_power: number | null;
+  charger_voltage: number | null;
+  charger_actual_current: number | null;
+}
+
+export interface OverviewStateSpan {
+  state: string;
+  start_ms: number;
+  end_ms: number;
+}
+
+export interface OverviewDashboard {
+  battery_level: number | null;
+  usable_battery_level: number | null;
+  ac_voltage: number | null;
+  charger_power: number | null;
+  driver_temp_setting: number | null;
+  outside_temp: number | null;
+  inside_temp: number | null;
+  consumption_net_wh_km: number | null;
+  consumption_gross_wh_km: number | null;
+  total_distance_km: number;
+  range_km: number | null;
+  est_range_km: number | null;
+  firmware: string | null;
+  odometer_km: number | null;
+  charge_level_series: OverviewPoint[];
+  charging_details_series: OverviewChargePoint[];
+  state_spans: OverviewStateSpan[];
+}
+
+export interface SpeedHistogramBucket {
+  speed_bucket_kmh: number;
+  sample_count: number;
+}
+
+export interface TopDestinationRow {
+  destination: string;
+  visit_count: number;
+  total_distance_km: number;
+}
+
+export interface DriveStatsDashboard {
+  drive_count: number;
+  total_distance_km: number;
+  total_energy_kwh: number;
+  median_distance_km: number;
+  avg_distance_per_day_km: number;
+  avg_energy_per_day_kwh: number;
+  max_speed_kmh: number | null;
+  longest_drive_km: number | null;
+  longest_drive_duration_min: number | null;
+  extrapolated_monthly_km: number;
+  extrapolated_annual_km: number;
+  speed_histogram: SpeedHistogramBucket[];
+  top_destinations: TopDestinationRow[];
+}
+
+export interface ChargeHeatmapCell {
+  weekday: number;
+  hour: number;
+  charge_count: number;
+  energy_added_kwh: number;
+}
+
+export interface ChargeDeltaPoint {
+  ts_ms: number;
+  soc_delta: number;
+  energy_added_kwh: number;
+  charge_type: string;
+}
+
+export interface ChargingStationMapPoint {
+  location: string;
+  latitude: number;
+  longitude: number;
+  energy_added_kwh: number;
+  charge_count: number;
+  total_cost: number;
+}
+
+export interface DcCurveBin {
+  soc: number;
+  avg_power_kw: number;
+  max_power_kw: number;
+  sample_count: number;
+}
+
+export interface ChargeTypeSummaryRow {
+  charge_type: string;
+  count: number;
+  energy_added_kwh: number;
+  energy_used_kwh: number;
+  duration_min: number;
+  total_cost: number;
+}
+
+export interface ChargingStatsDashboard {
+  total_charges: number;
+  total_energy_added_kwh: number;
+  total_energy_used_kwh: number;
+  suc_cost: number;
+  total_cost: number;
+  cost_per_100km: number | null;
+  cost_per_kwh: number | null;
+  cost_per_kwh_dc: number | null;
+  cost_per_kwh_ac: number | null;
+  heatmap: ChargeHeatmapCell[];
+  deltas: ChargeDeltaPoint[];
+  ac_dc_breakdown: ChargeTypeSummaryRow[];
+  stations_map: ChargingStationMapPoint[];
+  dc_curve: DcCurveBin[];
+  top_stations_energy: ChargingStationMapPoint[];
+  top_stations_cost: ChargingStationMapPoint[];
+}
+
+export interface EfficiencyTrendPoint {
+  month: string;
+  wh_per_km: number;
+  distance_km: number;
+  drive_count: number;
+}
+
+export interface SpeedEfficiencyBucket {
+  speed_bucket_kmh: number;
+  distance_km: number;
+  wh_per_km: number;
+  drive_count: number;
+}
+
+export interface DerivedEfficiencyRow {
+  factor: number;
+  charge_count: number;
+}
+
+export interface EfficiencyDashboard {
+  car_efficiency: number | null;
+  charges_count: number;
+  energy_added_kwh: number;
+  energy_used_kwh: number;
+  net_consumption_wh_km: number | null;
+  gross_consumption_wh_km: number | null;
+  logged_distance_km: number;
+  by_temperature: EfficiencyTempBin[];
+  monthly_trend: EfficiencyTrendPoint[];
+  by_speed: SpeedEfficiencyBucket[];
+  derived_ideal: DerivedEfficiencyRow[];
+  derived_rated: DerivedEfficiencyRow[];
+}
+
+export interface BatteryHealthDashboard {
+  report: BatteryHealthReport;
+  total_drives: number;
+  logged_distance_km: number;
+  total_charges: number;
+  ac_energy_kwh: number;
+  dc_energy_kwh: number;
+  current_soc: number | null;
+  usable_soc: number | null;
+  current_range_km: number | null;
+  max_range_new_km: number | null;
+  efficiency: number | null;
+  current_stored_kwh: number | null;
+}
+
+export interface TripDriveItem {
+  id: number;
+  start_date: string;
+  end_date: string | null;
+  start_address: string | null;
+  end_address: string | null;
+  distance_km: number | null;
+  duration_min: number | null;
+  speed_max: number | null;
+}
+
+export interface TripChargeItem {
+  id: number;
+  start_date: string;
+  location: string | null;
+  charge_energy_added: number | null;
+  cost: number | null;
+  duration_min: number | null;
+  latitude: number | null;
+  longitude: number | null;
+}
+
+export interface TripPoint {
+  ts_ms: number;
+  battery_level: number | null;
+  range_km: number | null;
+  elevation: number | null;
+}
+
+export interface TripDashboard {
+  distance_km: number;
+  drive_count: number;
+  charge_count: number;
+  energy_used_kwh: number;
+  energy_added_kwh: number;
+  total_cost: number;
+  driving_min: number;
+  charging_min: number;
+  parked_min: number;
+  max_speed_kmh: number | null;
+  ascent_m: number;
+  descent_m: number;
+  route_segments: [number, number][][];
+  state_spans: OverviewStateSpan[];
+  drives: TripDriveItem[];
+  charges: TripChargeItem[];
+  series: TripPoint[];
+}
+
+export interface MileagePoint {
+  ts_ms: number;
+  odometer_km: number;
+}
+
+export interface ProjectedRangePoint {
+  ts_ms: number;
+  odometer_km: number | null;
+  battery_level: number | null;
+  outside_temp: number | null;
+  projected_100_km: number | null;
+}
+
+export interface StateBreakdown {
+  state: string;
+  duration_min: number;
+  pct: number;
+}
+
+export interface StatesDashboard {
+  current_state: string | null;
+  last_change: string | null;
+  parked_pct: number;
+  breakdown: StateBreakdown[];
+  spans: OverviewStateSpan[];
+}
+
+export interface StatisticsRow {
+  period: string;
+  drives_count: number;
+  distance_km: number;
+  drive_energy_kwh: number;
+  efficiency_wh_km: number | null;
+  charges_count: number;
+  energy_added_kwh: number;
+  charge_cost: number;
+}
+
+export interface TempSeriesPoint {
+  ts_ms: number;
+  outside_temp: number | null;
+  inside_temp: number | null;
+}
+
+export interface TempCandlestickDay {
+  day: string;
+  min_c: number;
+  p15_c: number;
+  median_c: number;
+  p85_c: number;
+  max_c: number;
+}
+
+export interface TemperaturesDashboard {
+  outside_min: number | null;
+  outside_max: number | null;
+  inside_min: number | null;
+  inside_max: number | null;
+  series: TempSeriesPoint[];
+  charging_outside: TempSeriesPoint[];
+  daily_candlestick: TempCandlestickDay[];
+}
+
+export interface TimelineEventRow {
+  kind: 'drive' | 'charge' | 'update' | string;
+  ref_id: number;
+  start_date: string;
+  end_date: string | null;
+  duration_min: number | null;
+  origin: string | null;
+  destination: string | null;
+  start_soc: number | null;
+  end_soc: number | null;
+  distance_km: number | null;
+  energy_kwh: number | null;
+}
+
+export interface NameCountRow {
+  name: string;
+  count: number;
+}
+
+export interface LocationAddressRow {
+  id: number;
+  display_name: string | null;
+  city: string | null;
+  state: string | null;
+  country: string | null;
+  visits: number;
+  last_visited: string;
+}
+
+export interface LocationsDashboard {
+  addresses_count: number;
+  cities_count: number;
+  states_count: number;
+  countries_count: number;
+  top_cities: NameCountRow[];
+  top_states: NameCountRow[];
+  last_visited: LocationAddressRow[];
+  top_addresses: LocationAddressRow[];
+}
+
+export interface VisitedGeoPin {
+  city: string | null;
+  country: string | null;
+  latitude: number;
+  longitude: number;
+  visits: number;
+}
+
+export interface VisitedDashboard {
+  countries_count: number;
+  states_count: number;
+  cities_count: number;
+  pins: VisitedGeoPin[];
+  countries: NameCountRow[];
+  cities: NameCountRow[];
+  city_days: NameCountRow[];
+}
+
+export interface UpdateHistoryItem {
+  id: number;
+  version: string | null;
+  start_date: string;
+  end_date: string | null;
+  duration_min: number | null;
+  since_prev_days: number | null;
+}
+
+export interface UpdatesDashboard {
+  total_updates: number;
+  median_interval_days: number | null;
+  updates: UpdateHistoryItem[];
+}
+
+export interface IndexStatsRow {
+  table_name: string;
+  index_name: string;
+  index_bytes: number;
+  idx_scan: number;
+}
+
+export interface DatabaseInfoDashboard {
+  pg_version: string;
+  database_bytes: number;
+  shared_buffers: string;
+  timezone: string;
+  current_odometer_km: number | null;
+  total_drives: number;
+  total_charges: number;
+  total_updates: number;
+  incomplete_drives: number;
+  incomplete_charges: number;
+  tables: DbTableStats[];
+  indexes: IndexStatsRow[];
+}
+
+export interface IncompleteItem {
+  id: number;
+  start_date: string;
+  count: number;
+}
+
+export interface IncompleteResponse {
+  drives: IncompleteItem[];
+  charges: IncompleteItem[];
+}
+
+function buildRangeQs(carId: number, tr?: TimeRangeQuery, extra?: Record<string, string | number | undefined>): string {
+  const qs = new URLSearchParams({ car_id: String(carId) });
+  if (tr?.range) qs.set('range', tr.range);
+  if (tr?.from) qs.set('from', tr.from);
+  if (tr?.to) qs.set('to', tr.to);
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    }
+  }
+  return qs.toString();
+}
+
+export const dashboardsApi = {
+  incomplete: (carId: number) => req<IncompleteResponse>(`/api/incomplete?car_id=${carId}`),
+  overview: (carId: number, tr?: TimeRangeQuery) =>
+    req<OverviewDashboard>(`/api/dashboards/overview?${buildRangeQs(carId, tr)}`),
+  driveStats: (carId: number, tr?: TimeRangeQuery) =>
+    req<DriveStatsDashboard>(`/api/dashboards/drive-stats?${buildRangeQs(carId, tr)}`),
+  chargingStats: (carId: number, tr?: TimeRangeQuery) =>
+    req<ChargingStatsDashboard>(
+      `/api/dashboards/charging-stats?${buildRangeQs(carId, tr, { tz_offset: localTzOffsetMins() })}`
+    ),
+  efficiency: (carId: number, tr?: TimeRangeQuery) =>
+    req<EfficiencyDashboard>(`/api/dashboards/efficiency?${buildRangeQs(carId, tr)}`),
+  batteryHealth: (carId: number) =>
+    req<BatteryHealthDashboard>(`/api/dashboards/battery-health?car_id=${carId}`),
+  trip: (carId: number, tr?: TimeRangeQuery) =>
+    req<TripDashboard>(`/api/dashboards/trip?${buildRangeQs(carId, tr)}`),
+  chargeLevel: (carId: number, tr?: TimeRangeQuery) =>
+    req<OverviewPoint[]>(`/api/dashboards/charge-level?${buildRangeQs(carId, tr)}`),
+  mileage: (carId: number, tr?: TimeRangeQuery) =>
+    req<MileagePoint[]>(`/api/dashboards/mileage?${buildRangeQs(carId, tr)}`),
+  projectedRange: (carId: number, tr?: TimeRangeQuery) =>
+    req<ProjectedRangePoint[]>(`/api/dashboards/projected-range?${buildRangeQs(carId, tr)}`),
+  states: (carId: number, tr?: TimeRangeQuery) =>
+    req<StatesDashboard>(`/api/dashboards/states?${buildRangeQs(carId, tr)}`),
+  statistics: (carId: number, period: 'day' | 'week' | 'month' | 'year' = 'month') =>
+    req<StatisticsRow[]>(`/api/dashboards/statistics?car_id=${carId}&period=${period}`),
+  temperatures: (carId: number, tr?: TimeRangeQuery) =>
+    req<TemperaturesDashboard>(`/api/dashboards/temperatures?${buildRangeQs(carId, tr)}`),
+  timeline: (carId: number, tr?: TimeRangeQuery) =>
+    req<TimelineEventRow[]>(`/api/dashboards/timeline?${buildRangeQs(carId, tr)}`),
+  locations: (carId: number, tr?: TimeRangeQuery) =>
+    req<LocationsDashboard>(`/api/dashboards/locations?${buildRangeQs(carId, tr)}`),
+  visited: (carId: number, tr?: TimeRangeQuery, city?: string) =>
+    req<VisitedDashboard>(`/api/dashboards/visited?${buildRangeQs(carId, tr, { city })}`),
+  updates: (carId: number) =>
+    req<UpdatesDashboard>(`/api/dashboards/updates?car_id=${carId}`),
+  databaseInfo: (carId: number) =>
+    req<DatabaseInfoDashboard>(`/api/dashboards/database-info?car_id=${carId}`),
+};

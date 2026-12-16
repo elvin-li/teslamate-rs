@@ -25,6 +25,22 @@ pub struct ColumnarDriveTelemetry {
     pub lon: Vec<f64>,
     pub outside_temp: Vec<Option<f64>>,
     pub inside_temp: Vec<Option<f64>>,
+    pub tpms_fl: Vec<Option<f64>>,
+    pub tpms_fr: Vec<Option<f64>>,
+    pub tpms_rl: Vec<Option<f64>>,
+    pub tpms_rr: Vec<Option<f64>>,
+    pub start_km: Option<f64>,
+    pub end_km: Option<f64>,
+    pub distance_km: Option<f64>,
+    pub duration_min: Option<i16>,
+    pub ascent: Option<i16>,
+    pub descent: Option<i16>,
+    pub speed_max: Option<i16>,
+    pub power_max: Option<i16>,
+    pub power_min: Option<i16>,
+    pub energy_consumed_kwh: Option<f64>,
+    pub energy_recovered_kwh: Option<f64>,
+    pub avg_speed_kmh: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -38,9 +54,37 @@ pub struct ColumnarChargeTelemetry {
     pub energy_added: Vec<Option<f64>>,
     pub outside_temp: Vec<Option<f64>>,
     pub battery_heater: Vec<Option<bool>>,
+    pub ideal_range_km: Vec<Option<f64>>,
+    pub rated_range_km: Vec<Option<f64>>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub location: Option<String>,
+    pub cost: Option<f64>,
+    pub duration_min: Option<i16>,
+    pub charge_energy_added: Option<f64>,
+    pub charge_energy_used: Option<f64>,
+    pub start_battery_level: Option<i16>,
+    pub end_battery_level: Option<i16>,
+    pub start_ideal_range_km: Option<f64>,
+    pub end_ideal_range_km: Option<f64>,
+    pub start_rated_range_km: Option<f64>,
+    pub end_rated_range_km: Option<f64>,
+    pub outside_temp_avg: Option<f64>,
+    pub avg_power_kw: Option<f64>,
 }
 
 pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<ColumnarDriveTelemetry> {
+    let meta = sqlx::query(
+        "SELECT
+            start_km, end_km, distance, duration_min, ascent, descent,
+            speed_max, power_max, power_min
+         FROM public.drives
+         WHERE id = $1",
+    )
+    .bind(drive_id)
+    .fetch_optional(pool)
+    .await?;
+
     let rows = sqlx::query(
         "SELECT
             (extract(epoch FROM date) * 1000)::bigint AS ts_ms,
@@ -51,7 +95,11 @@ pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<Columna
             latitude::float8 AS lat,
             longitude::float8 AS lon,
             outside_temp::float8 AS outside_temp,
-            inside_temp::float8 AS inside_temp
+            inside_temp::float8 AS inside_temp,
+            tpms_pressure_fl::float8 AS tpms_fl,
+            tpms_pressure_fr::float8 AS tpms_fr,
+            tpms_pressure_rl::float8 AS tpms_rl,
+            tpms_pressure_rr::float8 AS tpms_rr
          FROM public.positions
          WHERE drive_id = $1
          ORDER BY date ASC",
@@ -71,18 +119,71 @@ pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<Columna
         lon: Vec::with_capacity(rows.len()),
         outside_temp: Vec::with_capacity(rows.len()),
         inside_temp: Vec::with_capacity(rows.len()),
+        tpms_fl: Vec::with_capacity(rows.len()),
+        tpms_fr: Vec::with_capacity(rows.len()),
+        tpms_rl: Vec::with_capacity(rows.len()),
+        tpms_rr: Vec::with_capacity(rows.len()),
+        ..Default::default()
     };
 
+    if let Some(m) = meta {
+        out.start_km = m.try_get("start_km")?;
+        out.end_km = m.try_get("end_km")?;
+        out.distance_km = m.try_get("distance")?;
+        out.duration_min = m.try_get("duration_min")?;
+        out.ascent = m.try_get("ascent")?;
+        out.descent = m.try_get("descent")?;
+        out.speed_max = m.try_get("speed_max")?;
+        out.power_max = m.try_get("power_max")?;
+        out.power_min = m.try_get("power_min")?;
+    }
+
+    let mut consumed = 0.0f64;
+    let mut recovered = 0.0f64;
+    let mut prev_ts: Option<i64> = None;
+    let mut prev_pwr: Option<i16> = None;
+
     for r in rows {
-        out.ts.push(r.try_get("ts_ms")?);
+        let ts_ms: i64 = r.try_get("ts_ms")?;
+        let pwr: Option<i16> = r.try_get("power")?;
+        if let (Some(t0), Some(p0), Some(p1)) = (prev_ts, prev_pwr, pwr) {
+            let dt_h = (ts_ms - t0) as f64 / 3_600_000.0;
+            if dt_h > 0.0 && dt_h < 0.1 {
+                let p_avg = (f64::from(p0) + f64::from(p1)) * 0.5;
+                if p_avg >= 0.0 {
+                    consumed += p_avg * dt_h;
+                } else {
+                    recovered += (-p_avg) * dt_h;
+                }
+            }
+        }
+        prev_ts = Some(ts_ms);
+        prev_pwr = pwr;
+
+        out.ts.push(ts_ms);
         out.speed.push(r.try_get("speed")?);
-        out.power.push(r.try_get("power")?);
+        out.power.push(pwr);
         out.soc.push(r.try_get("battery_level")?);
         out.elev.push(r.try_get("elevation")?);
         out.lat.push(r.try_get("lat")?);
         out.lon.push(r.try_get("lon")?);
         out.outside_temp.push(r.try_get("outside_temp")?);
         out.inside_temp.push(r.try_get("inside_temp")?);
+        out.tpms_fl.push(r.try_get("tpms_fl")?);
+        out.tpms_fr.push(r.try_get("tpms_fr")?);
+        out.tpms_rl.push(r.try_get("tpms_rl")?);
+        out.tpms_rr.push(r.try_get("tpms_rr")?);
+    }
+
+    if out.ts.len() >= 2 {
+        out.energy_consumed_kwh = Some(round2(consumed));
+        out.energy_recovered_kwh = Some(round2(recovered));
+        let dur_h = (out.ts[out.ts.len() - 1] - out.ts[0]) as f64 / 3_600_000.0;
+        if let Some(dist) = out.distance_km
+            && dur_h > 0.0
+        {
+            out.avg_speed_kmh = Some(round1(dist / dur_h));
+        }
     }
     Ok(out)
 }
@@ -91,6 +192,32 @@ pub async fn get_charge_telemetry(
     pool: &PgPool,
     charging_process_id: i32,
 ) -> Result<ColumnarChargeTelemetry> {
+    let meta = sqlx::query(
+        "SELECT
+            cp.cost::float8 AS cost,
+            cp.duration_min,
+            cp.charge_energy_added::float8 AS charge_energy_added,
+            cp.charge_energy_used::float8 AS charge_energy_used,
+            cp.start_battery_level,
+            cp.end_battery_level,
+            cp.start_ideal_range_km::float8 AS start_ideal_range_km,
+            cp.end_ideal_range_km::float8 AS end_ideal_range_km,
+            cp.start_rated_range_km::float8 AS start_rated_range_km,
+            cp.end_rated_range_km::float8 AS end_rated_range_km,
+            cp.outside_temp_avg::float8 AS outside_temp_avg,
+            p.latitude::float8 AS latitude,
+            p.longitude::float8 AS longitude,
+            COALESCE(g.name, NULLIF(CONCAT_WS(', ', COALESCE(a.name, NULLIF(CONCAT_WS(' ', a.road, a.house_number), '')), a.city), '')) AS location
+         FROM public.charging_processes cp
+         LEFT JOIN public.positions p ON p.id = cp.position_id
+         LEFT JOIN public.geofences g ON g.id = cp.geofence_id
+         LEFT JOIN public.addresses a ON a.id = cp.address_id
+         WHERE cp.id = $1",
+    )
+    .bind(charging_process_id)
+    .fetch_optional(pool)
+    .await?;
+
     let rows = sqlx::query(
         "SELECT
             (extract(epoch FROM date) * 1000)::bigint AS ts_ms,
@@ -100,7 +227,9 @@ pub async fn get_charge_telemetry(
             battery_level,
             charge_energy_added::float8 AS energy_added,
             outside_temp::float8 AS outside_temp,
-            battery_heater_on
+            battery_heater_on,
+            ideal_battery_range_km::float8 AS ideal_range_km,
+            rated_battery_range_km::float8 AS rated_range_km
          FROM public.charges
          WHERE charging_process_id = $1
          ORDER BY date ASC",
@@ -119,17 +248,49 @@ pub async fn get_charge_telemetry(
         energy_added: Vec::with_capacity(rows.len()),
         outside_temp: Vec::with_capacity(rows.len()),
         battery_heater: Vec::with_capacity(rows.len()),
+        ideal_range_km: Vec::with_capacity(rows.len()),
+        rated_range_km: Vec::with_capacity(rows.len()),
+        ..Default::default()
     };
 
+    if let Some(m) = meta {
+        out.cost = m.try_get("cost")?;
+        out.duration_min = m.try_get("duration_min")?;
+        out.charge_energy_added = m.try_get("charge_energy_added")?;
+        out.charge_energy_used = m.try_get("charge_energy_used")?;
+        out.start_battery_level = m.try_get("start_battery_level")?;
+        out.end_battery_level = m.try_get("end_battery_level")?;
+        out.start_ideal_range_km = m.try_get("start_ideal_range_km")?;
+        out.end_ideal_range_km = m.try_get("end_ideal_range_km")?;
+        out.start_rated_range_km = m.try_get("start_rated_range_km")?;
+        out.end_rated_range_km = m.try_get("end_rated_range_km")?;
+        out.outside_temp_avg = m.try_get("outside_temp_avg")?;
+        out.latitude = m.try_get("latitude")?;
+        out.longitude = m.try_get("longitude")?;
+        out.location = m.try_get("location")?;
+    }
+
+    let mut pwr_sum = 0.0f64;
+    let mut pwr_cnt = 0usize;
     for r in rows {
+        let p: Option<i16> = r.try_get("charger_power")?;
+        if let Some(pv) = p {
+            pwr_sum += f64::from(pv);
+            pwr_cnt += 1;
+        }
         out.ts.push(r.try_get("ts_ms")?);
-        out.power.push(r.try_get("charger_power")?);
+        out.power.push(p);
         out.voltage.push(r.try_get("charger_voltage")?);
         out.current.push(r.try_get("charger_actual_current")?);
         out.soc.push(r.try_get("battery_level")?);
         out.energy_added.push(r.try_get("energy_added")?);
         out.outside_temp.push(r.try_get("outside_temp")?);
         out.battery_heater.push(r.try_get("battery_heater_on")?);
+        out.ideal_range_km.push(r.try_get("ideal_range_km")?);
+        out.rated_range_km.push(r.try_get("rated_range_km")?);
+    }
+    if pwr_cnt > 0 {
+        out.avg_power_kw = Some(round1(pwr_sum / pwr_cnt as f64));
     }
     Ok(out)
 }
