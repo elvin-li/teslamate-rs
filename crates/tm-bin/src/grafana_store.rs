@@ -30,7 +30,7 @@ pub struct DashboardListItem {
 
 const MAX_CACHE_ENTRIES: usize = 16;
 const MAX_CACHE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SINGLE_ENTRY_BYTES: usize = 512 * 1024;
+const MAX_SINGLE_ENTRY_BYTES: usize = 1024 * 1024;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -569,8 +569,8 @@ mod tests {
     #[tokio::test]
     async fn dash_cache_enforces_entry_and_byte_budget() {
         let cache = DashCache::new();
-        // Oversized single entry (>512KB) must not be cached
-        let huge = dummy_resp(15_000);
+        // Oversized single entry (>1MB) must not be cached
+        let huge = dummy_resp(30_000);
         let huge_bytes = estimate_response_bytes(&huge);
         assert!(huge_bytes > MAX_SINGLE_ENTRY_BYTES);
         cache.put("huge".to_owned(), huge, huge_bytes, false).await;

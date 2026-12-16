@@ -885,6 +885,10 @@ export function formatGrafanaValue(
       // Grafana uses 'm' for minutes in stat panels & duration overrides, vs 'lengthm' for meters
       if (unit === 'lengthm') return `${fmtNum(num, decimals ?? 0)} m`;
       const mins = Math.round(num);
+      if (lang === 'zh') {
+        if (mins >= 60) return `${Math.floor(mins / 60)}时 ${mins % 60}分`;
+        return `${mins} 分`;
+      }
       if (mins >= 60) return `${Math.floor(mins / 60)}h ${mins % 60}m`;
       return `${mins} min`;
     }

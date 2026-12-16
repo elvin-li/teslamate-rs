@@ -796,6 +796,7 @@ export function translateDashboardTitle(lang: Lang, title: string): string {
 
 const GRAFANA_LABELS_ZH: Record<string, string> = {
   // Panel titles & rows
+  Overview: '概览',
   'Summary of this period': '本周期汇总',
   'General information (All charges)': '说明（全部充电记录）',
   'General information (All drives)': '说明（全部行程记录）',
@@ -808,8 +809,12 @@ const GRAFANA_LABELS_ZH: Record<string, string> = {
   'AC Input Voltage': '交流输入电压',
   'Charging Power': '充电功率',
   'Charge Level': '电量变化曲线',
+  'Charge Details': '充电详情',
+  'Charge Energy': '充电能量',
   'Charging Details': '充电实时详情',
+  'Charging curve': '充电功率曲线',
   'DC Charging Curve': '直流快充曲线',
+  'Ø Outdoor Temperature': '平均车外温度',
   'Ø Consumption (net)': '平均净能耗',
   'Ø Consumption (gross)': '平均表显能耗',
   'Ø Energy consumed (net) per day': '日均净耗电量',
@@ -1026,8 +1031,13 @@ const GRAFANA_LABELS_ZH: Record<string, string> = {
   'Battery Level [%]': '电池电量 [%]',
   'Coverage Inside [%]': '车内采样覆盖 [%]',
   'Coverage Outside [%]': '车外采样覆盖 [%]',
+  'Current (pilot)': '引导电流 (Pilot)',
+  Phases: '相数',
+  'Projected Range': '预测续航',
   'Projected rated range [km]': '折算额定续航 [km]',
   'Projected rated range [mi]': '折算额定续航 [mi]',
+  'Projected ideal range [km]': '折算理想续航 [km]',
+  'Projected ideal range [mi]': '折算理想续航 [mi]',
   'Projected Range (using battery_level)': '预测续航（按表显电量）',
   'Projected Range (using usable_battery_level)': '预测续航（按可用电量）',
   'Cost per kWh': '度电单价',
@@ -1061,6 +1071,42 @@ const GRAFANA_LABELS_ZH: Record<string, string> = {
   '% Start': '起始电量 %',
   '% End': '结束电量 %',
   SOC: '电量 %',
+  SoC: '电量 %',
+  'Charging Process ID': '充电 ID',
+  'Drive ID': '行程 ID',
+  start_date: '开始时间',
+  end_date: '结束时间',
+  charge_energy_added: '充入电量',
+  charge_energy_used: '消耗电量',
+  start_battery_level: '起始电量',
+  end_battery_level: '结束电量',
+  duration_min: '时长 (分)',
+  distance: '里程',
+  Calls: '调用次数',
+  'Mean Exec Time': '平均耗时',
+  'Total Exec Time': '累计耗时',
+  Query: 'SQL 查询',
+  count: '样本数',
+  ID: '编号',
+  'Start Time': '出发时间',
+  'End Time': '到达时间',
+  'Start Odometer': '出发里程表',
+  'End Odometer': '到达里程表',
+  'First seen': '首次出现',
+  'Last seen': '最后出现',
+  Places: '途经地点',
+  Title: '周期',
+  'View drive details': '查看行程详情',
+  'View charge details': '查看充电详情',
+  'Set Cost': '修改充电费用',
+  'Create or edit geo-fence': '创建或编辑地理围栏',
+  'Slot details': '时段详情',
+  'Open the drives of this day': '查看当天行程记录',
+  '🚗 Driving': '🚗 行驶',
+  '🔋 Charging': '🔋 充电',
+  '🅿️ Parking': '🅿️ 停放',
+  '❓ Missing': '❓ 缺失',
+  '💾 Updating': '💾 更新',
   '# of Discharges': '停放掉电次数',
   Standby: '待机率',
   Days: '天数',
@@ -1194,6 +1240,10 @@ export function translateGrafanaLabel(lang: Lang, raw: string): string {
   if (mWk) {
     return `${mWk[1]}年第${mWk[2]}周`;
   }
+  const mWeekStart = /^week\s+(\d+)\s+starting\s+(\d{4}-\d{2}-\d{2})$/i.exec(trimmed);
+  if (mWeekStart) {
+    return `第${mWeekStart[1]}周（${mWeekStart[2]}起）`;
+  }
   if (/\b(?:year|years|mon|mons|day|days)\b/i.test(trimmed) && /\d/.test(trimmed)) {
     return trimmed
       .replace(/(\d+)\s+years?/gi, '$1年')
@@ -1207,10 +1257,26 @@ export function translateGrafanaLabel(lang: Lang, raw: string): string {
       .replace('Projected Range (using usable_battery_level)', '预测续航（按可用电量）');
   }
   if (trimmed.startsWith('Charger type:')) {
-    return trimmed.replace('Charger type:', '充电类型：');
+    const rawRest = trimmed.slice('Charger type:'.length).trim();
+    const mappedRest = rawRest
+      .split(',')
+      .map((s) => {
+        const part = s.trim();
+        if (/^all$/i.test(part)) return '全部';
+        if (part === 'AC') return '交流 AC';
+        if (part === 'DC') return '直流 DC';
+        return part;
+      })
+      .join('、');
+    return `充电类型：${mappedRest}`;
   }
-  if (trimmed.startsWith('Ranges [')) {
-    return trimmed.replace('Ranges ', '续航基准 ').replace('[rated]', '[额定]').replace('[ideal]', '[理想]');
+  if (trimmed.startsWith('Ranges [') || trimmed.startsWith('Ranges (')) {
+    return trimmed
+      .replace('Ranges ', '续航基准 ')
+      .replace('[rated]', '[额定]')
+      .replace('[ideal]', '[理想]')
+      .replace('(rated)', '(额定)')
+      .replace('(ideal)', '(理想)');
   }
   if (trimmed.startsWith('Speed Histogram')) {
     return trimmed.replace('Speed Histogram', '速度分布直方图');
@@ -1218,6 +1284,8 @@ export function translateGrafanaLabel(lang: Lang, raw: string): string {
   if (trimmed.startsWith('Current ') && trimmed.endsWith(' efficiency')) {
     return `当前 ${trimmed.slice(8, -11).replace('rated', '额定').replace('ideal', '理想')} 基准能效`;
   }
+  if (trimmed === 'Ø Cost per 100 km') return '每百公里平均电费';
+  if (trimmed === 'Ø Cost per 100 mi') return '每百英里平均电费';
   if (trimmed.startsWith('Ø Cost per 100 ')) {
     return trimmed.replace('Ø Cost per 100 ', '每百公里平均电费 · ');
   }
@@ -1268,6 +1336,13 @@ const GRAFANA_OPTIONS_ZH: Record<string, string> = {
   '1h': '1小时',
   '3h': '3小时',
   '6h': '6小时',
+  'slope-adjusted': '坡度修正',
+  'by distance': '按距离',
+  '🚗 Driving': '🚗 行驶',
+  '🔋 Charging': '🔋 充电',
+  '🅿️ Parking': '🅿️ 停放',
+  '❓ Missing': '❓ 缺失',
+  '💾 Updating': '💾 更新',
 };
 
 export function translateGrafanaOption(lang: Lang, raw: string): string {
@@ -1303,6 +1378,29 @@ const DESC_PHRASES_ZH: [RegExp, string][] = [
   [/From here you can check if you have\s+incomplete data of \*\*Drives\*\*/is, '在此可排查是否存在未正常结束的**行程记录**（缺少结束时间）。若存在未闭合记录，可在「设置 → 高级 → 数据维护」中一键修复，或参考官方 [手动修复数据指南](https://docs.teslamate.org/docs/maintenance/manually_fixing_data)。'],
   [/From here you can check if you have\s+incomplete data of \*\*Charges\*\*/is, '在此可排查是否存在未正常结束的**充电记录**（缺少结束时间）。若存在未闭合记录，可在「设置 → 高级 → 数据维护」中一键修复，或参考官方 [手动修复数据指南](https://docs.teslamate.org/docs/maintenance/manually_fixing_data)。'],
   [/enable tracking planning and execution statistics/is, '如需开启 SQL 规划与执行统计，请参考官方 [pg_stat_statements 启用文档](https://docs.teslamate.org/docs/development#enable-pg_stat_statements-to-collect-query-statistics)。'],
+  [/This dashboard is meant to have a look of the Battery health/is, '本面板基于 TeslaMate 记录的历史数据评估电池健康状态；记录数据越多，衰减与满电容估算结果越准确。'],
+  [/# of Charging cycles" is estimated by dividing/is, '「等效循环次数」通过累计充入总电量除以新车可用容量估算；实际耗电量（行驶与停放）与续航效率共同反映电池长期健康度。'],
+  [/Derived Rated Efficiency that TeslaMate calculates/is, 'TeslaMate 根据历史充电过程自动推算的额定基准能耗；数据积累越充分，换算效率越精准，可用于推算电池满容与当前续航。'],
+  [/Browse your charges by Geofence, Location, Type, Cost and Duration/is, '可按地理围栏、地点、充电类型、费用与耗时筛选充电记录，快速统计充入电量、花费与平均度电单价。'],
+  [/Only End Battery Level of last Charging Process considered/is, '连续多段相邻充电仅采信最后一段充电的结束电量，用于统计各充电区间电量分布。'],
+  [/Only Start Battery Level of first Charging Process considered/is, '连续多段相邻充电仅采信首段充电的起始电量，用于统计出发前的低电量分布。'],
+  [/Open \*\*Drives\*\* or \*\*Charges\*\* can be active sessions/is, '处于「未闭合」状态的行程或充电可能是当前正在进行中的会话；若为历史异常残留，可在「设置 → 高级 → 数据维护」中进行修复。'],
+  [/These statistics can help you evaluate the efficiency of your indexes/is, '用于评估 PostgreSQL 索引扫描与命中效率；索引膨胀或频繁全表扫描时可结合此表排查。'],
+  [/Shared Buffers:.*amount of memory PostgreSQL/is, '共享缓冲区 (Shared Buffers)：PostgreSQL 用于缓存高频访问数据页与索引页的内存大小。'],
+  [/^\(Range lost while driving \* Efficiency\)/is, '(行驶消耗续航 × 车型基准效率) / 已记录行驶里程'],
+  [/^\(Range lost \* Efficiency\)/is, '(总续航损耗 × 车型基准效率) / 已记录行驶里程'],
+  [/^Distance of all logged drives$/is, '所选时间范围内已记录的全部行程总里程'],
+  [/^Average consumption over time grouped by time interval$/is, '按时间周期分组统计的平均行驶净能耗变化趋势'],
+  [/^Net consumption grouped by the average speed/is, '按单次行程平均车速区间分组统计的行驶净能耗分布'],
+  [/Shows how much energy has been recovered through regenerative braking/is, '展示通过动能回收系统收回的电量；该部分能量已折算计入「净消耗电量」结果中。'],
+  [/^Only distinguishes between online, offline and asleep\.$/is, '仅区分「在线」、「离线」与「休眠中」三种基础连接状态。'],
+  [/^based on any data ever recorded\.$/is, '基于数据库中历史以来全部可用状态记录计算。'],
+  [/^The average is calculated from 15-minute buckets/is, '基于 15 分钟分桶采样计算均值；「采样覆盖」表示所选周期内实际记录到温度数据的时段占比。'],
+  [/^For each day the thin line runs from the lowest/is, '每日细线上下端代表当日最低与最高气温，粗柱覆盖第 15% 至第 85% 分位区间（含 70% 观测样本）；红线反映当日采样覆盖率。'],
+  [/^Shared visit data for this car and the selected time range/is, '所选车辆与时间范围内的公共足迹查询数据源，被摘要、国家与城市面板复用。'],
+  [/^Blue: route driven in the selected time range/is, '蓝色轨迹为所选时间段内的行驶路线，橙色圆点标注行程起止或曾到访过的城市，悬停可查看停留天数。'],
+  [/^Click a city to list every day you were there\.$/is, '点击表格中的任意城市，即可联动展开曾到访该城市的全部日期。'],
+  [/^Days in the selected city for the car/is, '列出曾到访所选城市的每一天，点击日期可跳转查看当天行程明细。'],
   [/Based on the actual consumption divided by.*$/is, '按实际耗电量与净电池能量变化计算行驶能效。'],
   [/The battery capacity is estimated based on.*$/is, '电池可用容量根据单次较长充电过程充入电量与续航变化动态估算。'],
 ];

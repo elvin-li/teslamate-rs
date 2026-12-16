@@ -238,7 +238,7 @@ function CarCard({
                       {(summary.charging_state === 'Charging' || summary.plugged_in) && (
                         <tr>
                           <th>{t(lang, 'home.charging')}</th>
-                          <td class="is-size-7 is-tabular">
+                          <td class="is-tabular">
                             <div>
                               {summary.charger_power != null ? `${summary.charger_power} kW` : '—'}
                               {summary.charger_actual_current != null ? ` · ${summary.charger_actual_current} A` : ''}
@@ -247,7 +247,7 @@ function CarCard({
                                 ? ` · ${summary.charger_phases}~`
                                 : ''}
                             </div>
-                            <div class="has-text-grey">
+                            <div class="is-size-7 has-text-grey">
                               {t(lang, 'home.added')}: {summary.charge_energy_added != null ? `${summary.charge_energy_added.toFixed(2)} kWh` : '—'}
                               {summary.charge_limit_soc != null ? ` · ${t(lang, 'home.limit')}: ${summary.charge_limit_soc}%` : ''}
                               {summary.time_to_full_charge != null && summary.time_to_full_charge > 0
@@ -282,7 +282,7 @@ function CarCard({
                       {(summary.geofence || summary.latitude != null) && (
                         <tr>
                           <th>{t(lang, 'home.location')}</th>
-                          <td class="is-size-7">
+                          <td>
                             {summary.geofence ? (
                               <span>{summary.geofence}</span>
                             ) : (
@@ -291,7 +291,7 @@ function CarCard({
                               </span>
                             )}
                             {summary.elevation != null && (
-                              <span class="ml-1 has-text-grey">({summary.elevation} m)</span>
+                              <span class="ml-1 is-size-7 has-text-grey">({summary.elevation} m)</span>
                             )}
                           </td>
                         </tr>
@@ -300,7 +300,7 @@ function CarCard({
                       {summary.version && (
                         <tr>
                           <th>{t(lang, 'home.version')}</th>
-                          <td class="is-size-7">
+                          <td>
                             <a
                               href={`https://www.notateslaapp.com/software-updates/version/${encodeURIComponent(
                                 summary.version.split(' ')[0]
@@ -338,7 +338,7 @@ function CarCard({
             </div>
                 )}
 
-                <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.4rem' }}>
+                <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
                   <div class="buttons are-small mb-0">
                     <button type="button" class="button mb-0" onClick={() => onOpenDashboard('kOuP_Fggz', id)}>
                       {t(lang, 'home.btn_overview')}
@@ -358,7 +358,7 @@ function CarCard({
                     <button
                       type="button"
                       disabled={busy}
-                      class={`button is-small is-fullwidth mt-2 ${busy ? 'is-loading' : ''}`}
+                      class={`button is-small is-fullwidth ${busy ? 'is-loading' : ''}`}
                       onClick={() => onSleep(id)}
                     >
                       {t(lang, 'home.btn_try_sleep')}
@@ -368,7 +368,7 @@ function CarCard({
                     <button
                       type="button"
                       disabled={busy}
-                      class={`button is-small is-warning is-light is-fullwidth mt-2 ${busy ? 'is-loading' : ''}`}
+                      class={`button is-small is-warning is-light is-fullwidth ${busy ? 'is-loading' : ''}`}
                       onClick={() => onResume(id)}
                     >
                       {t(lang, 'home.btn_cancel_sleep')}
@@ -498,28 +498,30 @@ export function HomeView({
         const inc = incompleteMap[c.car.id];
         return inc && (inc.drives.length > 0 || inc.charges.length > 0);
       }) && (
-        <div class="notification is-warning is-light is-size-7 mb-4">
-          <strong>{t(lang, 'home.incomplete_title')}</strong>
-          {activeCars.map((c) => {
-            const inc = incompleteMap[c.car.id];
-            if (!inc || (inc.drives.length === 0 && inc.charges.length === 0)) return null;
-            return (
-              <span key={c.car.id} class="mr-3">
-                {c.car.name || c.car.vin}:{' '}
-                {inc.drives.length > 0 && (
-                  <a onClick={() => onOpenDashboard('Y8upc6ZRk', c.car.id)}>
-                    {t(lang, 'home.incomplete_drives', { n: inc.drives.length })}
-                  </a>
-                )}{' '}
-                {inc.charges.length > 0 && (
-                  <a onClick={() => onOpenDashboard('TSmNYvRRk', c.car.id)}>
-                    {t(lang, 'home.incomplete_charges', { n: inc.charges.length })}
-                  </a>
-                )}
-              </span>
-            );
-          })}
-          <span class="is-pulled-right">{t(lang, 'home.incomplete_hint')}</span>
+        <div class="notification is-warning is-light is-size-7 mb-4 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
+          <div>
+            <strong>{t(lang, 'home.incomplete_title')}</strong>
+            {activeCars.map((c) => {
+              const inc = incompleteMap[c.car.id];
+              if (!inc || (inc.drives.length === 0 && inc.charges.length === 0)) return null;
+              return (
+                <span key={c.car.id} class="mr-3">
+                  {c.car.name || c.car.vin}:{' '}
+                  {inc.drives.length > 0 && (
+                    <a onClick={() => onOpenDashboard('Y8upc6ZRk', c.car.id)}>
+                      {t(lang, 'home.incomplete_drives', { n: inc.drives.length })}
+                    </a>
+                  )}{' '}
+                  {inc.charges.length > 0 && (
+                    <a onClick={() => onOpenDashboard('TSmNYvRRk', c.car.id)}>
+                      {t(lang, 'home.incomplete_charges', { n: inc.charges.length })}
+                    </a>
+                  )}
+                </span>
+              );
+            })}
+          </div>
+          <span>{t(lang, 'home.incomplete_hint')}</span>
         </div>
       )}
 

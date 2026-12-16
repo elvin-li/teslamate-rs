@@ -216,8 +216,8 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
               />
             </div>
 
-            <div class="columns is-multiline mb-2">
-              <div class="column is-12-mobile is-4-tablet">
+            <div class="columns is-multiline is-align-items-flex-end mb-2">
+              <div class="column is-12-mobile is-12-tablet is-4-desktop">
                 <label class="label is-small">{t(lang, 'geo.billing')}</label>
                 <div class="select is-small is-fullwidth">
                   <select
@@ -234,7 +234,7 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
                   </select>
                 </div>
               </div>
-              <div class="column is-6-mobile is-4-tablet">
+              <div class="column is-6-mobile is-6-tablet is-4-desktop">
                 <label class="label is-small">{t(lang, 'geo.cost_unit')}</label>
                 <input
                   type="number"
@@ -248,7 +248,7 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
                   }}
                 />
               </div>
-              <div class="column is-6-mobile is-4-tablet">
+              <div class="column is-6-mobile is-6-tablet is-4-desktop">
                 <label class="label is-small">{t(lang, 'geo.session_fee')}</label>
                 <input
                   type="number"

@@ -130,13 +130,17 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
             if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
             const cvRaw = ci >= 0 ? Number(frameMatch.cols[ci]?.[r]) : undefined;
             const cv = cvRaw != null && Number.isFinite(cvRaw) ? cvRaw : undefined;
-            const meta = frameMatch.columns.map((_, idx) => {
-              const cfc = colConfigsInFrame[idx];
-              return {
-                label: colLabels[idx],
-                text: formatGrafanaValue(frameMatch.cols[idx]?.[r], cfc.unit, cfc.decimals, settings, cfc.mappings, lang),
-              };
-            });
+            const meta = frameMatch.columns
+              .map((col, idx) => {
+                if (col.name.endsWith('_id') || col.name.endsWith('_ts')) return null;
+                const cfc = colConfigsInFrame[idx];
+                const u = cfc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
+                return {
+                  label: colLabels[idx],
+                  text: formatGrafanaValue(frameMatch.cols[idx]?.[r], u, cfc.decimals, settings, cfc.mappings, lang),
+                };
+              })
+              .filter((x): x is { label: string; text: string } => x !== null);
             rawRows.push({ xv, yv, cv, meta });
           }
         } else {
@@ -211,13 +215,18 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         const baseColor =
           yFc.color ||
           (isLine ? (theme.isDark ? '#f87171' : '#e11d48') : chartPalette[si % chartPalette.length]);
-        const sName = sOpt?.name
+        const rawSName = sOpt?.name
           ? translateGrafanaLabel(lang, sOpt.name)
           : refId && /^median$/i.test(refId)
           ? lang === 'zh'
             ? '中位数趋势线'
             : 'Median'
           : resolveColLabel(yFc, yName, lang);
+        const sName = builtSeries.some((s) => s.name === rawSName)
+          ? lang === 'zh'
+            ? `${rawSName} (${isLine ? '趋势' : refId || si + 1})`
+            : `${rawSName} (${isLine ? 'Trend' : refId || si + 1})`
+          : rawSName;
 
         builtSeries.push({
           name: sName,
@@ -257,13 +266,17 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           const xv = Number(f.cols[xCol.idx]?.[r]);
           const yv = Number(f.cols[yc.idx]?.[r]);
           if (Number.isFinite(xv) && Number.isFinite(yv)) {
-            const meta = f.columns.map((_, idx) => {
-              const cfc = frameConfigs[idx];
-              return {
-                label: frameLabels[idx],
-                text: formatGrafanaValue(f.cols[idx]?.[r], cfc.unit, cfc.decimals, settings, cfc.mappings, lang),
-              };
-            });
+            const meta = f.columns
+              .map((col, idx) => {
+                if (col.name.endsWith('_id') || col.name.endsWith('_ts')) return null;
+                const cfc = frameConfigs[idx];
+                const u = cfc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
+                return {
+                  label: frameLabels[idx],
+                  text: formatGrafanaValue(f.cols[idx]?.[r], u, cfc.decimals, settings, cfc.mappings, lang),
+                };
+              })
+              .filter((x): x is { label: string; text: string } => x !== null);
             pts.push(buildPointItem(xv, yv, meta));
           }
         }
@@ -274,8 +287,14 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         const c =
           yc.fc.color ||
           (isLine ? (theme.isDark ? '#f87171' : '#e11d48') : chartPalette[fi % chartPalette.length]);
+        const baseLbl = frameLabels[yc.idx];
+        const sName = builtSeries.some((s) => s.name === baseLbl)
+          ? lang === 'zh'
+            ? `${baseLbl} (${isLine ? '趋势' : f.ref_id || fi + 1})`
+            : `${baseLbl} (${isLine ? 'Trend' : f.ref_id || fi + 1})`
+          : baseLbl;
         builtSeries.push({
-          name: frameLabels[yc.idx],
+          name: sName,
           type: isLine ? 'line' : 'scatter',
           z: isLine ? 10 : 4,
           showSymbol: true,
@@ -325,10 +344,12 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         itemGap: 12,
         textStyle: { color: theme.muted, fontSize: 11 },
       },
-      grid: { left: 52, right: 16, top: 12, bottom: builtSeries.length > 1 ? 34 : 24 },
+      grid: { left: 10, right: 14, top: 14, bottom: builtSeries.length > 1 ? 36 : 26, containLabel: true },
       xAxis: {
         type: 'value',
         name: xAxisName,
+        nameLocation: 'middle',
+        nameGap: 22,
         nameTextStyle: { color: theme.muted, fontSize: 10 },
         scale: true,
         axisLabel: {

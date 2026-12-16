@@ -6,10 +6,17 @@ import {
   GrafanaQueryResponse,
   NormalizedDashboard,
   NormalizedPanel,
+  PanelQueryResult,
   TimeRangeQuery,
 } from '../../lib/api';
+import {
+  applyGrafanaTransformations,
+  reduceColumnValues,
+  resolveFieldConfig,
+} from '../../lib/grafanaTransforms';
 import { Lang, t, translateGrafanaLabel, translateGrafanaOption } from '../../lib/i18n';
 import { GrafanaPanelRenderer } from '../../components/GrafanaPanelRenderer';
+import { MobileSpan, resolvePanelFrames, selectTargetColumns } from '../../components/grafana/utils';
 
 const EMPTY_VAR_TEXTS: Record<string, string> = {};
 
@@ -139,8 +146,7 @@ function computeNormalizedPositions(panels: NormalizedPanel[]): PositionedPanel[
     const x = Math.max(0, Math.min(23, p.grid_pos?.x ?? 0));
     const w = Math.min(24 - x, Math.max(1, p.grid_pos?.w ?? 12));
     const y = Math.max(0, p.grid_pos?.y ?? 0);
-    const minH = p.panel_type === 'bargauge' ? 4 : p.panel_type === 'text' ? 3 : 2;
-    const h = Math.max(minH, p.grid_pos?.h ?? 6);
+    const h = Math.max(2, p.grid_pos?.h ?? 6);
     return { p, x, w, y, h };
   });
 
@@ -177,12 +183,162 @@ function computeNormalizedPositions(panels: NormalizedPanel[]): PositionedPanel[
     return {
       panel: r.p,
       gridStyle: {
-        gridColumn: `${r.x + 1} / span ${r.w}`,
-        gridRow: `${startRow} / span ${span}`,
-      },
+        '--gf-col': `${r.x + 1} / span ${r.w}`,
+        '--gf-row': `${startRow} / span ${span}`,
+      } as Record<string, string>,
       heightPx,
     };
   });
+}
+
+type MobileTier = 'full' | 'half' | 'third-eligible';
+
+function classifyMobilePanel(
+  panel: NormalizedPanel,
+  allResults: Record<string, PanelQueryResult> | undefined,
+  vars: Record<string, string>
+): { tier: MobileTier; hasSpark: boolean } {
+  const w = panel.grid_pos?.w ?? 12;
+  const h = panel.grid_pos?.h ?? 6;
+  if (panel.panel_type === 'gauge') {
+    return { tier: w <= 4 ? 'third-eligible' : 'half', hasSpark: false };
+  }
+  if (panel.panel_type === 'bargauge') {
+    const disp = String(panel.field_config?.defaults?.displayName || '');
+    const res = allResults?.[String(panel.id)];
+    const frames = resolvePanelFrames(res, allResults);
+    if (frames.length > 0) {
+      const { table } = applyGrafanaTransformations(frames, panel.transformations, vars);
+      const hasLabelRows = table.columns.some((c) => c.kind === 'string') && table.rows.length > 1;
+      const numCols = table.columns.filter((c) => c.kind === 'number').length;
+      return { tier: !hasLabelRows && numCols <= 1 && h <= 3 ? 'half' : 'full', hasSpark: false };
+    }
+    const multiHint =
+      h > 3 ||
+      disp.includes('__cell') ||
+      (panel.transformations || []).some(
+        (tr: any) => tr?.id === 'filterFieldsByName' && tr?.options?.include?.pattern
+      );
+    return { tier: multiHint ? 'full' : 'half', hasSpark: false };
+  }
+  if (panel.panel_type !== 'stat') {
+    return { tier: 'full', hasSpark: false };
+  }
+
+  const unit = String(panel.field_config?.defaults?.unit || '');
+  const ori = panel.options?.orientation || 'auto';
+  const gm = panel.options?.graphMode || 'none';
+  const res = allResults?.[String(panel.id)];
+  const frames = resolvePanelFrames(res, allResults);
+
+  if (frames.length > 0) {
+    const { table, dynamicConfig } = applyGrafanaTransformations(frames, panel.transformations, vars);
+    const colConfigs = table.columns.map((c) => resolveFieldConfig(panel, c, vars, dynamicConfig));
+    const colIndices = selectTargetColumns(table.columns, colConfigs, panel.options?.reduceOptions?.fields).filter(
+      (idx) => {
+        const col = table.columns[idx];
+        const fc = colConfigs[idx];
+        return (
+          col?.kind !== 'time' ||
+          table.columns.length === 1 ||
+          fc?.unit === 'dateTimeAsLocal' ||
+          Boolean(fc?.unit && fc.unit.startsWith('time:'))
+        );
+      }
+    );
+    const timeIdx = table.columns.findIndex((c) => c.kind === 'time');
+    const hasSpark = gm === 'area' && timeIdx >= 0 && table.rows.length > 1;
+    const itemCount = colIndices.length;
+    const useHoriz = itemCount >= 2 && (ori === 'horizontal' || (w >= 5 && h >= 5)) && !hasSpark;
+    let wideSingle = unit === 'dateTimeAsLocal' || unit.startsWith('time:');
+    if (!wideSingle && itemCount === 1) {
+      const idx = colIndices[0];
+      const fc = colConfigs[idx];
+      const colUnit = fc?.unit || unit;
+      if (colUnit === 'dateTimeAsLocal' || colUnit.startsWith('time:') || table.columns[idx]?.kind === 'time') {
+        wideSingle = true;
+      }
+      const calc = panel.options?.reduceOptions?.calcs?.[0] || 'lastNotNull';
+      const rawVal = reduceColumnValues(table.rows, idx, calc);
+      if (typeof rawVal === 'string' && rawVal.trim().length > 14) wideSingle = true;
+    }
+    if (itemCount >= 3 || useHoriz || wideSingle) return { tier: 'full', hasSpark: false };
+    return { tier: 'half', hasSpark };
+  }
+
+  const targets = panel.targets || [];
+  const trfs = panel.transformations || [];
+  const trfIds = new Set(trfs.map((x: any) => x?.id));
+  const filterNames: string[] | undefined = trfs.find((x: any) => x?.id === 'filterFieldsByName')
+    ?.options?.include?.names;
+  const roFields = String(panel.options?.reduceOptions?.fields || '');
+  let estItems = 1;
+  if (filterNames?.length) {
+    estItems =
+      filterNames.length === 2 &&
+      filterNames.includes('distance_km') &&
+      filterNames.includes('distance_mi')
+        ? 1
+        : filterNames.length;
+  } else if (targets.length >= 2 && !trfIds.has('joinByField')) {
+    estItems = targets.length;
+  } else if (/outside|inside/i.test(roFields)) {
+    estItems = 4;
+  }
+  const useHoriz = estItems >= 2 && (ori === 'horizontal' || (w >= 5 && h >= 5));
+  const hasSpark =
+    gm === 'area' && targets.some((t) => /\bas\s+time\b|\$__timeGroupAlias/i.test(t.raw_sql || ''));
+  const wideStatic =
+    unit === 'dateTimeAsLocal' ||
+    unit.startsWith('time:') ||
+    panel.title === 'Odometer (From - To)' ||
+    (!panel.title && w >= 6 && h >= 4 && targets.some((t) => /CONCAT_WS/i.test(t.raw_sql || ''))) ||
+    targets.some((t) => /pg_stat_statements_info_last_reset/i.test(t.raw_sql || ''));
+  if (estItems >= 3 || useHoriz || wideStatic) return { tier: 'full', hasSpark: false };
+  return { tier: 'half', hasSpark };
+}
+
+function packMobileSpans(
+  panels: NormalizedPanel[],
+  allResults: Record<string, PanelQueryResult> | undefined,
+  vars: Record<string, string>
+): Map<number, MobileSpan> {
+  const out = new Map<number, MobileSpan>();
+  const cls = panels.map((p) => ({
+    p,
+    ...classifyMobilePanel(p, allResults, vars),
+  }));
+
+  let i = 0;
+  while (i < cls.length) {
+    if (cls[i].tier === 'full') {
+      out.set(cls[i].p.id, 'full');
+      i++;
+      continue;
+    }
+    const runSpark = cls[i].hasSpark;
+    let j = i + 1;
+    while (j < cls.length && cls[j].tier !== 'full' && cls[j].hasSpark === runSpark) {
+      j++;
+    }
+    const len = j - i;
+    const allThirdEligible = cls.slice(i, j).every((x) => x.tier === 'third-eligible');
+    if (allThirdEligible && len % 3 === 0) {
+      for (let k = i; k < j; k++) out.set(cls[k].p.id, 'third');
+    } else if (len === 1) {
+      out.set(cls[i].p.id, 'full');
+    } else if (len % 2 === 0) {
+      for (let k = i; k < j; k++) out.set(cls[k].p.id, 'half');
+    } else {
+      for (let k = i; k < j; k++) out.set(cls[k].p.id, 'half');
+      const w0 = cls[i].p.grid_pos?.w ?? 12;
+      const w1 = cls[i + 1].p.grid_pos?.w ?? 12;
+      const heroIdx = runSpark || w0 > w1 ? i : j - 1;
+      out.set(cls[heroIdx].p.id, 'full');
+    }
+    i = j;
+  }
+  return out;
 }
 
 export function GrafanaDashboardView({
@@ -238,7 +394,7 @@ export function GrafanaDashboardView({
       .then((d) => {
         if (!alive) return;
         setDash(d);
-        const effDefaultFrom = uid === 'zm7wN6Zgz' ? 'now-30d' : d.time_from;
+        const effDefaultFrom = isDetailDash ? 'now-30d' : d.time_from;
         onDashLoaded?.(effDefaultFrom);
         const initCollapsed: Record<number, boolean> = {};
         const initVars: Record<string, string> = { car_id: String(carId) };
@@ -289,7 +445,7 @@ export function GrafanaDashboardView({
     const reqKey = curDetailKey;
     setDetailLoading(true);
     const varKey = isDriveDetail ? 'drive_id' : 'charging_process_id';
-    const defaultRange = isDriveDetail
+    const defaultRange = isDetailDash
       ? '30d'
       : (dash.time_from || '').replace(/^now-/, '').trim() || '30d';
     const rangeArg = timeRange.from || timeRange.to ? undefined : (timeRange.range || defaultRange);
@@ -370,8 +526,8 @@ export function GrafanaDashboardView({
   }, [uid, dash?.uid, dash?.time_from, carId, timeRange.range, timeRange.from, timeRange.to, timeRange.nonce, settings.unit_of_length, curDetailKey]);
 
   const currentRangeMs = useMemo(
-    () => (dash ? resolveRangeMs(timeRange, isDriveDetail ? 'now-30d' : dash.time_from) : {}),
-    [dash, isDriveDetail, timeRange.range, timeRange.from, timeRange.to, timeRange.nonce]
+    () => (dash ? resolveRangeMs(timeRange, isDetailDash ? 'now-30d' : dash.time_from) : {}),
+    [dash, isDetailDash, timeRange.range, timeRange.from, timeRange.to, timeRange.nonce]
   );
 
   useEffect(() => {
@@ -470,6 +626,21 @@ export function GrafanaDashboardView({
     }));
   }, [dash, collapsedRows]);
 
+  const mobSpanById = useMemo(() => {
+    const m = new Map<number, MobileSpan>();
+    const activeVars = qres?.resolved_vars || vars;
+    for (const sec of sections) {
+      if (sec.collapsed || !sec.panels.length) continue;
+      const packed = packMobileSpans(
+        sec.panels.map((x) => x.panel),
+        qres?.panels,
+        activeVars
+      );
+      packed.forEach((v, k) => m.set(k, v));
+    }
+    return m;
+  }, [sections, qres?.panels, qres?.resolved_vars, vars]);
+
   if (loading && !dash) {
     return <div class="box has-text-centered py-6 is-size-7 has-text-grey">{t(lang, 'common.loading')}</div>;
   }
@@ -493,7 +664,16 @@ export function GrafanaDashboardView({
           class="box py-2 px-3 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center gf-toolbar"
           style={{ gap: '0.5rem', marginBottom: 0 }}
         >
-          <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.65rem' }}>
+          <div
+            class={`is-flex is-flex-wrap-wrap is-align-items-center gf-toolbar-controls ${
+              isDetailDash
+                ? 'is-detail-toolbar'
+                : visibleTemplateVars.length === 1
+                ? 'is-single-var'
+                : ''
+            }`}
+            style={{ gap: '0.65rem' }}
+          >
             {isDriveDetail && (
               <div class="gf-mode-switch" role="tablist" aria-label={lang === 'zh' ? '行程分析模式' : 'Drive mode'}>
                 <button
@@ -526,8 +706,8 @@ export function GrafanaDashboardView({
               </div>
             )}
             {isDetailDash && (
-              <div class="field is-grouped is-align-items-center mb-0">
-                <label class="label is-small mb-0 mr-1">
+              <div class="field is-grouped is-align-items-center mb-0 gf-detail-field">
+                <label class="label is-small mb-0">
                   {lang === 'zh'
                     ? isDriveDetail
                       ? `选择行程 (${detailOptions.length}):`
@@ -543,7 +723,7 @@ export function GrafanaDashboardView({
                       : `Aggregating ${detailOptions.length} drives in range`}
                   </span>
                 ) : (
-                <div class="is-flex is-align-items-center gf-detail-row" style={{ gap: '0.3rem', flex: '1 1 220px', maxWidth: '100%', minWidth: 0 }}>
+                <div class="is-flex is-align-items-center gf-detail-row" style={{ gap: '0.3rem', maxWidth: '100%', minWidth: 0 }}>
                   <button
                     type="button"
                     class="button is-small mb-0"
@@ -629,8 +809,8 @@ export function GrafanaDashboardView({
                   ? allOptVal
                   : rawCur;
               return (
-                <div key={tv.name} class="field is-grouped is-align-items-center mb-0">
-                  <label class="label is-small mb-0 mr-1">
+                <div key={tv.name} class="field is-grouped is-align-items-center mb-0 gf-var-field">
+                  <label class="label is-small mb-0">
                     {lbl}
                     {needsColon ? ':' : ''}
                   </label>
@@ -658,8 +838,7 @@ export function GrafanaDashboardView({
                   ) : (
                     <input
                       type="text"
-                      class="input is-small"
-                      style={{ width: '110px' }}
+                      class="input is-small gf-var-input"
                       value={draftVars[tv.name] ?? vars[tv.name] ?? tv.current ?? ''}
                       onInput={(e) => {
                         const val = (e.target as HTMLInputElement).value;
@@ -692,14 +871,16 @@ export function GrafanaDashboardView({
             })}
           </div>
 
-          <div class="is-size-7 has-text-grey is-tabular">
-            {querying ? (
+          <div class="is-size-7 has-text-grey is-tabular gf-toolbar-meta">
+            {querying || (isDetailDash && (!detailLoaded || detailLoading)) ? (
               <span>{t(lang, 'common.querying')}</span>
             ) : qres ? (
               <span>
                 {visiblePanelCount} {t(lang, 'common.panels')} · {qres.elapsed_ms} ms
                 {qres.cached ? ` · ${t(lang, 'common.cached')}` : ''}
               </span>
+            ) : isDetailDash && detailLoaded && detailOptions.length === 0 ? (
+              <span>0 {t(lang, 'common.rows')}</span>
             ) : (
               <span>{t(lang, 'common.querying')}</span>
             )}
@@ -769,6 +950,7 @@ export function GrafanaDashboardView({
                       lang={lang}
                       gridStyle={gridStyle}
                       panelHeightPx={heightPx}
+                      mobSpan={mobSpanById.get(panel.id) ?? 'full'}
                       onOpenDrive={onOpenDrive}
                       onOpenCharge={onOpenCharge}
                       onOpenDashboard={onOpenDashboard}

@@ -5,7 +5,12 @@ import {
   formatGrafanaValue,
   resolveFieldConfig,
 } from '../lib/grafanaTransforms';
-import { t, translateGrafanaLabel, translatePanelDescription } from '../lib/i18n';
+import {
+  t,
+  translateDashboardTitle,
+  translateGrafanaLabel,
+  translatePanelDescription,
+} from '../lib/i18n';
 import { useThemeColors } from '../lib/themeStore';
 import { EChart } from './EChart';
 import { StateTimelinePanel } from './GrafanaWidgets';
@@ -27,6 +32,21 @@ import {
 } from './grafana/utils';
 import { XyChartPanel } from './grafana/XyChartPanel';
 
+function useIsMobileViewport(): boolean {
+  const [isMobile, setIsMobile] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth <= 768
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(max-width: 768px)');
+    const sync = () => setIsMobile(mq.matches);
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, []);
+  return isMobile;
+}
+
 export function GrafanaPanelRenderer({
   panel,
   result,
@@ -39,6 +59,7 @@ export function GrafanaPanelRenderer({
   lang,
   gridStyle: externalGridStyle,
   panelHeightPx,
+  mobSpan = 'full',
   onOpenDrive,
   onOpenCharge,
   onOpenDashboard,
@@ -47,6 +68,7 @@ export function GrafanaPanelRenderer({
 }: GrafanaPanelProps) {
   const [infoOpen, setInfoOpen] = useState(false);
   const theme = useThemeColors();
+  const isMobile = useIsMobileViewport();
 
   useEffect(() => {
     if (!infoOpen) return;
@@ -72,15 +94,34 @@ export function GrafanaPanelRenderer({
   const isNarrow = panelW <= 3;
   const isUltraNarrow = panelW <= 2;
   const fallbackGridStyle: Record<string, string> = {
-    gridColumn: `${(panel.grid_pos?.x ?? 0) + 1} / span ${Math.min(24, Math.max(1, panelW))}`,
-    gridRowEnd: `span ${Math.max(2, panel.grid_pos?.h ?? 6)}`,
+    '--gf-col': `${(panel.grid_pos?.x ?? 0) + 1} / span ${Math.min(24, Math.max(1, panelW))}`,
+    '--gf-row': `auto / span ${Math.max(2, panel.grid_pos?.h ?? 6)}`,
   };
   const gridStyle = externalGridStyle || fallbackGridStyle;
   const approxH = panelHeightPx ?? (panel.grid_pos?.h ?? 7) * 22;
-  const chartHeight = Math.max(88, approxH - 30);
-  const panelCls = `gf-panel ${infoOpen ? 'is-info-open' : ''} ${isNarrow ? 'is-narrow' : ''} ${
-    isUltraNarrow ? 'is-ultra-narrow' : ''
-  }`;
+  const hasHeader = Boolean(title || panel.description || panel.time_from);
+  const chromeH = hasHeader ? (isNarrow && !isMobile ? 48 : 40) : 18;
+  const rawChartHeight = Math.max(66, approxH - chromeH);
+  const chartHeight = isMobile
+    ? panel.panel_type === 'gauge'
+      ? mobSpan === 'third'
+        ? 84
+        : Math.min(rawChartHeight, 104)
+      : panel.panel_type === 'piechart'
+      ? Math.min(rawChartHeight, 240)
+      : panel.panel_type === 'geomap'
+      ? Math.min(Math.max(220, rawChartHeight), 290)
+      : Math.min(Math.max(200, rawChartHeight), 280)
+    : rawChartHeight;
+  const isAutoHeightPanel =
+    panel.panel_type === 'stat' ||
+    panel.panel_type === 'text' ||
+    panel.panel_type === 'dashlist' ||
+    panel.panel_type === 'state-timeline' ||
+    panel.panel_type === 'bargauge';
+  const panelCls = `gf-panel gf-mob-${mobSpan} ${isAutoHeightPanel ? 'gf-panel-auto' : ''} ${
+    infoOpen ? 'is-info-open' : ''
+  } ${isNarrow ? 'is-narrow' : ''} ${isUltraNarrow ? 'is-ultra-narrow' : ''}`;
   const popoverAlignLeft = (panel.grid_pos?.x ?? 0) < 12;
   const chartPalette = theme.palette?.length ? theme.palette : PALETTE;
   const toggleInfo = () => setInfoOpen((v) => !v);
@@ -133,7 +174,7 @@ export function GrafanaPanelRenderer({
               class="button is-small is-light"
               onClick={() => onOpenDashboard?.(q.uid)}
             >
-              {translateGrafanaLabel(lang, q.name)}
+              {translateDashboardTitle(lang, q.name)}
             </button>
           ))}
         </div>
@@ -179,6 +220,7 @@ export function GrafanaPanelRenderer({
     chartHeight,
     panelW,
     isNarrow,
+    isMobile,
     panelCls,
     gridStyle,
     infoOpen,
@@ -217,7 +259,7 @@ export function GrafanaPanelRenderer({
       }
     }
     return (
-      <div style={gridStyle}>
+      <div class="gf-mob-full" style={gridStyle}>
         <StateTimelinePanel title={title} spans={spans} lang={lang} height={approxH} />
       </div>
     );
@@ -236,17 +278,27 @@ export function GrafanaPanelRenderer({
         }))
         .filter((x) => !Number.isNaN(x.value));
     } else {
-      pieData = table.rows.map((r, i) => ({
-        name: trimTrailingComma(
-          translateGrafanaLabel(lang, strIdx >= 0 ? String(r[strIdx] ?? `#${i + 1}`) : `#${i + 1}`)
-        ),
-        value: Number(r[numIdx >= 0 ? numIdx : 0] ?? 0),
-      }));
+      pieData = table.rows.map((r, i) => {
+        const rawSlice = strIdx >= 0 ? String(r[strIdx] ?? `#${i + 1}`) : `#${i + 1}`;
+        const sliceFc = resolveFieldConfig(
+          panel,
+          { name: rawSlice, kind: 'number' },
+          vars,
+          dynamicConfig,
+          varTexts
+        );
+        return {
+          name: trimTrailingComma(translateGrafanaLabel(lang, rawSlice)),
+          value: Number(r[numIdx >= 0 ? numIdx : 0] ?? 0),
+          ...(sliceFc.color ? { itemStyle: { color: sliceFc.color } } : {}),
+        };
+      });
     }
     const pieFc = numIdx >= 0 ? colConfigs[numIdx] : colConfigs[0];
     const pieTotal = pieData.reduce((s, d) => s + (d.value > 0 ? d.value : 0), 0);
-    const pieLegendH = pieData.length > 0 ? Math.min(96, pieData.length * 22 + 10) : 0;
-    const pieChartH = Math.max(135, chartHeight - pieLegendH);
+    const pieLegendH = pieData.length > 0 ? Math.min(96, pieData.length * 22 + 12) : 0;
+    const rawPieH = Math.max(110, chartHeight - pieLegendH - 8);
+    const pieChartH = isMobile ? Math.min(rawPieH, 175) : rawPieH;
     const pieTotalText =
       pieTotal > 0
         ? pieFc?.unit
@@ -299,7 +351,7 @@ export function GrafanaPanelRenderer({
                   itemStyle: {
                     borderRadius: 4,
                     borderWidth: 2,
-                    borderColor: theme.isDark ? '#141922' : '#ffffff',
+                    borderColor: theme.surface,
                   },
                   label: {
                     show: true,
@@ -440,7 +492,7 @@ export function GrafanaPanelRenderer({
               {
                 type: 'heatmap',
                 data: pts,
-                itemStyle: { borderColor: theme.isDark ? '#181b1f' : '#ffffff', borderWidth: 1 },
+                itemStyle: { borderColor: theme.surface, borderWidth: 1 },
               },
             ],
           }}
@@ -499,21 +551,23 @@ export function GrafanaPanelRenderer({
               formatter: (params: any) => {
                 const p = Array.isArray(params) ? params[0] : params;
                 const d = p?.data || [];
-                const openV = d[1];
-                const closeV = d[2];
-                const lowV = d[3];
-                const highV = d[4];
+                const openV = Number(d[1]);
+                const closeV = Number(d[2]);
+                const lowV = Number(d[3]);
+                const highV = Number(d[4]);
+                const p85V = Number.isFinite(openV) && Number.isFinite(closeV) ? Math.max(openV, closeV) : closeV;
+                const p15V = Number.isFinite(openV) && Number.isFinite(closeV) ? Math.min(openV, closeV) : openV;
                 const uStr = `°${settings.unit_of_temperature}`;
                 const fmt = (v: any) => (Number.isFinite(Number(v)) ? `${Number(v).toFixed(1)} ${uStr}` : '—');
                 return [
                   `<div style="font-weight:600;margin-bottom:4px">${p?.axisValue ?? ''}</div>`,
                   lang === 'zh'
-                    ? `最高气温：${fmt(highV)}<br/>85% 分位：${fmt(closeV)}<br/>15% 分位：${fmt(openV)}<br/>最低气温：${fmt(lowV)}`
-                    : `Max: ${fmt(highV)}<br/>P85: ${fmt(closeV)}<br/>P15: ${fmt(openV)}<br/>Min: ${fmt(lowV)}`,
+                    ? `最高气温：${fmt(highV)}<br/>85% 分位：${fmt(p85V)}<br/>15% 分位：${fmt(p15V)}<br/>最低气温：${fmt(lowV)}`
+                    : `Max: ${fmt(highV)}<br/>P85: ${fmt(p85V)}<br/>P15: ${fmt(p15V)}<br/>Min: ${fmt(lowV)}`,
                 ].join('');
               },
             },
-            grid: { left: 52, right: 18, top: 24, bottom: 28 },
+            grid: { left: 10, right: 14, top: 20, bottom: 20, containLabel: true },
             xAxis: { type: 'category', data: cats, axisLabel: { color: theme.muted, fontSize: 10 } },
             yAxis: {
               type: 'value',

@@ -45,7 +45,13 @@ interface Props {
   onHoverTimeMs?: (tsMs: number | null) => void;
 }
 
-function withThemeTooltip(option: EChartsCoreOption, isDark: boolean): EChartsCoreOption {
+function withThemeTooltip(
+  option: EChartsCoreOption,
+  isDark: boolean,
+  surface: string,
+  border: string,
+  text: string
+): EChartsCoreOption {
   const tip = (option as any)?.tooltip;
   if (tip === false || tip?.show === false) {
     return { ...(option as any), animation: false };
@@ -53,15 +59,15 @@ function withThemeTooltip(option: EChartsCoreOption, isDark: boolean): EChartsCo
   const mergedTip = {
     appendToBody: true,
     confine: true,
-    backgroundColor: isDark ? 'rgba(19, 23, 32, 0.96)' : 'rgba(255, 255, 255, 0.97)',
-    borderColor: isDark ? 'rgba(148, 163, 184, 0.28)' : 'rgba(15, 23, 42, 0.14)',
+    backgroundColor: surface,
+    borderColor: border,
     borderWidth: 1,
     padding: [8, 10],
     extraCssText: isDark
       ? 'box-shadow: 0 8px 24px rgba(0,0,0,0.45); border-radius: 8px; max-width: 360px;'
       : 'box-shadow: 0 8px 24px rgba(15,23,42,0.14); border-radius: 8px; max-width: 360px;',
     textStyle: {
-      color: isDark ? '#e2e8f0' : '#1e293b',
+      color: text,
       fontSize: 12,
       ...(tip?.textStyle || {}),
     },
@@ -75,7 +81,7 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
   const chartRef = useRef<echarts.ECharts | null>(null);
   const hoverRef = useRef(onHoverTimeMs);
   hoverRef.current = onHoverTimeMs;
-  const { isDark } = useThemeColors();
+  const { isDark, surface, border, text } = useThemeColors();
 
   useEffect(() => {
     const el = hostRef.current;
@@ -113,7 +119,7 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
-    const nextOpt = withThemeTooltip(option, isDark);
+    const nextOpt = withThemeTooltip(option, isDark, surface, border, text);
     try {
       chart.setOption(nextOpt, true);
     } catch (err) {
@@ -141,7 +147,7 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
         console.error('EChart setOption retry failed:', retryErr);
       }
     }
-  }, [option, isDark]);
+  }, [option, isDark, surface, border, text]);
 
   useEffect(() => {
     if (chartRef.current) {

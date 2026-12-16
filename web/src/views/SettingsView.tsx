@@ -390,29 +390,26 @@ export function SettingsView({
                   <label class="label">{t(lang, 'set.req')}</label>
                 </div>
                 <div class="field-body">
-                  <div class="field">
-                    <label class="checkbox mr-4">
+                  <div class="field is-flex is-flex-wrap-wrap" style={{ gap: '0.45rem 1rem' }}>
+                    <label class="checkbox">
                       <input
                         type="checkbox"
-                        class="mr-1"
                         checked={cs.req_not_unlocked}
                         onChange={(e) => saveCar({ req_not_unlocked: (e.target as HTMLInputElement).checked })}
                       />
                       {t(lang, 'set.req_locked')}
                     </label>
-                    <label class="checkbox mr-4">
+                    <label class="checkbox">
                       <input
                         type="checkbox"
-                        class="mr-1"
                         checked={cs.free_supercharging}
                         onChange={(e) => saveCar({ free_supercharging: (e.target as HTMLInputElement).checked })}
                       />
                       {t(lang, 'set.req_free_suc')}
                     </label>
-                    <label class="checkbox mr-4">
+                    <label class="checkbox">
                       <input
                         type="checkbox"
-                        class="mr-1"
                         checked={cs.use_streaming_api}
                         onChange={(e) => saveCar({ use_streaming_api: (e.target as HTMLInputElement).checked })}
                       />
@@ -421,7 +418,6 @@ export function SettingsView({
                     <label class="checkbox">
                       <input
                         type="checkbox"
-                        class="mr-1"
                         checked={cs.lfp_battery}
                         onChange={(e) => saveCar({ lfp_battery: (e.target as HTMLInputElement).checked })}
                       />
@@ -1148,10 +1144,9 @@ export function SettingsView({
                     />
                   </div>
                   <div class="column is-4 is-flex is-align-items-flex-end">
-                    <label class="checkbox is-size-7">
+                    <label class="checkbox is-size-7" style={{ minHeight: '30px' }}>
                       <input
                         type="checkbox"
-                        class="mr-1"
                         checked={!!cloudForm.encrypt}
                         onChange={(e) => setCloudForm({ ...cloudForm, encrypt: (e.target as HTMLInputElement).checked })}
                       />

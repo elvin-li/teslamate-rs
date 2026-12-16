@@ -29,30 +29,62 @@ function StatSparkline({
   color: string;
 }) {
   if (points.length < 2) return null;
-  const xs = points.map((p) => p[0]);
-  const ys = points.map((p) => p[1]);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
+  let sampled = points;
+  if (points.length > 72) {
+    const bucketCount = 64;
+    const step = points.length / bucketCount;
+    const buckets: [number, number][] = [];
+    for (let i = 0; i < bucketCount; i++) {
+      const s = Math.floor(i * step);
+      const e = Math.min(points.length, Math.floor((i + 1) * step));
+      let sx = 0;
+      let sy = 0;
+      let cnt = 0;
+      for (let j = s; j < e; j++) {
+        sx += points[j][0];
+        sy += points[j][1];
+        cnt++;
+      }
+      if (cnt > 0) buckets.push([sx / cnt, sy / cnt]);
+    }
+    if (buckets.length >= 2) sampled = buckets;
+  }
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of sampled) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
   const spanX = Math.max(1, maxX - minX);
   const spanY = Math.max(1e-6, maxY - minY);
-  const coords = points.map(([x, y]) => {
+  const coords = sampled.map(([x, y]) => {
     const px = ((x - minX) / spanX) * 120;
-    const py = 26 - ((y - minY) / spanY) * 22;
+    const py = 30 - ((y - minY) / spanY) * 20;
     return [Number(px.toFixed(1)), Number(py.toFixed(1))] as [number, number];
   });
   const line = coords.map(([x, y]) => `${x},${y}`).join(' ');
-  const area = `0,28 ${line} 120,28`;
+  const area = `0,32 ${line} 120,32`;
   return (
     <svg
-      viewBox="0 0 120 28"
+      viewBox="0 0 120 32"
       preserveAspectRatio="none"
-      style={{ width: '100%', height: '24px', marginTop: '0.35rem', display: 'block', flexShrink: 0 }}
+      style={{ width: '100%', height: '26px', marginTop: '0.2rem', display: 'block', flexShrink: 0 }}
       aria-hidden="true"
     >
       <polygon points={area} fill={color} fill-opacity="0.14" />
-      <polyline points={line} fill="none" stroke={color} stroke-width="1.6" stroke-linejoin="round" />
+      <polyline
+        points={line}
+        fill="none"
+        stroke={color}
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        vector-effect="non-scaling-stroke"
+      />
     </svg>
   );
 }
@@ -69,6 +101,7 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
     chartPalette,
     panelW,
     isNarrow,
+    isMobile,
     panelCls,
     gridStyle,
     infoOpen,
@@ -77,11 +110,26 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
   } = ctx;
 
   const defaults = panel.field_config?.defaults || {};
-  const calc = panel.options?.reduceOptions?.calcs?.[0] || 'lastNotNull';
+  const rawCalc = panel.options?.reduceOptions?.calcs?.[0] || 'lastNotNull';
+  const calc =
+    panel.options?.reduceOptions?.values === true && table.rows.length === 1 && rawCalc === 'count'
+      ? 'lastNotNull'
+      : rawCalc;
   const reduceFieldsPat: string | undefined = panel.options?.reduceOptions?.fields;
+  const hasExplicitPat = Boolean(reduceFieldsPat && reduceFieldsPat !== '' && reduceFieldsPat !== '/.*/');
 
   const colIndices = selectTargetColumns(table.columns, colConfigs, reduceFieldsPat).filter(
-    (idx) => table.columns[idx]?.kind !== 'time' || table.columns.length === 1
+    (idx) => {
+      const col = table.columns[idx];
+      if (!col || col.kind !== 'time') return true;
+      const fc = colConfigs[idx];
+      return (
+        table.columns.length === 1 ||
+        hasExplicitPat ||
+        fc?.unit === 'dateTimeAsLocal' ||
+        Boolean(fc?.unit && fc.unit.startsWith('time:'))
+      );
+    }
   );
   const timeIdx = table.columns.findIndex((c) => c.kind === 'time');
   const showArea = panel.options?.graphMode === 'area' && timeIdx >= 0 && table.rows.length > 1;
@@ -90,10 +138,11 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
     const col = table.columns[idx];
     const fc = colConfigs[idx];
     const rawVal = reduceColumnValues(table.rows, idx, calc);
+    const inferredUnit = fc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
     const formatted =
       rawVal == null || rawVal === ''
-        ? fc.noValue || formatGrafanaValue(null, fc.unit, fc.decimals, settings, fc.mappings, lang)
-        : formatGrafanaValue(rawVal, fc.unit, fc.decimals, settings, fc.mappings, lang);
+        ? fc.noValue || formatGrafanaValue(null, inferredUnit, fc.decimals, settings, fc.mappings, lang)
+        : formatGrafanaValue(rawVal, inferredUnit, fc.decimals, settings, fc.mappings, lang);
     const display = trimTrailingComma(translateGrafanaLabel(lang, formatted));
     const label = stripTrailingColon(resolveColLabel(fc, col.name, lang));
     const mapped = applyValueMappings(rawVal, fc.mappings);
@@ -169,9 +218,9 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
       ) : (
         <div class={`gf-stat-grid is-count-${items.length <= 5 ? items.length : 'many'}`}>
           {items.map((it, i) => {
-            const splitUnit = isNarrow && items.length === 1 ? splitValueUnit(it.display) : null;
+            const splitUnit = isNarrow && !isMobile && items.length === 1 ? splitValueUnit(it.display) : null;
             return (
-              <div key={i} class="gf-stat-item">
+              <div key={i} class={`gf-stat-item ${it.sparkPoints.length > 1 ? 'has-sparkline' : ''}`}>
                 {showLabels && it.name && <div class="gf-stat-label">{it.name}</div>}
                 <div class="gf-stat-value" style={it.color ? { color: it.color } : undefined}>
                   {splitUnit ? (
@@ -305,18 +354,27 @@ export function BarGaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
   const calc = panel.options?.reduceOptions?.calcs?.[0] || 'lastNotNull';
   const reduceFieldsPat: string | undefined = panel.options?.reduceOptions?.fields;
   const labelIdx = table.columns.findIndex((c) => c.kind === 'string');
+  const totalColIdx = table.columns.findIndex((c) => /^(total|usable_new|capacity|max)$/i.test(c.name));
+  const fallbackRowMax =
+    totalColIdx >= 0 ? Number(reduceColumnValues(table.rows, totalColIdx, calc) ?? NaN) : NaN;
   let items: { label: string; val: number; fc: ResolvedFieldConfig }[] = [];
 
   if (labelIdx >= 0 && table.rows.length >= 1) {
-    const valIdx = table.columns.findIndex((c) => c.kind === 'number');
-    const fc = colConfigs[valIdx >= 0 ? valIdx : 0];
-    items = table.rows.slice(0, 30).map((r, idx) => ({
-      label: trimTrailingComma(
-        interpolateCellName(fc.displayName, r, String(r[labelIdx] ?? `#${idx + 1}`), lang)
-      ),
-      val: Number(r[valIdx >= 0 ? valIdx : 0] ?? 0),
-      fc,
-    }));
+    items = table.rows.slice(0, 30).map((r, idx) => {
+      const valIdx = table.columns.findIndex((c, ci) => c.kind === 'number' && r[ci] != null);
+      const safeIdx = valIdx >= 0 ? valIdx : table.columns.findIndex((c) => c.kind === 'number');
+      const fc = colConfigs[safeIdx >= 0 ? safeIdx : 0];
+      return {
+        label: trimTrailingComma(
+          interpolateCellName(fc.displayName, r, String(r[labelIdx] ?? `#${idx + 1}`), lang)
+        ),
+        val: Number(r[safeIdx >= 0 ? safeIdx : 0] ?? 0),
+        fc:
+          fc.max == null && Number.isFinite(fallbackRowMax) && fallbackRowMax > 0
+            ? { ...fc, max: fallbackRowMax }
+            : fc,
+      };
+    });
   } else {
     const targetCols = selectTargetColumns(table.columns, colConfigs, reduceFieldsPat);
     items = targetCols.map((ci) => {
@@ -325,7 +383,10 @@ export function BarGaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
       return {
         label: stripTrailingColon(resolveColLabel(fc, table.columns[ci].name, lang)),
         val: rawVal == null ? 0 : Number(rawVal),
-        fc,
+        fc:
+          fc.max == null && Number.isFinite(fallbackRowMax) && fallbackRowMax > 0
+            ? { ...fc, max: fallbackRowMax }
+            : fc,
       };
     });
   }

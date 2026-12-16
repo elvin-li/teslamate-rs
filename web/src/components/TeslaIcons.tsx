@@ -244,15 +244,15 @@ function pressureHealth(bar: number | null | undefined): {
   stroke: string;
 } {
   if (bar == null || Number.isNaN(bar)) {
-    return { color: 'var(--tm-muted, #64748b)', stroke: '#64748b' };
+    return { color: 'var(--tm-muted, #64748b)', stroke: 'var(--tm-muted, #64748b)' };
   }
   if (bar < 2.3) {
-    return { color: '#ef4444', stroke: '#ef4444' };
+    return { color: 'var(--tm-status-danger-fg, #dc2626)', stroke: 'var(--tm-status-danger-fg, #dc2626)' };
   }
   if (bar < 2.6 || bar > 3.35) {
-    return { color: '#d97706', stroke: '#f59e0b' };
+    return { color: 'var(--tm-status-warning-fg, #d97706)', stroke: 'var(--tm-status-warning-fg, #d97706)' };
   }
-  return { color: 'var(--tm-text, #0f172a)', stroke: '#10b981' };
+  return { color: 'var(--tm-text, #0f172a)', stroke: 'var(--tm-status-success-fg, #059669)' };
 }
 
 function TireReadout({

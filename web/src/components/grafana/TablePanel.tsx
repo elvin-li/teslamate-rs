@@ -89,12 +89,18 @@ export function TablePanel({
 
   const driveIdCol = table.columns.findIndex((c) => {
     const n = c.name.toLowerCase();
-    return n === 'drive_id' || (dashUid === 'Y8upc6ZRk' && n === 'id');
+    return n === 'drive_id' || n === 'drive id' || (dashUid === 'Y8upc6ZRk' && n === 'id');
   });
   const chargeIdCol = table.columns.findIndex((c) => {
     const n = c.name.toLowerCase();
-    return n === 'charging_process_id' || (dashUid === 'TSmNYvRRk' && n === 'id');
+    return (
+      n === 'charging_process_id' ||
+      n === 'charging process id' ||
+      (dashUid === 'TSmNYvRRk' && n === 'id') ||
+      (dashUid === 'FkUpJpQZk' && panel.id === 36 && n === 'id')
+    );
   });
+  const hasActionCol = driveIdCol >= 0 || chargeIdCol >= 0;
 
   function handleDataLinkClick(e: Event, href: string, row: any[]) {
     e.preventDefault();
@@ -175,13 +181,13 @@ export function TablePanel({
                   </th>
                 );
               })}
-              {(driveIdCol >= 0 || chargeIdCol >= 0) && <th />}
+              {hasActionCol && <th />}
             </tr>
           </thead>
           <tbody>
             {pageRows.length === 0 && (
               <tr>
-                <td colSpan={visibleCols.length + 1} class="has-text-centered has-text-grey py-4">
+                <td colSpan={visibleCols.length + (hasActionCol ? 1 : 0)} class="has-text-centered has-text-grey py-4">
                   {t(lang, 'common.no_rows')}
                 </td>
               </tr>
@@ -253,7 +259,7 @@ export function TablePanel({
                                 style={{
                                   width: `${gaugePct.toFixed(1)}%`,
                                   backgroundColor:
-                                    resolveGrafanaThresholdColor(cell, fc.thresholds) || '#5794f2',
+                                    resolveGrafanaThresholdColor(cell, fc.thresholds) || ctx.theme.accent,
                                 }}
                               />
                             </div>
@@ -263,7 +269,7 @@ export function TablePanel({
                           <a
                             href={linkHref}
                             class="has-text-link"
-                            title={linkDef?.title || text}
+                            title={linkDef?.title ? translateGrafanaLabel(lang, linkDef.title) : text}
                             onClick={(e) => handleDataLinkClick(e, linkHref, row)}
                           >
                             {text || t(lang, 'common.detail')}
@@ -274,7 +280,7 @@ export function TablePanel({
                       </td>
                     );
                   })}
-                  {(driveIdCol >= 0 || chargeIdCol >= 0) && (
+                  {hasActionCol && (
                     <td style={{ whiteSpace: 'nowrap' }}>
                       {did != null && Number.isFinite(did) && did > 0 && onOpenDrive && (
                         <button

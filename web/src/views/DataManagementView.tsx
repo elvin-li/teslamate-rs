@@ -518,10 +518,9 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
             <div>
               {visibleShort.map((d) => (
                 <label key={d.id} class="is-flex is-justify-content-space-between is-align-items-center py-1 px-2 is-size-7" style={{ cursor: 'pointer' }}>
-                  <span>
+                  <span class="is-inline-flex is-align-items-center" style={{ gap: '0.4rem' }}>
                     <input
                       type="checkbox"
-                      class="mr-2"
                       checked={selectedShort.includes(d.id)}
                       onChange={() => toggleShort(d.id)}
                     />
@@ -574,10 +573,9 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                 </select>
               </div>
             </div>
-            <label class="checkbox is-size-7 pb-1">
+            <label class="checkbox is-size-7" style={{ minHeight: '30px' }}>
               <input
                 type="checkbox"
-                class="mr-1"
                 checked={deleteSourceCar}
                 onChange={(e) => setDeleteSourceCar(e.currentTarget.checked)}
               />

@@ -4,6 +4,7 @@ import type { OverviewStateSpan, TimeRangeQuery, VehicleSummary } from '../lib/a
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../lib/coords';
 import { addBaseTileLayer } from '../lib/tiles';
 import { Lang, t, translateVehicleState } from '../lib/i18n';
+import { useThemeColors } from '../lib/themeStore';
 import { StatusPill } from './TeslaIcons';
 
 /** Official TeslaMate wordmark SVG from elixir/priv/static/images/logo.svg */
@@ -128,10 +129,10 @@ export function StatPanel({
   color?: string;
 }) {
   return (
-    <div class="gf-panel is-justify-content-space-between">
+    <div class="gf-panel is-justify-content-space-between" style={{ height: '100%' }}>
       <div class="gf-panel-title">{title}</div>
       <div class="has-text-centered py-2">
-        <div class="is-size-4 gf-stat-value" style={color ? { color } : undefined}>
+        <div class="gf-stat-value" style={color ? { color } : undefined}>
           {value}
         </div>
         {sub && <div class="is-size-7 has-text-grey mt-1">{sub}</div>}
@@ -163,6 +164,7 @@ export function StateTimelinePanel({
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [hoverInfo, setHoverInfo] = useState<string | null>(null);
+  const { accent } = useThemeColors();
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -190,7 +192,7 @@ export function StateTimelinePanel({
         const x0 = ((s.start_ms - minMs) / total) * cssW;
         const x1 = ((s.end_ms - minMs) / total) * cssW;
         const w = Math.max(1.2, x1 - x0);
-        ctx.fillStyle = (s as any).color || STATE_COLORS[s.state] || '#5794f2';
+        ctx.fillStyle = (s as any).color || STATE_COLORS[s.state] || accent;
         ctx.fillRect(x0, 0, w, cssH);
       }
     };
@@ -199,7 +201,7 @@ export function StateTimelinePanel({
     const ro = new ResizeObserver(draw);
     if (canvas.parentElement) ro.observe(canvas.parentElement);
     return () => ro.disconnect();
-  }, [spans]);
+  }, [spans, accent]);
 
   const { minMs, maxMs, legendKeys } = useMemo(() => {
     if (!spans.length) {
@@ -246,7 +248,8 @@ export function StateTimelinePanel({
     }
     const mins = Math.max(1, Math.round((hit.end_ms - hit.start_ms) / 60_000));
     const stLbl = translateVehicleState(lang, hit.state).label;
-    setHoverInfo(`${stLbl} · ${new Date(hit.start_ms).toLocaleString()} (${mins} min)`);
+    const minUnit = lang === 'zh' ? '分钟' : 'min';
+    setHoverInfo(`${stLbl} · ${new Date(hit.start_ms).toLocaleString()} (${mins} ${minUnit})`);
   }
 
   return (
@@ -276,7 +279,7 @@ export function StateTimelinePanel({
           const hitColor = (spans.find((sp) => sp.state === k) as any)?.color;
           return (
             <span key={k} class="is-inline-flex is-align-items-center" style={{ gap: '0.3rem' }}>
-              <span style={{ width: '9px', height: '9px', background: hitColor || STATE_COLORS[k] || '#5794f2', borderRadius: '2px', display: 'inline-block' }} />
+              <span style={{ width: '9px', height: '9px', background: hitColor || STATE_COLORS[k] || accent, borderRadius: '2px', display: 'inline-block' }} />
               <span>{translateVehicleState(lang, k).label}</span>
             </span>
           );
@@ -326,42 +329,54 @@ export function TimeRangeBar({
   ];
   const [fromIn, setFromIn] = useState(() => toLocalDatetimeInputValue(value.from, false));
   const [toIn, setToIn] = useState(() => toLocalDatetimeInputValue(value.to, true));
+  const hasCustom = Boolean(fromIn || toIn || value.from || value.to);
+  const [customOpen, setCustomOpen] = useState(() => hasCustom);
 
   useEffect(() => {
     setFromIn(toLocalDatetimeInputValue(value.from, false));
     setToIn(toLocalDatetimeInputValue(value.to, true));
   }, [value.from, value.to]);
 
-  const activeKey = value.range || defaultRangeKey || '30d';
+  const activeKey = value.range || defaultRangeKey;
   const applyCustom = () => {
     if (fromIn || toIn) {
       onChange({ from: fromIn || undefined, to: toIn || undefined, nonce: Date.now() });
     }
   };
-  const hasCustom = Boolean(fromIn || toIn || value.from || value.to);
 
   return (
-    <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.45rem' }}>
-      <div class="buttons has-addons mb-0">
-        {presets.map((p) => {
-          const active = activeKey === p.key && !value.from && !value.to;
-          return (
-            <button
-              key={p.key}
-              type="button"
-              class={`button is-small mb-0 ${active ? 'is-link is-selected' : ''}`}
-              onClick={() => {
-                setFromIn('');
-                setToIn('');
-                onChange({ range: p.key, nonce: Date.now() });
-              }}
-            >
-              {p.label}
-            </button>
-          );
-        })}
+    <div class="is-flex is-flex-wrap-wrap is-align-items-center tm-range-bar" style={{ gap: '0.45rem' }}>
+      <div class="tm-range-presets-row">
+        <div class="buttons has-addons mb-0 tm-range-presets">
+          {presets.map((p) => {
+            const active = activeKey === p.key && !value.from && !value.to;
+            return (
+              <button
+                key={p.key}
+                type="button"
+                class={`button is-small mb-0 ${active ? 'is-link is-selected' : ''}`}
+                onClick={() => {
+                  setFromIn('');
+                  setToIn('');
+                  setCustomOpen(false);
+                  onChange({ range: p.key, nonce: Date.now() });
+                }}
+              >
+                {p.label}
+              </button>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          class={`button is-small mb-0 tm-range-custom-toggle ${customOpen || hasCustom ? 'is-link is-light' : ''}`}
+          aria-expanded={customOpen || hasCustom}
+          onClick={() => setCustomOpen((v) => !v)}
+        >
+          {lang === 'zh' ? '自定义' : 'Custom'}
+        </button>
       </div>
-      <div class="field has-addons mb-0 tm-range-custom">
+      <div class={`field has-addons mb-0 tm-range-custom ${(customOpen || hasCustom) ? 'is-open' : ''}`}>
         <div class="control">
           <input
             type="datetime-local"
@@ -390,32 +405,35 @@ export function TimeRangeBar({
             }}
           />
         </div>
-        <div class="control">
-          <button
-            type="button"
-            disabled={!fromIn && !toIn}
-            class="button is-small"
-            onClick={applyCustom}
-          >
-            {t(lang, 'common.apply')}
-          </button>
-        </div>
-        {hasCustom && (
+        <div class="tm-range-actions">
           <div class="control">
             <button
               type="button"
+              disabled={!fromIn && !toIn}
               class="button is-small"
-              title={lang === 'zh' ? '重置时间范围' : 'Reset range'}
-              onClick={() => {
-                setFromIn('');
-                setToIn('');
-                onChange({ range: defaultRangeKey || '30d', nonce: Date.now() });
-              }}
+              onClick={applyCustom}
             >
-              ×
+              {t(lang, 'common.apply')}
             </button>
           </div>
-        )}
+          {hasCustom && (
+            <div class="control">
+              <button
+                type="button"
+                class="button is-small"
+                title={lang === 'zh' ? '重置时间范围' : 'Reset range'}
+                onClick={() => {
+                  setFromIn('');
+                  setToIn('');
+                  setCustomOpen(false);
+                  onChange({ range: defaultRangeKey || '30d', nonce: Date.now() });
+                }}
+              >
+                ×
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -474,6 +492,7 @@ export function OsmMap({
       (typeof localStorage !== 'undefined' && localStorage.getItem('tm-map-gcj') === '1')
   );
   const [expanded, setExpanded] = useState(false);
+  const { accent } = useThemeColors();
 
   useEffect(() => {
     const syncPref = () => {
@@ -581,9 +600,9 @@ export function OsmMap({
     if (polyline && polyline.length > 0) {
       const pts = polyline.map(([la, lo]) => toMapCoord(la, lo));
       pts.forEach((p) => boundsPts.push(p));
-      L.polyline(pts, { color: '#5794f2', weight: 3.5, opacity: 0.9 }).addTo(lg);
-      L.circleMarker(pts[0], { radius: 5, color: '#73bf69', fillColor: '#73bf69', fillOpacity: 1 }).addTo(lg);
-      L.circleMarker(pts[pts.length - 1], { radius: 5, color: '#f2495c', fillColor: '#f2495c', fillOpacity: 1 }).addTo(lg);
+      L.polyline(pts, { color: accent, weight: 3.5, opacity: 0.9 }).addTo(lg);
+      L.circleMarker(pts[0], { radius: 5, color: '#059669', fillColor: '#10b981', fillOpacity: 1 }).addTo(lg);
+      L.circleMarker(pts[pts.length - 1], { radius: 5, color: '#dc2626', fillColor: '#ef4444', fillOpacity: 1 }).addTo(lg);
     }
 
     if (polylines && polylines.length > 0) {
@@ -591,7 +610,7 @@ export function OsmMap({
         if (seg.length < 2) continue;
         const pts = seg.map(([la, lo]) => toMapCoord(la, lo));
         pts.forEach((p) => boundsPts.push(p));
-        L.polyline(pts, { color: '#5794f2', weight: 2.5, opacity: 0.78 }).addTo(lg);
+        L.polyline(pts, { color: accent, weight: 2.5, opacity: 0.78 }).addTo(lg);
       }
     }
 
@@ -601,8 +620,8 @@ export function OsmMap({
         boundsPts.push(pt);
         L.circleMarker(pt, {
           radius: pin.radiusPx ?? 6,
-          color: pin.color || '#6e9fff',
-          fillColor: pin.color || '#6e9fff',
+          color: pin.color || accent,
+          fillColor: pin.color || accent,
           fillOpacity: 0.85,
           weight: 2,
         })
@@ -616,8 +635,8 @@ export function OsmMap({
       if (circleMeters && circleMeters > 0) {
         L.circle(pt, {
           radius: circleMeters,
-          color: '#6e9fff',
-          fillColor: '#6e9fff',
+          color: accent,
+          fillColor: accent,
           fillOpacity: 0.16,
           weight: 1.5,
         }).addTo(lg);
@@ -627,14 +646,14 @@ export function OsmMap({
           className: '',
           iconSize: [22, 22],
           iconAnchor: [11, 11],
-          html: `<div style="transform:rotate(${heading}deg);width:22px;height:22px;display:flex;align-items:center;justify-content:center;"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 2L19 21L12 17L5 21Z" fill="#5794f2" stroke="#ffffff" stroke-width="1.5"/></svg></div>`,
+          html: `<div style="transform:rotate(${heading}deg);width:22px;height:22px;display:flex;align-items:center;justify-content:center;"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 2L19 21L12 17L5 21Z" fill="${accent}" stroke="#ffffff" stroke-width="1.5"/></svg></div>`,
         });
         L.marker(pt, { icon }).addTo(lg);
       } else if (!polyline?.length && !polylines?.length && !pins?.length) {
         L.circleMarker(pt, {
           radius: 7,
           color: '#ffffff',
-          fillColor: '#5794f2',
+          fillColor: accent,
           fillOpacity: 1,
           weight: 2,
         }).addTo(lg);
@@ -681,7 +700,7 @@ export function OsmMap({
       }
     }, 100);
     return () => window.clearTimeout(t);
-  }, [center?.[0], center?.[1], heading, circleMeters, polyline, polylines, pins, gcj02, zoom, expanded]);
+  }, [center?.[0], center?.[1], heading, circleMeters, polyline, polylines, pins, gcj02, zoom, expanded, accent]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -751,7 +770,7 @@ export function OsmMap({
             class={`button is-small ${gcj02 ? 'is-link' : 'map-fullscreen-button'}`}
             style={{ position: 'static', width: 'auto' }}
             onClick={() => setGcj02((v) => !v)}
-            title="Switch between free OpenStreetMap (WGS-84) and AutoNavi (GCJ-02)"
+            title={gcj02 ? '高德火星坐标系 (GCJ-02)' : 'WGS-84 原始坐标 (OSM)'}
           >
             {gcj02 ? 'GCJ-02' : 'OSM'}
           </button>
@@ -761,7 +780,7 @@ export function OsmMap({
           class="button is-small map-fullscreen-button"
           style={{ position: 'static', width: '2rem' }}
           onClick={() => setExpanded((e) => !e)}
-          title={expanded ? 'Minimize map' : 'Maximize map'}
+          title={expanded ? '退出全屏' : '全屏查看'}
         >
           {expanded ? '✕' : '⛶'}
         </button>

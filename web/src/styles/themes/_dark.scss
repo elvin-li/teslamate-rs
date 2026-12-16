@@ -37,10 +37,19 @@
   --tm-status-success-fg: #34d399;
   --tm-status-warning-fg: #fbbf24;
   --tm-status-danger-fg: #f87171;
+  --tm-status-success-btn: #059669;
+  --tm-status-warning-btn: #d97706;
+  --tm-status-danger-btn: #dc2626;
+  --tm-status-btn-fg: #ffffff;
   --bulma-scheme-main: var(--tm-surface);
   --bulma-scheme-main-bis: var(--tm-surface-2);
+  --bulma-scheme-main-ter: color-mix(in srgb, var(--tm-accent) 9%, var(--tm-surface-2));
+  --bulma-background: var(--tm-surface-2);
   --bulma-border: var(--tm-border);
   --bulma-body-background-color: var(--tm-bg);
+  --bulma-text-weak: var(--tm-muted);
+  --bulma-code: var(--tm-accent);
+  --bulma-code-background: var(--tm-surface-2);
   --bulma-link: var(--tm-accent);
   --bulma-link-text: var(--tm-accent);
   --bulma-link-text-active: var(--tm-accent);
@@ -54,17 +63,6 @@
     box-shadow: var(--tm-shadow);
   }
 
-  .tag:not([class*="is-"]),
-  .tag.is-light {
-    background-color: var(--tm-surface-2);
-    color: var(--bulma-text-strong);
-  }
-
-  .tag.is-link.is-light {
-    background-color: var(--tm-accent-soft);
-    color: var(--tm-accent);
-  }
-
   .gf-info-popover {
     background-color: var(--tm-surface-2);
     border-color: var(--tm-border);
@@ -72,9 +70,10 @@
   }
 
   .breadcrumb {
-    --bulma-breadcrumb-item-color: rgb(226, 232, 240);
+    --bulma-breadcrumb-item-color: var(--tm-text);
     --bulma-breadcrumb-item-active-color: var(--tm-muted);
     --bulma-breadcrumb-item-hover-color: var(--tm-accent);
+    --bulma-breadcrumb-item-separator-color: var(--tm-border-strong);
   }
 
   // Monochrome dark filter strictly on base OSM tiles & Leaflet controls
@@ -91,12 +90,12 @@
 
   .map-fullscreen-button {
     --map-fullscreen-button-border-color: var(--tm-border);
-    --map-fullscreen-button-background-color: rgba(19, 23, 32, 0.78);
-    --map-fullscreen-button-color: rgba(226, 232, 240, 0.88);
+    --map-fullscreen-button-background-color: color-mix(in srgb, var(--tm-surface) 84%, transparent);
+    --map-fullscreen-button-color: var(--tm-text);
     --map-fullscreen-button-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
     --map-fullscreen-button-hover-border-color: var(--tm-accent);
-    --map-fullscreen-button-hover-background-color: rgba(28, 34, 48, 0.94);
-    --map-fullscreen-button-hover-color: #ffffff;
+    --map-fullscreen-button-hover-background-color: var(--tm-surface-2);
+    --map-fullscreen-button-hover-color: var(--tm-text);
   }
 }
 
@@ -218,4 +217,5 @@ html[data-style-theme="amber"][data-theme="dark"] {
   --tm-chart-6: #786d5f;
   --bulma-text: rgba(245, 240, 232, 0.88);
   --bulma-text-strong: #f5f0e8;
+  --tm-status-info-fg: #2dd4bf;
 }

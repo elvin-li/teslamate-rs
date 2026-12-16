@@ -94,11 +94,11 @@ export function DashboardsHost({
     <div>
       {driveDetailId == null && chargeDetailId == null && (
         <div
-          class="box py-2 px-3 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3"
+          class="box py-2 px-3 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3 tm-dash-header"
           style={{ gap: '0.5rem' }}
         >
           <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.6rem' }}>
-            <nav class="breadcrumb mb-0 is-size-7" aria-label="breadcrumbs">
+            <nav class="breadcrumb mb-0 is-size-7 tm-dash-breadcrumb" aria-label="breadcrumbs">
               <ul>
                 <li><a onClick={onNavigateHome}>{t(lang, 'nav.home')}</a></li>
                 <li class="is-active"><a aria-current="page">{title}</a></li>

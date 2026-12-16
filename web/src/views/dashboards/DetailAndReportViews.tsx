@@ -87,7 +87,7 @@ export function DriveDetailPanel({
     return {
       tooltip: { trigger: 'axis', axisPointer: { type: 'line' } },
       legend: { textStyle: { color: c.text }, top: 0 },
-      grid: { left: 48, right: 48, top: 30, bottom: 26 },
+      grid: { left: 10, right: 10, top: 30, bottom: 20, containLabel: true },
       xAxis: { type: 'time', axisLabel: { color: c.muted, fontSize: 10 } },
       yAxis: [
         { type: 'value', name: `${uLen}/h`, axisLabel: { color: c.muted }, splitLine: { lineStyle: { color: c.grid } } },
@@ -98,7 +98,7 @@ export function DriveDetailPanel({
           name: lang === 'zh' ? `车速 (${uLen}/h)` : `Speed (${uLen}/h)`,
           type: 'line',
           showSymbol: false,
-          lineStyle: { color: '#5794f2', width: 2 },
+          lineStyle: { color: c.palette[0], width: 2 },
           data: detail.ts.map((t, i) => [t, toLen(detail.speed[i], uLen)]),
         },
         {
@@ -106,26 +106,26 @@ export function DriveDetailPanel({
           type: 'line',
           yAxisIndex: 1,
           showSymbol: false,
-          lineStyle: { color: '#ff9830', width: 1.5 },
+          lineStyle: { color: c.palette[4], width: 1.5 },
           data: detail.ts.map((t, i) => [t, detail.power[i] ?? null]),
         },
         {
           name: lang === 'zh' ? '电量 (%)' : 'SoC (%)',
           type: 'line',
           showSymbol: false,
-          lineStyle: { color: '#73bf69', width: 1.5 },
+          lineStyle: { color: c.palette[1], width: 1.5 },
           data: detail.ts.map((t, i) => [t, detail.soc[i] ?? null]),
         },
         {
           name: lang === 'zh' ? '海拔 (m)' : 'Elevation (m)',
           type: 'line',
           showSymbol: false,
-          lineStyle: { color: '#b877d9', width: 1.2 },
+          lineStyle: { color: c.palette[3], width: 1.2 },
           data: detail.ts.map((t, i) => [t, detail.elev[i] ?? null]),
         },
       ],
     };
-  }, [detail, c.text, c.muted, c.grid, uLen, lang]);
+  }, [detail, c.text, c.muted, c.grid, c.palette, uLen, lang]);
 
   if (!detail) {
     return (
@@ -171,11 +171,11 @@ export function DriveDetailPanel({
         )}
       </div>
 
-      <div class="columns is-multiline mb-0">
-        <div class="column is-3-desktop is-6-mobile"><StatPanel title={t(lang, 'report.distance')} value={fmtLen(detail.distance_km, uLen, 2)} color="#5794f2" /></div>
+      <div class="columns is-mobile is-multiline mb-0">
+        <div class="column is-3-desktop is-6-mobile"><StatPanel title={t(lang, 'report.distance')} value={fmtLen(detail.distance_km, uLen, 2)} color={c.palette[0]} /></div>
         <div class="column is-3-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '耗时' : 'Duration'} value={detail.duration_min != null ? `${detail.duration_min} min` : '—'} /></div>
-        <div class="column is-3-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '均速 / 极速' : 'Avg / Max Speed'} value={`${detail.avg_speed_kmh != null ? toLen(detail.avg_speed_kmh, uLen) : '—'} / ${detail.speed_max != null ? toLen(detail.speed_max, uLen) : '—'} ${uLen}/h`} color="#ff9830" /></div>
-        <div class="column is-3-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '消耗 / 动能回收' : 'Consumed / Regen'} value={`${detail.energy_consumed_kwh?.toFixed(2) ?? '—'} / ${detail.energy_recovered_kwh?.toFixed(2) ?? '—'} kWh`} color="#73bf69" /></div>
+        <div class="column is-3-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '均速 / 极速' : 'Avg / Max Speed'} value={`${detail.avg_speed_kmh != null ? toLen(detail.avg_speed_kmh, uLen) : '—'} / ${detail.speed_max != null ? toLen(detail.speed_max, uLen) : '—'} ${uLen}/h`} color={c.palette[4]} /></div>
+        <div class="column is-3-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '消耗 / 动能回收' : 'Consumed / Regen'} value={`${detail.energy_consumed_kwh?.toFixed(2) ?? '—'} / ${detail.energy_recovered_kwh?.toFixed(2) ?? '—'} kWh`} color={c.palette[1]} /></div>
       </div>
 
       {hoverIdx != null && (
@@ -201,7 +201,7 @@ export function DriveDetailPanel({
           </div>
         </div>
         <div class="column is-7">
-          <div class="gf-panel">
+          <div class="gf-panel" style={{ height: '100%' }}>
             <div class="gf-panel-title">{t(lang, 'detail.chart_title')}</div>
             <LazyEChartBlock option={mainChartOption} height={280} onHoverTimeMs={setCursorTsMs} />
           </div>
@@ -210,7 +210,7 @@ export function DriveDetailPanel({
 
       <div class="columns mb-0">
         <div class="column is-4">
-          <div class="gf-panel">
+          <div class="gf-panel" style={{ height: '100%' }}>
             <div class="gf-panel-title">
               {lang === 'zh' ? `车内外温度 (°${uTemp})` : `Outside & Inside Temp (°${uTemp})`}
             </div>
@@ -219,12 +219,12 @@ export function DriveDetailPanel({
               option={{
                 tooltip: { trigger: 'axis' },
                 legend: { textStyle: { color: c.text }, top: 0 },
-                grid: { left: 40, right: 16, top: 28, bottom: 26 },
+                grid: { left: 10, right: 12, top: 28, bottom: 16, containLabel: true },
                 xAxis: { type: 'time', axisLabel: { color: c.muted, fontSize: 10 } },
                 yAxis: { type: 'value', scale: true, axisLabel: { color: c.muted, fontSize: 10 }, splitLine: { lineStyle: { color: c.grid } } },
                 series: [
-                  { name: lang === 'zh' ? '车外' : 'Outside', type: 'line', connectNulls: true, showSymbol: false, lineStyle: { color: '#fade2a' }, data: detail.ts.map((t, i) => [t, toTemp(detail.outside_temp[i], uTemp)]) },
-                  { name: lang === 'zh' ? '车内' : 'Inside', type: 'line', connectNulls: true, showSymbol: false, lineStyle: { color: '#ff9830' }, data: detail.ts.map((t, i) => [t, toTemp(detail.inside_temp[i], uTemp)]) },
+                  { name: lang === 'zh' ? '车外' : 'Outside', type: 'line', connectNulls: true, showSymbol: false, lineStyle: { color: c.palette[0] }, data: detail.ts.map((t, i) => [t, toTemp(detail.outside_temp[i], uTemp)]) },
+                  { name: lang === 'zh' ? '车内' : 'Inside', type: 'line', connectNulls: true, showSymbol: false, lineStyle: { color: c.palette[4] }, data: detail.ts.map((t, i) => [t, toTemp(detail.inside_temp[i], uTemp)]) },
                 ],
               }}
             />
@@ -232,7 +232,7 @@ export function DriveDetailPanel({
         </div>
 
         <div class="column is-4">
-          <div class="gf-panel">
+          <div class="gf-panel" style={{ height: '100%' }}>
             <div class="gf-panel-title">
               {lang === 'zh' ? `四轮胎压 (${uPress})` : `TPMS Tire Pressure (${uPress})`}
             </div>
@@ -241,7 +241,7 @@ export function DriveDetailPanel({
               option={{
                 tooltip: { trigger: 'axis' },
                 legend: { textStyle: { color: c.text }, top: 0 },
-                grid: { left: 42, right: 16, top: 28, bottom: 26 },
+                grid: { left: 10, right: 12, top: 28, bottom: 16, containLabel: true },
                 xAxis: { type: 'time', axisLabel: { color: c.muted, fontSize: 10 } },
                 yAxis: { type: 'value', scale: true, axisLabel: { color: c.muted, fontSize: 10 }, splitLine: { lineStyle: { color: c.grid } } },
                 series: (['fl', 'fr', 'rl', 'rr'] as const).map((pos, idx) => ({
@@ -253,7 +253,7 @@ export function DriveDetailPanel({
                   connectNulls: true,
                   showSymbol: true,
                   symbolSize: 4,
-                  lineStyle: { color: ['#5794f2', '#73bf69', '#fade2a', '#ff9830'][idx] },
+                  lineStyle: { color: c.palette[idx % c.palette.length] },
                   data: detail.ts.map((t, i) => {
                     const bar = (detail as any)[`tpms_${pos}`][i];
                     return [t, bar == null ? null : Number((uPress === 'psi' ? bar * 14.50377 : bar).toFixed(2))];
@@ -265,7 +265,7 @@ export function DriveDetailPanel({
         </div>
 
         <div class="column is-4">
-          <div class="gf-panel gf-table-wrap">
+          <div class="gf-panel gf-table-wrap" style={{ height: '100%' }}>
             <div class="gf-panel-title">
               {lang === 'zh' ? '分速度区间能耗分布' : 'Speed Bands & Consumption'}
             </div>
@@ -403,11 +403,11 @@ export function ChargeDetailPanel({
         )}
       </div>
 
-      <div class="columns is-multiline mb-0">
+      <div class="columns is-mobile is-multiline mb-0">
         <div class="column is-2-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '充电时长' : 'Duration'} value={curve.duration_min != null ? `${curve.duration_min} min` : '—'} /></div>
-        <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.added')} value={curve.charge_energy_added != null ? `${curve.charge_energy_added.toFixed(2)} kWh` : '—'} color="#73bf69" /></div>
+        <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.added')} value={curve.charge_energy_added != null ? `${curve.charge_energy_added.toFixed(2)} kWh` : '—'} color={c.palette[1]} /></div>
         <div class="column is-2-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '消耗电量' : 'Used'} value={curve.charge_energy_used != null ? `${curve.charge_energy_used.toFixed(2)} kWh` : '—'} /></div>
-        <div class="column is-2-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '充电效率' : 'Efficiency'} value={effPct != null ? `${effPct.toFixed(1)}%` : '—'} color="#5794f2" /></div>
+        <div class="column is-2-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '充电效率' : 'Efficiency'} value={effPct != null ? `${effPct.toFixed(1)}%` : '—'} color={c.palette[0]} /></div>
         <div class="column is-2-desktop is-6-mobile"><StatPanel title="SoC" value={`${curve.start_battery_level ?? '?'}% → ${curve.end_battery_level ?? '?'}%`} sub={curve.avg_power_kw != null ? `${lang === 'zh' ? '均值' : 'Avg'} ${curve.avg_power_kw.toFixed(1)} kW` : undefined} /></div>
         <div class="column is-2-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '续航增量' : 'Range Δ'} value={settings.preferred_range === 'rated' ? `${fmtLen(curve.start_rated_range_km, uLen, 0)} → ${fmtLen(curve.end_rated_range_km, uLen, 0)}` : `${fmtLen(curve.start_ideal_range_km, uLen, 0)} → ${fmtLen(curve.end_ideal_range_km, uLen, 0)}`} /></div>
       </div>
@@ -454,7 +454,7 @@ export function ChargeDetailPanel({
                 center={[curve.latitude, curve.longitude]}
                 zoom={15}
                 height={200}
-                pins={[{ lat: curve.latitude, lon: curve.longitude, label: curve.location || `Charge #${curve.charge_id}`, color: '#73bf69' }]}
+                pins={[{ lat: curve.latitude, lon: curve.longitude, label: curve.location || `Charge #${curve.charge_id}`, color: c.palette[1] }]}
                 showGcjToggle
               />
             </div>
@@ -462,24 +462,24 @@ export function ChargeDetailPanel({
         </div>
 
         <div class="column is-7">
-          <div class="gf-panel">
+          <div class="gf-panel" style={{ height: '100%' }}>
             <div class="gf-panel-title">{t(lang, 'detail.charge_curve_title')}</div>
             <LazyEChartBlock
               height={280}
               option={{
                 tooltip: { trigger: 'axis' },
                 legend: { textStyle: { color: c.text }, top: 0 },
-                grid: { left: 46, right: 48, top: 32, bottom: 26 },
+                grid: { left: 10, right: 10, top: 32, bottom: 20, containLabel: true },
                 xAxis: { type: 'time', axisLabel: { color: c.muted, fontSize: 10 } },
                 yAxis: [
                   { type: 'value', name: 'kW / A / %', axisLabel: { color: c.muted }, splitLine: { lineStyle: { color: c.grid } } },
                   { type: 'value', name: 'V', axisLabel: { color: c.muted }, splitLine: { show: false } },
                 ],
                 series: [
-                  { name: lang === 'zh' ? '功率 (kW)' : 'Power (kW)', type: 'line', showSymbol: false, lineStyle: { color: '#73bf69', width: 2 }, areaStyle: { color: 'rgba(115,191,105,0.12)' }, data: curve.ts.map((t, i) => [t, curve.power[i]]) },
-                  { name: lang === 'zh' ? '电流 (A)' : 'Current (A)', type: 'line', showSymbol: false, lineStyle: { color: '#ff9830', width: 1.5 }, data: curve.ts.map((t, i) => [t, curve.current[i]]) },
-                  { name: lang === 'zh' ? '电量 (%)' : 'SoC %', type: 'line', showSymbol: false, lineStyle: { color: '#5794f2', width: 1.5 }, data: curve.ts.map((t, i) => [t, curve.soc[i]]) },
-                  { name: lang === 'zh' ? '电压 (V)' : 'Voltage (V)', type: 'line', yAxisIndex: 1, showSymbol: false, lineStyle: { color: '#fade2a', width: 1.2 }, data: curve.ts.map((t, i) => [t, curve.voltage[i]]) },
+                  { name: lang === 'zh' ? '功率 (kW)' : 'Power (kW)', type: 'line', showSymbol: false, lineStyle: { color: c.palette[1], width: 2 }, areaStyle: { color: c.palette[1], opacity: 0.12 }, data: curve.ts.map((t, i) => [t, curve.power[i]]) },
+                  { name: lang === 'zh' ? '电流 (A)' : 'Current (A)', type: 'line', showSymbol: false, lineStyle: { color: c.palette[4], width: 1.5 }, data: curve.ts.map((t, i) => [t, curve.current[i]]) },
+                  { name: lang === 'zh' ? '电量 (%)' : 'SoC %', type: 'line', showSymbol: false, lineStyle: { color: c.palette[0], width: 1.5 }, data: curve.ts.map((t, i) => [t, curve.soc[i]]) },
+                  { name: lang === 'zh' ? '电压 (V)' : 'Voltage (V)', type: 'line', yAxisIndex: 1, showSymbol: false, lineStyle: { color: c.palette[3], width: 1.2 }, data: curve.ts.map((t, i) => [t, curve.voltage[i]]) },
                 ],
               }}
             />
@@ -522,18 +522,18 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
 
       {rep && (
         <>
-          <div class="columns is-multiline mb-0" style={{ marginLeft: 0, marginRight: 0 }}>
-            <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.distance')} value={fmtLen(rep.overview.distance_km, uLen, 1)} color="#5794f2" /></div>
+          <div class="columns is-mobile is-multiline mb-0" style={{ marginLeft: 0, marginRight: 0 }}>
+            <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.distance')} value={fmtLen(rep.overview.distance_km, uLen, 1)} color={c.palette[0]} /></div>
             <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.drives')} value={`${rep.overview.drive_count} (${Math.round(rep.overview.drive_duration_min / 60)}h)`} /></div>
-            <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.energy')} value={`${rep.overview.efficiency_wh_km.toFixed(0)} Wh/km`} color="#73bf69" /></div>
+            <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.energy')} value={`${rep.overview.efficiency_wh_km.toFixed(0)} Wh/km`} color={c.palette[1]} /></div>
             <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.added')} value={`${rep.overview.energy_added_kwh.toFixed(1)} kWh`} /></div>
-            <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.cost')} value={rep.overview.total_cost.toFixed(2)} color="#fade2a" /></div>
+            <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.cost')} value={rep.overview.total_cost.toFixed(2)} color={c.palette[4]} /></div>
             <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={lang === 'zh' ? '最快超充峰值' : 'Fastest Charge'} value={rep.records.fastest_charge_kw != null ? `${rep.records.fastest_charge_kw} kW` : '—'} /></div>
           </div>
 
           <div class="columns mb-0" style={{ marginLeft: 0, marginRight: 0 }}>
             <div class="column is-6" style={{ minWidth: 0 }}>
-              <div class="gf-panel">
+              <div class="gf-panel" style={{ height: '100%' }}>
                 <div class="gf-panel-title">
                   {lang === 'zh' ? `每日里程与充入电量 (${month})` : `Daily Distance & Charging (${month})`}
                 </div>
@@ -542,37 +542,37 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
                   option={{
                     tooltip: { trigger: 'axis' },
                     legend: { textStyle: { color: c.text }, top: 0 },
-                    grid: { left: 44, right: 44, top: 28, bottom: 24 },
+                    grid: { left: 10, right: 10, top: 28, bottom: 18, containLabel: true },
                     xAxis: { type: 'category', data: rep.daily.map((d) => d.date.slice(8)), axisLabel: { color: c.muted, fontSize: 10 } },
                     yAxis: [
                       { type: 'value', name: uLen, axisLabel: { color: c.muted }, splitLine: { lineStyle: { color: c.grid } } },
                       { type: 'value', name: 'kWh', axisLabel: { color: c.muted }, splitLine: { show: false } },
                     ],
                     series: [
-                      { name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`, type: 'bar', itemStyle: { color: '#5794f2', borderRadius: [3, 3, 0, 0] }, data: rep.daily.map((d) => Number((uLen === 'mi' ? d.distance_km / 1.60934 : d.distance_km).toFixed(1))) },
-                      { name: lang === 'zh' ? '充入 kWh' : 'Added kWh', type: 'line', yAxisIndex: 1, lineStyle: { color: '#73bf69' }, data: rep.daily.map((d) => Number(d.energy_added_kwh.toFixed(1))) },
+                      { name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`, type: 'bar', itemStyle: { color: c.palette[0], borderRadius: [3, 3, 0, 0] }, data: rep.daily.map((d) => Number((uLen === 'mi' ? d.distance_km / 1.60934 : d.distance_km).toFixed(1))) },
+                      { name: lang === 'zh' ? '充入 kWh' : 'Added kWh', type: 'line', yAxisIndex: 1, lineStyle: { color: c.palette[1] }, data: rep.daily.map((d) => Number(d.energy_added_kwh.toFixed(1))) },
                     ],
                   }}
                 />
               </div>
             </div>
             <div class="column is-6" style={{ minWidth: 0 }}>
-              <div class="gf-panel">
+              <div class="gf-panel" style={{ height: '100%' }}>
                 <div class="gf-panel-title">{lang === 'zh' ? '近 12 个月趋势' : '12-Month Trend'}</div>
                 <LazyEChartBlock
                   height={230}
                   option={{
                     tooltip: { trigger: 'axis' },
                     legend: { textStyle: { color: c.text }, top: 0 },
-                    grid: { left: 44, right: 44, top: 28, bottom: 24 },
+                    grid: { left: 10, right: 10, top: 28, bottom: 18, containLabel: true },
                     xAxis: { type: 'category', data: rep.trends_12m.map((m) => m.month), axisLabel: { color: c.muted, fontSize: 10 } },
                     yAxis: [
                       { type: 'value', name: uLen, axisLabel: { color: c.muted }, splitLine: { lineStyle: { color: c.grid } } },
                       { type: 'value', name: `Wh/${uLen}`, axisLabel: { color: c.muted }, splitLine: { show: false } },
                     ],
                     series: [
-                      { name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`, type: 'bar', itemStyle: { color: '#5794f2', borderRadius: [3, 3, 0, 0] }, data: rep.trends_12m.map((m) => Number((uLen === 'mi' ? m.distance_km / 1.60934 : m.distance_km).toFixed(0))) },
-                      { name: `Wh/${uLen}`, type: 'line', yAxisIndex: 1, lineStyle: { color: '#ff9830' }, data: rep.trends_12m.map((m) => Number((uLen === 'mi' ? m.efficiency_wh_km * 1.60934 : m.efficiency_wh_km).toFixed(0))) },
+                      { name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`, type: 'bar', itemStyle: { color: c.palette[0], borderRadius: [3, 3, 0, 0] }, data: rep.trends_12m.map((m) => Number((uLen === 'mi' ? m.distance_km / 1.60934 : m.distance_km).toFixed(0))) },
+                      { name: `Wh/${uLen}`, type: 'line', yAxisIndex: 1, lineStyle: { color: c.palette[4] }, data: rep.trends_12m.map((m) => Number((uLen === 'mi' ? m.efficiency_wh_km * 1.60934 : m.efficiency_wh_km).toFixed(0))) },
                     ],
                   }}
                 />
@@ -609,11 +609,11 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
             <tbody>
               {places.slice(0, 12).map((p, i) => (
                 <tr key={i}>
-                  <td>{p.name}</td>
-                  <td>{p.arrivals}</td>
-                  <td class="is-tabular">{p.total_stay_hours.toFixed(1)} h</td>
-                  <td>{p.charge_count}</td>
-                  <td class="is-tabular">{p.charge_energy_kwh.toFixed(1)} kWh</td>
+                  <td data-label={lang === 'zh' ? '地点' : 'Place'}>{p.name}</td>
+                  <td data-label={lang === 'zh' ? '到达次数' : 'Arrivals'}>{p.arrivals}</td>
+                  <td data-label={lang === 'zh' ? '累计停留' : 'Total Stay'} class="is-tabular">{p.total_stay_hours.toFixed(1)} h</td>
+                  <td data-label={lang === 'zh' ? '充电次数' : 'Charges'}>{p.charge_count}</td>
+                  <td data-label={lang === 'zh' ? '累计充入' : 'Energy'} class="is-tabular">{p.charge_energy_kwh.toFixed(1)} kWh</td>
                 </tr>
               ))}
             </tbody>

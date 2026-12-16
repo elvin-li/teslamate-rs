@@ -41,7 +41,7 @@ function readThemePalette(): ThemePalette {
     isDark,
     text: pick('--tm-text', isDark ? '#e2e8f0' : '#0f172a'),
     muted: pick('--tm-muted', isDark ? '#94a3b8' : '#64748b'),
-    grid: pick('--tm-grid-line', isDark ? 'rgba(148,163,184,0.14)' : 'rgba(15,23,42,0.08)'),
+    grid: pick('--tm-border-subtle', pick('--tm-grid-line', isDark ? 'rgba(148,163,184,0.14)' : 'rgba(15,23,42,0.08)')),
     accent: pick('--tm-accent', isDark ? '#14b8a6' : '#0d9488'),
     bg: pick('--tm-bg', isDark ? '#0e1219' : '#f7f9fc'),
     surface: pick('--tm-surface', isDark ? '#181e28' : '#ffffff'),

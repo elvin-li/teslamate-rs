@@ -72,7 +72,9 @@ export function TimeSeriesPanel({
 
     if (useMergedTable) {
       const timeIdx = table.columns.findIndex((c) => c.kind === 'time');
-      const catIdx = timeIdx >= 0 ? timeIdx : 0;
+      const xField = panel.options?.xField ? String(panel.options.xField) : '';
+      const xFieldIdx = xField ? table.columns.findIndex((c) => c.name === xField) : -1;
+      const catIdx = timeIdx >= 0 ? timeIdx : xFieldIdx >= 0 ? xFieldIdx : 0;
       const isTimeX = timeIdx >= 0;
       anyTimeX = isTimeX;
       const stride = table.rows.length > 2500 ? Math.ceil(table.rows.length / 2500) : 1;
@@ -132,7 +134,13 @@ export function TimeSeriesPanel({
       }
     }
 
-    if (candidates.length === 0 || candidates.every((c) => c.points.length === 0)) {
+    const hasNonNullPoint = candidates.some((c) =>
+      c.points.some((p) => {
+        const y = Array.isArray(p) ? p[1] : p;
+        return y != null && Number.isFinite(Number(y));
+      })
+    );
+    if (candidates.length === 0 || !hasNonNullPoint) {
       return { option: null, hasTimeX: false };
     }
 
@@ -149,8 +157,13 @@ export function TimeSeriesPanel({
     const distinctVisibleUnits = Array.from(
       new Set(visibleCandidates.map((c) => c.fc.unit).filter((u): u is string => Boolean(u)))
     );
+    const distinctAxisLabels = Array.from(
+      new Set(visibleCandidates.map((c) => c.fc.axisLabel).filter((lbl): lbl is string => Boolean(lbl)))
+    );
     const primaryUnit = visibleCandidates[0]?.fc.unit || distinctVisibleUnits[0];
-    const hasRightAxis = explicitRight || (anyTimeX && distinctVisibleUnits.length > 1);
+    const primaryAxisLabel = visibleCandidates[0]?.fc.axisLabel || distinctAxisLabels[0];
+    const hasRightAxis =
+      explicitRight || (anyTimeX && (distinctVisibleUnits.length > 1 || distinctAxisLabels.length > 1));
 
     const makeYAxis = (
       show: boolean,
@@ -185,7 +198,10 @@ export function TimeSeriesPanel({
             ? { lineStyle: { color: theme.grid, type: 'dashed' } }
             : { show: false },
       };
-      if (sampleFc?.min != null) axisObj.min = sampleFc.min;
+      if (sampleFc?.unit === 'bool_on_off' && !show) {
+        axisObj.min = 0;
+        axisObj.max = 4;
+      } else if (sampleFc?.min != null) axisObj.min = sampleFc.min;
       else if (
         unsignedNonNeg &&
         sampleFc?.axisSoftMin == null &&
@@ -197,7 +213,9 @@ export function TimeSeriesPanel({
         const sMin = sampleFc.axisSoftMin;
         axisObj.min = (v: { min: number }) => Math.min(v.min, sMin);
       }
-      if (sampleFc?.max != null) axisObj.max = sampleFc.max;
+      if (sampleFc?.unit === 'bool_on_off' && !show) {
+        axisObj.max = 4;
+      } else if (sampleFc?.max != null) axisObj.max = sampleFc.max;
       else if (sampleFc?.axisSoftMax != null) {
         const sMax = sampleFc.axisSoftMax;
         axisObj.max = (v: { max: number }) => Math.max(v.max, sMax);
@@ -211,7 +229,11 @@ export function TimeSeriesPanel({
       candidates[0];
     const rightCand = hasRightAxis
       ? visibleCandidates.find(
-          (c) => c.fc.axisPlacement === 'right' || (!explicitRight && c.fc.unit && c.fc.unit !== primaryUnit)
+          (c) =>
+            c.fc.axisPlacement === 'right' ||
+            (!explicitRight &&
+              ((c.fc.axisLabel && c.fc.axisLabel !== primaryAxisLabel) ||
+                (c.fc.unit && c.fc.unit !== primaryUnit)))
         )
       : undefined;
 
@@ -243,7 +265,10 @@ export function TimeSeriesPanel({
         yAxisIndex = hiddenAxisIdx.get(key)!;
       } else if (
         cand.fc.axisPlacement === 'right' ||
-        (!explicitRight && hasRightAxis && cand.fc.unit && cand.fc.unit !== primaryUnit)
+        (!explicitRight &&
+          hasRightAxis &&
+          ((cand.fc.axisLabel && cand.fc.axisLabel !== primaryAxisLabel) ||
+            (cand.fc.unit && cand.fc.unit !== primaryUnit)))
       ) {
         yAxisIndex = 1;
       }

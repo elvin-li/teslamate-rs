@@ -719,7 +719,7 @@ export function App() {
         <div class="tm-sidebar-brand">
           <a class="tm-brand-link" onClick={() => navigateSection('home', '#/')}>
             <TeslaBrandEmblem size={24} />
-            <span class="tm-brand-wordmark is-flex is-align-items-center">
+            <span class="tm-brand-wordmark">
               <TmLogoSvg height={13} />
               <span
                 class={`ws-dot ${wsConnected ? 'is-online' : 'is-offline'}`}

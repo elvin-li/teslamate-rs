@@ -828,8 +828,11 @@ fn sanitize_var_value(key: &str, raw: &str, is_trusted_raw: bool) -> String {
                 t.parse::<f64>().map(|n| n.to_string()).unwrap_or_default()
             }
         }
-        "length_unit" | "alternative_length_unit" | "distance_unit" => {
+        "length_unit" | "distance_unit" => {
             if t == "mi" { "mi".to_owned() } else { "km".to_owned() }
+        }
+        "alternative_length_unit" => {
+            if t == "ft" { "ft".to_owned() } else { "m".to_owned() }
         }
         "temp_unit" => {
             if t == "F" { "F".to_owned() } else { "C".to_owned() }
@@ -1385,7 +1388,7 @@ async fn execute_on_conn(
     const MAX_SERIES_ROWS: usize = 3_000;
     const MAX_GEOMAP_ROWS: usize = 6_000;
     const MAX_TABLE_ROWS: usize = 15_000;
-    const MAX_STATE_ROWS: usize = 10_000;
+    const MAX_STATE_ROWS: usize = 50_000;
     const MAX_STREAM_ROWS: usize = 250_000;
 
     let t0 = Instant::now();
@@ -1657,6 +1660,779 @@ fn parse_panel_time_from(tf: &str, to_ms: i64) -> i64 {
     parse_relative_time(&normalized, to_ms)
 }
 
+fn optimize_panel_raw_sql<'a>(
+    uid: &str,
+    panel_id: i64,
+    ref_id: &str,
+    span_ms: i64,
+    raw_sql: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if uid == "teslamate-temperatures" {
+        if panel_id == 5 {
+            return std::borrow::Cow::Owned(raw_sql.replace(
+                "WHERE car_id = $car_id",
+                "WHERE car_id = $car_id\n  AND ideal_battery_range_km IS NOT NULL",
+            ));
+        }
+        if panel_id == 8 {
+            return std::borrow::Cow::Owned(raw_sql.replace(
+                "WHERE car_id = $car_id AND outside_temp IS NOT NULL",
+                "WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL AND outside_temp IS NOT NULL",
+            ));
+        }
+    }
+    if uid == "FkUpJpQZk" {
+        if panel_id == 42 {
+            return std::borrow::Cow::Owned(raw_sql.replace(
+                "AND car_id = $car_id\n",
+                "AND car_id = $car_id AND ideal_battery_range_km IS NOT NULL\n",
+            ));
+        }
+        if span_ms >= 30 * 86_400_000 {
+            if panel_id == 6 && ref_id == "A" {
+                return std::borrow::Cow::Borrowed(
+                    "WITH d_win AS ( \
+                        SELECT id, start_position_id, end_position_id, \
+                               GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0) AS dur, \
+                               SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur \
+                        FROM drives \
+                        WHERE car_id = $car_id AND end_date IS NOT NULL \
+                          AND start_position_id IS NOT NULL AND end_position_id IS NOT NULL \
+                          AND $__timeFilter(start_date) \
+                    ), pts AS ( \
+                        SELECT d.id AS d_id, d.end_position_id, \
+                               d.start_position_id + ((d.end_position_id - d.start_position_id)::bigint * gs.i / GREATEST(1, LEAST(59, CEIL(4000.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::int AS tid \
+                        FROM d_win d \
+                        CROSS JOIN LATERAL generate_series(0, GREATEST(1, LEAST(59, CEIL(4000.0 * d.dur / NULLIF(d.total_dur, 0))::int))) AS gs(i) \
+                    ) SELECT DISTINCT ON (p.id) p.date AS time, pts.d_id AS drive_id, p.latitude, p.longitude \
+                    FROM pts CROSS JOIN LATERAL ( \
+                        SELECT id, date, latitude, longitude FROM positions \
+                        WHERE id >= pts.tid AND id <= pts.end_position_id AND drive_id = pts.d_id \
+                        ORDER BY id ASC LIMIT 1 \
+                    ) p ORDER BY p.id ASC",
+                );
+            }
+            if panel_id == 8 && ref_id == "A" {
+                return std::borrow::Cow::Borrowed(
+                    "WITH d_win AS ( \
+                        SELECT id, start_position_id, end_position_id, \
+                               GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0) AS dur, \
+                               SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur \
+                        FROM drives \
+                        WHERE car_id = $car_id AND end_date IS NOT NULL \
+                          AND start_position_id IS NOT NULL AND end_position_id IS NOT NULL \
+                          AND $__timeFilter(start_date) \
+                    ), pts AS ( \
+                        SELECT d.id AS d_id, d.end_position_id, \
+                               d.start_position_id + ((d.end_position_id - d.start_position_id)::bigint * gs.i / GREATEST(1, LEAST(39, CEIL(2400.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::int AS tid \
+                        FROM d_win d \
+                        CROSS JOIN LATERAL generate_series(0, GREATEST(1, LEAST(39, CEIL(2400.0 * d.dur / NULLIF(d.total_dur, 0))::int))) AS gs(i) \
+                    ) SELECT $__timeGroup(p.date, '15m') AS time, ROUND(convert_m(avg(p.elevation), '$alternative_length_unit')) AS elevation_${alternative_length_unit} \
+                    FROM pts CROSS JOIN LATERAL ( \
+                        SELECT date, elevation FROM positions \
+                        WHERE id >= pts.tid AND id <= pts.end_position_id AND drive_id = pts.d_id \
+                        ORDER BY id ASC LIMIT 1 \
+                    ) p WHERE p.elevation IS NOT NULL GROUP BY 1 ORDER BY 1 ASC",
+                );
+            }
+        }
+    }
+    if uid == "kOuP_Fggz" {
+        if panel_id == 22 {
+            return std::borrow::Cow::Owned(
+                raw_sql
+                    .replace(
+                        "FROM positions, charge_dates\n\tWHERE\n\t\tcar_id = $car_id",
+                        "FROM positions, charge_dates\n\tWHERE\n\t\tcar_id = $car_id\n\t\tAND ideal_battery_range_km IS NOT NULL",
+                    )
+                    .replace(
+                        "FROM positions\n  WHERE car_id = $car_id",
+                        "FROM positions\n  WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL",
+                    ),
+            );
+        }
+        if span_ms >= 14 * 86_400_000 {
+            if panel_id == 13 && ref_id == "A" {
+                return std::borrow::Cow::Borrowed(
+                    "SELECT $__timeGroupAlias(date, $__interval, NULL), avg(battery_level) AS \"SOC\" \
+                    FROM ( \
+                        SELECT battery_level, date FROM positions WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL AND $__timeFilter(date) \
+                        UNION ALL \
+                        SELECT battery_level, date FROM charges c JOIN charging_processes p ON p.id = c.charging_process_id WHERE $__timeFilter(date) AND p.car_id = $car_id \
+                    ) AS data GROUP BY 1 ORDER BY 1 ASC",
+                );
+            }
+            if panel_id == 15 && ref_id == "B" {
+                return std::borrow::Cow::Borrowed(
+                    "SELECT $__timeGroupAlias(date, $__interval, NULL), \
+                    avg(charger_power) AS charger_power, \
+                    max(case when battery_heater_on then 1 when battery_heater then 1 else 0 end) as battery_heater, \
+                    avg(CASE WHEN c.fast_charger_present IS NOT TRUE THEN c.charger_actual_current END) AS charger_actual_current, \
+                    max(c.charge_energy_added) AS charge_energy_added \
+                    FROM charges c JOIN charging_processes p ON p.id = c.charging_process_id \
+                    WHERE $__timeFilter(date) AND p.car_id = $car_id GROUP BY 1 ORDER BY 1 ASC",
+                );
+            }
+            if panel_id == 15 && ref_id == "C" {
+                return std::borrow::Cow::Borrowed(
+                    "SELECT $__timeGroupAlias(date, $__interval, NULL), \
+                    avg(CASE WHEN c.fast_charger_present IS NOT TRUE THEN c.charger_voltage END) AS \"AC Input Voltage [V]\" \
+                    FROM charges c JOIN charging_processes p ON p.id = c.charging_process_id \
+                    WHERE $__timeFilter(date) AND p.car_id = $car_id GROUP BY 1 ORDER BY 1 ASC",
+                );
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(raw_sql)
+}
+
+fn fnum(v: Option<f64>) -> Value {
+    v.and_then(serde_json::Number::from_f64)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
+}
+
+fn empty_df(ref_id: &str, cols_spec: &[(&str, &str)], elapsed_ms: u64) -> ColumnarDataFrame {
+    ColumnarDataFrame {
+        ref_id: ref_id.to_owned(),
+        columns: cols_spec
+            .iter()
+            .map(|(n, k)| ColumnDef {
+                name: (*n).to_owned(),
+                kind: (*k).to_owned(),
+            })
+            .collect(),
+        cols: vec![Vec::new(); cols_spec.len()],
+        row_count: 0,
+        elapsed_ms,
+        error: None,
+    }
+}
+
+fn push_df_row(df: &mut ColumnarDataFrame, vals: Vec<Value>) {
+    for (idx, val) in vals.into_iter().enumerate() {
+        if let Some(col) = df.cols.get_mut(idx) {
+            col.push(val);
+        }
+    }
+    df.row_count += 1;
+}
+
+fn err_panel(panel_id: i64, ref_id: &str, err: String) -> PanelQueryResult {
+    PanelQueryResult {
+        panel_id,
+        frames: vec![ColumnarDataFrame {
+            ref_id: ref_id.to_owned(),
+            columns: Vec::new(),
+            cols: Vec::new(),
+            row_count: 0,
+            elapsed_ms: 0,
+            error: Some(err.clone()),
+        }],
+        error: Some(err),
+        shared_from_panel_id: None,
+    }
+}
+
+async fn execute_drive_details_all_fast(
+    pool: &PgPool,
+    from_ms: i64,
+    to_ms: i64,
+    vars: &HashMap<String, String>,
+    filter_set: &Option<HashSet<i64>>,
+) -> HashMap<String, PanelQueryResult> {
+    let want = |pid: i64| filter_set.as_ref().is_none_or(|fs| fs.contains(&pid));
+    let cid: i16 = vars.get("car_id").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let len_u = if vars.get("length_unit").is_some_and(|s| s == "mi") { "mi" } else { "km" };
+    let spd_u = if len_u == "mi" { "mih" } else { "kmh" };
+    let len_factor = if len_u == "mi" { 0.621_371_192 } else { 1.0 };
+    let alt_u = if vars.get("alternative_length_unit").is_some_and(|s| s == "ft") { "ft" } else { "m" };
+    let alt_factor = if alt_u == "ft" { 3.280_839_895 } else { 1.0 };
+    let temp_u = if vars.get("temp_unit").is_some_and(|s| s == "F") { "f" } else { "c" };
+    let temp_f = temp_u == "f";
+    let conv_t = |c_opt: Option<f64>| c_opt.map(|c| if temp_f { c * 1.8 + 32.0 } else { c });
+    let press_u = if vars.get("pressure_unit").is_some_and(|s| s == "psi") { "psi" } else { "bar" };
+    let press_factor = if press_u == "psi" { 14.503_773_8 } else { 1.0 };
+    let pref_range = if vars.get("preferred_range").is_some_and(|s| s == "rated") { "rated" } else { "ideal" };
+
+    let from_dt = DateTime::<Utc>::from_timestamp_millis(from_ms.min(to_ms))
+        .unwrap_or_default()
+        .naive_utc();
+    let to_dt = DateTime::<Utc>::from_timestamp_millis(from_ms.max(to_ms))
+        .unwrap_or_else(Utc::now)
+        .naive_utc();
+
+    #[derive(sqlx::FromRow)]
+    struct RestSampleRow {
+        ts_ms: i64,
+        speed: Option<f64>,
+        power: Option<f64>,
+        rated_battery_range_km: Option<f64>,
+        ideal_battery_range_km: Option<f64>,
+        est_battery_range_km: Option<f64>,
+        battery_level: Option<f64>,
+        usable_battery_level: Option<f64>,
+        battery_heater: Option<i32>,
+        outside_temp: Option<f64>,
+        inside_temp: Option<f64>,
+        driver_temp_setting: Option<f64>,
+        passenger_temp_setting: Option<f64>,
+        is_climate_on: Option<i32>,
+        fan_status: Option<f64>,
+        tpms_pressure_fl: Option<f64>,
+        tpms_pressure_fr: Option<f64>,
+        tpms_pressure_rl: Option<f64>,
+        tpms_pressure_rr: Option<f64>,
+    }
+    let span_secs = ((to_ms - from_ms).abs() / 1000).max(1);
+    let step_secs: i64 = (span_secs / 1400).max(15);
+
+    let need_summary = want(38) || want(14) || want(34) || want(10) || want(20) || want(12) || want(18) || want(37) || want(35) || want(40);
+    let need_rest = want(39) || want(6) || want(32);
+    let need_pk_geo = want(4) || want(8);
+
+    // Run Summary (1) + REST B-tree probe (2) + Drive PK geo/elev probe (3) concurrently (3 pool conns max)
+    let p_sum = pool.clone();
+    let sum_handle = tokio::spawn(async move {
+        if !need_summary {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        let mut conn = p_sum.acquire().await.map_err(|e| format!("pool error: {e}"))?;
+        begin_readonly_tx(&mut conn).await?;
+        let range_expr = if pref_range == "rated" {
+            "(d.start_rated_range_km - d.end_rated_range_km)"
+        } else {
+            "(d.start_ideal_range_km - d.end_ideal_range_km)"
+        };
+        let q = format!(
+            "SELECT count(*)::bigint, min(d.start_km)::float8, max(d.end_km)::float8, \
+             COALESCE(sum(d.distance), 0)::float8, \
+             COALESCE(sum(extract(epoch FROM d.end_date - d.start_date)), 0)::float8, \
+             COALESCE(sum({range_expr} * c.efficiency), 0)::float8, \
+             COALESCE(sum(d.ascent), 0)::bigint, \
+             COALESCE(sum(d.descent), 0)::bigint, \
+             COALESCE(sum(GREATEST(COALESCE(d.end_position_id, 0) - COALESCE(d.start_position_id, 0), 0)), 0)::bigint \
+             FROM drives d JOIN cars c ON c.id = d.car_id \
+             WHERE d.car_id = $1 AND d.end_date IS NOT NULL AND d.start_date >= $2 AND d.start_date <= $3"
+        );
+        let row = sqlx::query_as::<_, (i64, Option<f64>, Option<f64>, f64, f64, f64, i64, i64, i64)>(&q)
+            .bind(cid)
+            .bind(from_dt)
+            .bind(to_dt)
+            .persistent(false)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| format!("{e}"));
+        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        row.map(|r| Some((r, t0.elapsed().as_millis() as u64)))
+    });
+
+    let p_rest = pool.clone();
+    let rest_handle = tokio::spawn(async move {
+        if !need_rest {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        let mut conn = p_rest.acquire().await.map_err(|e| format!("pool error: {e}"))?;
+        begin_readonly_tx(&mut conn).await?;
+        let q = "WITH buckets AS ( \
+                SELECT gs AS b_start, gs + make_interval(secs => $4::double precision) AS b_end \
+                FROM generate_series($2::timestamp, $3::timestamp, make_interval(secs => $4::double precision)) gs \
+            ) \
+            SELECT DISTINCT ON (p.id) \
+                (extract(epoch FROM (p.date AT TIME ZONE 'UTC')) * 1000)::bigint AS ts_ms, \
+                p.speed::float8 AS speed, p.power::float8 AS power, \
+                p.rated_battery_range_km::float8 AS rated_battery_range_km, \
+                p.ideal_battery_range_km::float8 AS ideal_battery_range_km, \
+                p.est_battery_range_km::float8 AS est_battery_range_km, \
+                p.battery_level::float8 AS battery_level, \
+                p.usable_battery_level::float8 AS usable_battery_level, \
+                p.battery_heater::int AS battery_heater, \
+                p.outside_temp::float8 AS outside_temp, p.inside_temp::float8 AS inside_temp, \
+                p.driver_temp_setting::float8 AS driver_temp_setting, \
+                p.passenger_temp_setting::float8 AS passenger_temp_setting, \
+                p.is_climate_on::int AS is_climate_on, p.fan_status::float8 AS fan_status, \
+                p.tpms_pressure_fl::float8 AS tpms_pressure_fl, p.tpms_pressure_fr::float8 AS tpms_pressure_fr, \
+                p.tpms_pressure_rl::float8 AS tpms_pressure_rl, p.tpms_pressure_rr::float8 AS tpms_pressure_rr \
+            FROM buckets b \
+            CROSS JOIN LATERAL ( \
+                SELECT id, date, speed, power, rated_battery_range_km, ideal_battery_range_km, est_battery_range_km, \
+                       battery_level, usable_battery_level, battery_heater, outside_temp, inside_temp, \
+                       driver_temp_setting, passenger_temp_setting, is_climate_on, fan_status, \
+                       tpms_pressure_fl, tpms_pressure_fr, tpms_pressure_rl, tpms_pressure_rr \
+                FROM positions \
+                WHERE car_id = $1 AND ideal_battery_range_km IS NOT NULL AND date >= b.b_start AND date < b.b_end \
+                ORDER BY date ASC LIMIT 1 \
+            ) p ORDER BY p.id ASC";
+        let rows = sqlx::query_as::<_, RestSampleRow>(q)
+            .bind(cid)
+            .bind(from_dt)
+            .bind(to_dt)
+            .bind(step_secs as f64)
+            .persistent(false)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| format!("{e}"));
+        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        rows.map(|r| Some((r, t0.elapsed().as_millis() as u64)))
+    });
+
+    let p_geo = pool.clone();
+    let geo_handle = tokio::spawn(async move {
+        if !need_pk_geo && !need_rest {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        let mut conn = p_geo.acquire().await.map_err(|e| format!("pool error: {e}"))?;
+        begin_readonly_tx(&mut conn).await?;
+        let q = "WITH d_win AS ( \
+                SELECT id, start_position_id, end_position_id, \
+                       GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0) AS dur, \
+                       SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur \
+                FROM drives \
+                WHERE car_id = $1 AND end_date IS NOT NULL \
+                  AND start_position_id IS NOT NULL AND end_position_id IS NOT NULL \
+                  AND start_date >= $2 AND start_date <= $3 \
+            ), pts AS ( \
+                SELECT d.id AS d_id, d.end_position_id, \
+                       d.start_position_id + ((d.end_position_id - d.start_position_id)::bigint * gs.i / GREATEST(1, LEAST(59, CEIL(3600.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::int AS tid \
+                FROM d_win d \
+                CROSS JOIN LATERAL generate_series(0, GREATEST(1, LEAST(59, CEIL(3600.0 * d.dur / NULLIF(d.total_dur, 0))::int))) AS gs(i) \
+            ) \
+            SELECT DISTINCT ON (p.id) \
+                (extract(epoch FROM (p.date AT TIME ZONE 'UTC')) * 1000)::bigint, \
+                pts.d_id, p.latitude::float8, p.longitude::float8, p.elevation::float8, p.speed::float8, p.power::float8 \
+            FROM pts \
+            CROSS JOIN LATERAL ( \
+                SELECT id, date, latitude, longitude, elevation, speed, power \
+                FROM positions \
+                WHERE id >= pts.tid AND id <= pts.end_position_id AND drive_id = pts.d_id \
+                ORDER BY id ASC LIMIT 1 \
+            ) p ORDER BY p.id ASC";
+        let rows = sqlx::query_as::<_, (i64, i32, f64, f64, Option<f64>, Option<f64>, Option<f64>)>(q)
+            .bind(cid)
+            .bind(from_dt)
+            .bind(to_dt)
+            .persistent(false)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| format!("{e}"));
+        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        rows.map(|r| Some((r, t0.elapsed().as_millis() as u64)))
+    });
+
+    let sum_res = sum_handle.await.unwrap_or_else(|e| Err(format!("{e}")));
+    let rest_res = rest_handle.await.unwrap_or_else(|e| Err(format!("{e}")));
+    let geo_res = geo_handle.await.unwrap_or_else(|e| Err(format!("{e}")));
+
+    let mut out: HashMap<String, PanelQueryResult> = HashMap::new();
+    let mut est_pos_span: i64 = 0;
+    let mut sum_dur_s: f64 = 0.0;
+
+    match sum_res {
+        Ok(Some(((cnt, min_km, max_km, sum_dist, dur_s, net_kwh, ascent, descent, span), ms))) => {
+            est_pos_span = span;
+            sum_dur_s = dur_s;
+            let dist_u = sum_dist * len_factor;
+            if want(38) {
+                let mut df = empty_df("A", &[("Odometer", "string")], ms);
+                let txt = if cnt > 0 {
+                    match (min_km, max_km) {
+                        (Some(a), Some(b)) => format!("{} - {} {len_u}", (a * len_factor).round() as i64, (b * len_factor).round() as i64),
+                        (Some(a), None) => format!("{} {len_u}", (a * len_factor).round() as i64),
+                        (None, Some(b)) => format!("{} {len_u}", (b * len_factor).round() as i64),
+                        _ => format!(" {len_u}"),
+                    }
+                } else {
+                    format!(" {len_u}")
+                };
+                push_df_row(&mut df, vec![Value::String(txt)]);
+                out.insert("38".to_owned(), PanelQueryResult { panel_id: 38, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+            if want(14) {
+                let mut df = empty_df("A", &[("sec_diff", "number")], ms);
+                push_df_row(&mut df, vec![fnum(Some(dur_s))]);
+                out.insert("14".to_owned(), PanelQueryResult { panel_id: 14, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+            if want(34) {
+                let mut df = empty_df("A", &[("?column?", "number")], ms);
+                push_df_row(&mut df, vec![Value::from(span_secs)]);
+                out.insert("34".to_owned(), PanelQueryResult { panel_id: 34, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+            if want(10) {
+                let mut df = empty_df("A", &[(len_u, "number")], ms);
+                push_df_row(&mut df, vec![if cnt > 0 { fnum(Some(dist_u)) } else { Value::Null }]);
+                out.insert("10".to_owned(), PanelQueryResult { panel_id: 10, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+            if want(20) {
+                let mut df_a = empty_df("A", &[("UP", "string")], ms);
+                let mut df_b = empty_df("B", &[("DOWN", "string")], ms);
+                let up_v = (ascent as f64 * alt_factor).round() as i64;
+                let dn_v = (descent as f64 * alt_factor).round() as i64;
+                push_df_row(&mut df_a, vec![Value::String(format!("{up_v} {alt_u}"))]);
+                push_df_row(&mut df_b, vec![Value::String(format!("-{dn_v} {alt_u}"))]);
+                out.insert("20".to_owned(), PanelQueryResult { panel_id: 20, frames: vec![df_a, df_b], error: None, shared_from_panel_id: None });
+            }
+            if want(12) {
+                let mut df = empty_df("A", &[("sum", "number")], ms);
+                push_df_row(&mut df, vec![if cnt > 0 { fnum(Some(net_kwh)) } else { Value::Null }]);
+                out.insert("12".to_owned(), PanelQueryResult { panel_id: 12, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+            if want(18) {
+                let mut df = empty_df("A", &[(len_u, "number")], ms);
+                let cons = if cnt > 0 && dist_u > 0.001 { Some(net_kwh * 1000.0 / dist_u) } else { None };
+                push_df_row(&mut df, vec![fnum(cons)]);
+                out.insert("18".to_owned(), PanelQueryResult { panel_id: 18, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+            if want(37) {
+                let col_n = format!("speed_{spd_u}");
+                let mut df = empty_df("A", &[(&col_n, "number")], ms);
+                let avg_spd = if cnt > 0 && dur_s > 0.5 { Some(dist_u / (dur_s / 3600.0)) } else { None };
+                push_df_row(&mut df, vec![fnum(avg_spd)]);
+                out.insert("37".to_owned(), PanelQueryResult { panel_id: 37, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+        }
+        Err(e) => {
+            for pid in [38, 14, 34, 10, 20, 12, 18, 37] {
+                if want(pid) {
+                    out.insert(pid.to_string(), err_panel(pid, "A", e.clone()));
+                }
+            }
+        }
+        Ok(None) => {}
+    }
+
+    // Query 4: Speed Histogram (P35) + Energy Recovered (P40)
+    if want(35) || want(40) {
+        let p4 = pool.clone();
+        if est_pos_span > 350_000 {
+            let t0 = Instant::now();
+            let q = "WITH d_win AS ( \
+                    SELECT id, start_position_id, end_position_id, \
+                           GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0) AS dur, \
+                           SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur \
+                    FROM drives \
+                    WHERE car_id = $1 AND end_date IS NOT NULL AND start_position_id IS NOT NULL AND end_position_id IS NOT NULL \
+                      AND start_date >= $2 AND start_date <= $3 \
+                ), pts AS ( \
+                    SELECT d.id AS d_id, d.end_position_id, \
+                           d.start_position_id + FLOOR((d.end_position_id - d.start_position_id)::double precision * (gs.i + 0.5) / GREATEST(1, LEAST(80, CEIL(4200.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::int AS tid, \
+                           (d.dur / GREATEST(1, LEAST(80, CEIL(4200.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::float8 AS weight_s \
+                    FROM d_win d \
+                    CROSS JOIN LATERAL generate_series(0, GREATEST(1, LEAST(80, CEIL(4200.0 * d.dur / NULLIF(d.total_dur, 0))::int)) - 1) AS gs(i) \
+                ) SELECT p.speed::float8, p.power::float8, pts.weight_s \
+                FROM pts CROSS JOIN LATERAL ( \
+                    SELECT speed, power FROM positions \
+                    WHERE id >= pts.tid AND id <= pts.end_position_id AND drive_id = pts.d_id \
+                    ORDER BY id ASC LIMIT 1 \
+                ) p";
+            let res = async {
+                let mut conn = p4.acquire().await.map_err(|e| format!("pool error: {e}"))?;
+                begin_readonly_tx(&mut conn).await?;
+                let r = sqlx::query_as::<_, (Option<f64>, Option<f64>, f64)>(q)
+                    .bind(cid)
+                    .bind(from_dt)
+                    .bind(to_dt)
+                    .persistent(false)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(|e| format!("{e}"));
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                r
+            }
+            .await;
+            let ms = t0.elapsed().as_millis() as u64;
+            match res {
+                Ok(samples) => {
+                    let mut speed_weights: std::collections::BTreeMap<i64, f64> = std::collections::BTreeMap::new();
+                    let mut total_spd_w = 0.0f64;
+                    let mut regen_kwh = 0.0f64;
+                    for (spd_opt, pwr_opt, w_s) in samples {
+                        if let Some(spd) = spd_opt {
+                            let bucket = (((spd * len_factor) / 10.0).round() as i64) * 10;
+                            if bucket > 0 {
+                                *speed_weights.entry(bucket).or_insert(0.0) += w_s;
+                                total_spd_w += w_s;
+                            }
+                        }
+                        if let Some(pwr) = pwr_opt
+                            && pwr < 0.0
+                        {
+                            regen_kwh += (-pwr) * (w_s / 3600.0);
+                        }
+                    }
+                    if want(35) {
+                        let mut df = empty_df("A", &[("Speed", "number"), ("Elapsed", "number"), ("Time", "string")], ms);
+                        let time_scale = if total_spd_w > 0.0 { sum_dur_s / total_spd_w } else { 1.0 };
+                        for (bucket, w) in speed_weights {
+                            let pct = if total_spd_w > 0.0 { w * 100.0 / total_spd_w } else { 0.0 };
+                            let sec = (w * time_scale).round() as i64;
+                            let hms = format!("{:02}:{:02}:{:02}", sec / 3600, (sec % 3600) / 60, sec % 60);
+                            push_df_row(&mut df, vec![Value::from(bucket), fnum(Some(pct)), Value::String(hms)]);
+                        }
+                        out.insert("35".to_owned(), PanelQueryResult { panel_id: 35, frames: vec![df], error: None, shared_from_panel_id: None });
+                    }
+                    if want(40) {
+                        let mut df = empty_df("A", &[("coalesce", "number")], ms);
+                        push_df_row(&mut df, vec![fnum(Some(regen_kwh))]);
+                        out.insert("40".to_owned(), PanelQueryResult { panel_id: 40, frames: vec![df], error: None, shared_from_panel_id: None });
+                    }
+                }
+                Err(e) => {
+                    if want(35) { out.insert("35".to_owned(), err_panel(35, "A", e.clone())); }
+                    if want(40) { out.insert("40".to_owned(), err_panel(40, "A", e)); }
+                }
+            }
+        } else {
+            // Exact parallel queries for short/medium spans (<= 350k rows)
+            if want(35) {
+                let q35 = format!(
+                    "SELECT (ROUND((p.speed::double precision * {len_factor}) / 10.0) * 10)::bigint AS \"Speed\", \
+                     count(*)::double precision * 100.0 / NULLIF(SUM(count(*)) OVER (), 0)::double precision AS \"Elapsed\", \
+                     TO_CHAR(((count(*)::double precision * $4::double precision / NULLIF(SUM(count(*)) OVER (), 0)) || ' second')::interval, 'HH24:MI:SS') AS \"Time\" \
+                     FROM positions p WHERE p.car_id = $1 AND p.drive_id IS NOT NULL AND p.date >= $2 AND p.date <= $3 \
+                       AND p.speed IS NOT NULL AND (ROUND((p.speed::double precision * {len_factor}) / 10.0) * 10) > 0 \
+                     GROUP BY 1 ORDER BY 1"
+                );
+                let t0 = Instant::now();
+                let res = async {
+                    let mut conn = p4.acquire().await.map_err(|e| format!("pool error: {e}"))?;
+                    begin_readonly_tx(&mut conn).await?;
+                    let r = sqlx::query_as::<_, (i64, f64, String)>(&q35)
+                        .bind(cid)
+                        .bind(from_dt)
+                        .bind(to_dt)
+                        .bind(sum_dur_s)
+                        .persistent(false)
+                        .fetch_all(&mut *conn)
+                        .await
+                        .map_err(|e| format!("{e}"));
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    r
+                }
+                .await;
+                let ms = t0.elapsed().as_millis() as u64;
+                match res {
+                    Ok(rows) => {
+                        let mut df = empty_df("A", &[("Speed", "number"), ("Elapsed", "number"), ("Time", "string")], ms);
+                        for (spd, pct, tm) in rows {
+                            push_df_row(&mut df, vec![Value::from(spd), fnum(Some(pct)), Value::String(tm)]);
+                        }
+                        out.insert("35".to_owned(), PanelQueryResult { panel_id: 35, frames: vec![df], error: None, shared_from_panel_id: None });
+                    }
+                    Err(e) => { out.insert("35".to_owned(), err_panel(35, "A", e)); }
+                }
+            }
+            if want(40) {
+                let q40 = "WITH data AS ( \
+                        SELECT p.power, extract(epoch FROM p.date - lag(p.date) OVER (PARTITION BY p.drive_id ORDER BY p.date)) AS seconds \
+                        FROM positions p WHERE p.car_id = $1 AND p.drive_id IS NOT NULL AND p.date >= $2 AND p.date <= $3 AND p.power < 0 \
+                    ) SELECT COALESCE(sum(power * (seconds / 3600.0)) * -1, 0)::float8 FROM data WHERE seconds IS NOT NULL AND seconds > 0 AND seconds < 1.5";
+                let t0 = Instant::now();
+                let res = async {
+                    let mut conn = p4.acquire().await.map_err(|e| format!("pool error: {e}"))?;
+                    begin_readonly_tx(&mut conn).await?;
+                    let r = sqlx::query_scalar::<_, f64>(q40)
+                        .bind(cid)
+                        .bind(from_dt)
+                        .bind(to_dt)
+                        .persistent(false)
+                        .fetch_one(&mut *conn)
+                        .await
+                        .map_err(|e| format!("{e}"));
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    r
+                }
+                .await;
+                let ms = t0.elapsed().as_millis() as u64;
+                match res {
+                    Ok(val) => {
+                        let mut df = empty_df("A", &[("coalesce", "number")], ms);
+                        push_df_row(&mut df, vec![fnum(Some(val))]);
+                        out.insert("40".to_owned(), PanelQueryResult { panel_id: 40, frames: vec![df], error: None, shared_from_panel_id: None });
+                    }
+                    Err(e) => { out.insert("40".to_owned(), err_panel(40, "A", e)); }
+                }
+            }
+        }
+    }
+
+    // Fan out Geo + Elevation from Query 3
+    let geo_rows_fallback = match geo_res {
+        Ok(Some((rows, ms))) => {
+            if want(4) {
+                let mut df = empty_df("A", &[("time", "time"), ("drive_id", "number"), ("latitude", "number"), ("longitude", "number")], ms);
+                for (ts, did, lat, lon, _, _, _) in &rows {
+                    push_df_row(&mut df, vec![Value::from(*ts), Value::from(*did), fnum(Some(*lat)), fnum(Some(*lon))]);
+                }
+                out.insert("4".to_owned(), PanelQueryResult { panel_id: 4, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+            if want(8) {
+                let elev_col = format!("elevation_{alt_u}");
+                let mut df = empty_df("A", &[("time", "time"), (&elev_col, "number")], ms);
+                for (ts, _, _, _, elev_opt, _, _) in &rows {
+                    if let Some(el) = elev_opt {
+                        push_df_row(&mut df, vec![Value::from(*ts), fnum(Some((el * alt_factor).round()))]);
+                    }
+                }
+                out.insert("8".to_owned(), PanelQueryResult { panel_id: 8, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+            Some((rows, ms))
+        }
+        Err(e) => {
+            if want(4) { out.insert("4".to_owned(), err_panel(4, "A", e.clone())); }
+            if want(8) { out.insert("8".to_owned(), err_panel(8, "A", e)); }
+            None
+        }
+        Ok(None) => None,
+    };
+
+    // Fan out Drive Telemetry (P39), Temperatures (P6), and TPMS (P32) from Query 2
+    match rest_res {
+        Ok(Some((rows, ms))) => {
+            if want(39) {
+                let spd_col = format!("speed_{spd_u}");
+                let rng_col = format!("range_{pref_range}_{len_u}");
+                let est_col = format!("range_estimated_{len_u}");
+                let mut df = empty_df(
+                    "A",
+                    &[
+                        ("time", "time"),
+                        (&spd_col, "number"),
+                        ("power", "number"),
+                        (&rng_col, "number"),
+                        (&est_col, "number"),
+                        ("battery_level", "number"),
+                        ("usable_battery_level", "number"),
+                        ("battery_heater", "number"),
+                    ],
+                    ms,
+                );
+                if rows.is_empty()
+                    && let Some((ref g_rows, g_ms)) = geo_rows_fallback
+                {
+                    df.elapsed_ms = g_ms;
+                    for (ts, _, _, _, _, spd, pwr) in g_rows {
+                        push_df_row(
+                            &mut df,
+                            vec![
+                                Value::from(*ts),
+                                fnum(spd.map(|s| s * len_factor)),
+                                fnum(*pwr),
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                            ],
+                        );
+                    }
+                } else {
+                    for r in &rows {
+                        let pref_km = if pref_range == "rated" {
+                            r.rated_battery_range_km
+                        } else {
+                            r.ideal_battery_range_km
+                        };
+                        push_df_row(
+                            &mut df,
+                            vec![
+                                Value::from(r.ts_ms),
+                                fnum(r.speed.map(|s| s * len_factor)),
+                                fnum(r.power),
+                                fnum(pref_km.map(|v| v * len_factor)),
+                                fnum(r.est_battery_range_km.map(|v| v * len_factor)),
+                                fnum(r.battery_level),
+                                fnum(r.usable_battery_level),
+                                r.battery_heater.map(Value::from).unwrap_or(Value::Null),
+                            ],
+                        );
+                    }
+                }
+                out.insert("39".to_owned(), PanelQueryResult { panel_id: 39, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+            if want(6) {
+                let out_c = format!("outside_temp_{temp_u}");
+                let in_c = format!("inside_temp_{temp_u}");
+                let drv_c = format!("driver_temp_{temp_u}");
+                let psg_c = format!("passenger_temp_{temp_u}");
+                let mut df = empty_df(
+                    "A",
+                    &[
+                        ("time", "time"),
+                        (&out_c, "number"),
+                        (&in_c, "number"),
+                        (&drv_c, "number"),
+                        (&psg_c, "number"),
+                        ("is_climate_on", "number"),
+                        ("fan_status", "number"),
+                    ],
+                    ms,
+                );
+                for r in &rows {
+                    push_df_row(
+                        &mut df,
+                        vec![
+                            Value::from(r.ts_ms),
+                            fnum(conv_t(r.outside_temp)),
+                            fnum(conv_t(r.inside_temp)),
+                            fnum(conv_t(r.driver_temp_setting)),
+                            fnum(conv_t(r.passenger_temp_setting)),
+                            r.is_climate_on.map(Value::from).unwrap_or(Value::Null),
+                            fnum(r.fan_status),
+                        ],
+                    );
+                }
+                out.insert("6".to_owned(), PanelQueryResult { panel_id: 6, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+            if want(32) {
+                let fl_c = format!("tpms_pressure_front_left_{press_u}");
+                let fr_c = format!("tpms_pressure_front_right_{press_u}");
+                let rl_c = format!("tpms_pressure_rear_left_{press_u}");
+                let rr_c = format!("tpms_pressure_rear_right_{press_u}");
+                let mut df = empty_df(
+                    "A",
+                    &[
+                        ("time", "time"),
+                        (&fl_c, "number"),
+                        (&fr_c, "number"),
+                        (&rl_c, "number"),
+                        (&rr_c, "number"),
+                    ],
+                    ms,
+                );
+                for r in &rows {
+                    if r.tpms_pressure_fl.is_some() {
+                        push_df_row(
+                            &mut df,
+                            vec![
+                                Value::from(r.ts_ms),
+                                fnum(r.tpms_pressure_fl.map(|v| v * press_factor)),
+                                fnum(r.tpms_pressure_fr.map(|v| v * press_factor)),
+                                fnum(r.tpms_pressure_rl.map(|v| v * press_factor)),
+                                fnum(r.tpms_pressure_rr.map(|v| v * press_factor)),
+                            ],
+                        );
+                    }
+                }
+                out.insert("32".to_owned(), PanelQueryResult { panel_id: 32, frames: vec![df], error: None, shared_from_panel_id: None });
+            }
+        }
+        Err(e) => {
+            for pid in [39, 6, 32] {
+                if want(pid) {
+                    out.insert(pid.to_string(), err_panel(pid, "A", e.clone()));
+                }
+            }
+        }
+        Ok(None) => {}
+    }
+
+    out
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn drive_details_all_sql(panel_id: i64) -> Option<&'static str> {
     match panel_id {
         38 => Some(
@@ -1860,6 +2636,22 @@ pub async fn query_grafana_dashboard(
         .as_ref()
         .map(|ids| ids.iter().copied().collect());
 
+    if is_all_drives {
+        let out_panels = execute_drive_details_all_fast(pool, from_ms, to_ms, &vars, &filter_set).await;
+        return Ok(GrafanaQueryResponse {
+            uid: uid.to_owned(),
+            from_ms,
+            to_ms,
+            resolved_vars: vars,
+            resolved_var_texts: var_texts,
+            panels: out_panels,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            cached: false,
+        });
+    }
+
+    let dash_span_ms = (to_ms - from_ms).abs();
+
     // Collect every panel referenced as a shared source (whether `-- Dashboard --` or `-- Mixed --` per-target)
     let mut source_panel_ids: HashSet<i64> = HashSet::new();
     for p in &norm.panels {
@@ -1884,6 +2676,7 @@ pub async fn query_grafana_dashboard(
     let texts_arc = Arc::new(var_texts);
     let trusted_arc = Arc::new(trusted_raw);
     let hidden_err_arc = Arc::new(hidden_var_err);
+    let dash_uid = uid.to_owned();
     let sem = Arc::new(Semaphore::new(2));
     let mut handles = Vec::new();
     let user_has_from = req.from_ms.is_some();
@@ -1898,6 +2691,7 @@ pub async fn query_grafana_dashboard(
         let texts_c = Arc::clone(&texts_arc);
         let trusted_c = Arc::clone(&trusted_arc);
         let hidden_err_c = Arc::clone(&hidden_err_arc);
+        let uid_c = dash_uid.clone();
         let is_shared_src = norm.panels.iter().any(|other| {
             other.id != p.id && other.targets.iter().any(|t| t.shared_panel_id == Some(p.id))
         });
@@ -1907,11 +2701,7 @@ pub async fn query_grafana_dashboard(
             Some(tf) => parse_panel_time_from(tf, to_ms),
             None => from_ms,
         };
-        let all_override = if is_all_drives {
-            drive_details_all_sql(p.id)
-        } else {
-            None
-        };
+        let panel_span_ms = (to_ms - panel_from_ms).abs().max(dash_span_ms);
         handles.push(tokio::spawn(async move {
             let _permit = sem_c.acquire_owned().await.ok();
             let mut frames = Vec::new();
@@ -1947,13 +2737,9 @@ pub async fn query_grafana_dashboard(
                     });
                     continue;
                 }
-                let raw_sql = if idx == 0 {
-                    all_override.unwrap_or(t.raw_sql.as_str())
-                } else {
-                    t.raw_sql.as_str()
-                };
+                let raw_sql = optimize_panel_raw_sql(&uid_c, p.id, &t.ref_id, panel_span_ms, &t.raw_sql);
                 let compiled = compile_grafana_sql_with_texts(
-                    raw_sql,
+                    &raw_sql,
                     panel_from_ms,
                     to_ms,
                     tz_mins,
@@ -2158,6 +2944,9 @@ mod tests {
         assert_eq!(sanitize_var_value("car_id", "1; DROP TABLE cars", false), "1");
         assert_eq!(sanitize_var_value("preferred_range", "ideal; --", false), "ideal");
         assert_eq!(sanitize_var_value("length_unit", "invalid", false), "km");
+        assert_eq!(sanitize_var_value("alternative_length_unit", "m", false), "m");
+        assert_eq!(sanitize_var_value("alternative_length_unit", "ft", false), "ft");
+        assert_eq!(sanitize_var_value("alternative_length_unit", "km", false), "m");
         assert_eq!(sanitize_var_value("cost", "", false), "");
         assert_eq!(sanitize_var_value("cost", "12.5", false), "12.5");
         assert_eq!(sanitize_var_value("action_filter", "AC, DC", false), "'AC','DC'");

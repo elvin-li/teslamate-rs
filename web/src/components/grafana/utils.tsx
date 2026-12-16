@@ -27,6 +27,8 @@ export const NUMERIC_STATE_FALLBACK: Record<string, string> = {
   '6': 'updating',
 };
 
+export type MobileSpan = 'full' | 'half' | 'third';
+
 export interface GrafanaPanelProps {
   panel: NormalizedPanel;
   result?: PanelQueryResult;
@@ -39,6 +41,7 @@ export interface GrafanaPanelProps {
   lang: Lang;
   gridStyle?: Record<string, string>;
   panelHeightPx?: number;
+  mobSpan?: MobileSpan;
   onOpenDrive?: (id: number) => void;
   onOpenCharge?: (id: number) => void;
   onOpenDashboard?: (
@@ -67,6 +70,7 @@ export interface GrafanaPanelBaseContext {
   chartHeight: number;
   panelW: number;
   isNarrow: boolean;
+  isMobile: boolean;
   panelCls: string;
   gridStyle: Record<string, string>;
   infoOpen: boolean;
@@ -289,20 +293,35 @@ export function selectTargetColumns(
   }
 
   if (reduceFieldsPat === '/.*/') {
-    const nonTime = visible.filter(({ c }) => c.kind !== 'time');
-    if (nonTime.length > 0) return nonTime.map((x) => x.idx);
+    const keep = visible.filter(
+      ({ c, fc }) =>
+        c.kind !== 'time' ||
+        fc.unit === 'dateTimeAsLocal' ||
+        Boolean(fc.unit && fc.unit.startsWith('time:'))
+    );
+    if (keep.length > 0) return keep.map((x) => x.idx);
   }
 
   const numericCols = visible.filter(({ c }) => c.kind === 'number');
-  if (numericCols.length > 0) return numericCols.map((x) => x.idx);
+  if (numericCols.length > 0) {
+    const withoutDummyTime = numericCols.filter(({ c }) => c.name !== 'time');
+    return (withoutDummyTime.length > 0 ? withoutDummyTime : numericCols).map((x) => x.idx);
+  }
   const nonTime = visible.filter(({ c }) => c.kind !== 'time');
   return nonTime.length > 0 ? nonTime.map((x) => x.idx) : visible.slice(0, 1).map((x) => x.idx);
 }
 
-function lookupDataField(columns: TableColumn[], row: any[], rawFieldExpr: string): string {
+function lookupDataField(
+  columns: TableColumn[],
+  row: any[],
+  rawFieldExpr: string,
+  encode = true
+): string {
   const cleanName = rawFieldExpr.replace(/\.(numeric|text|raw|percent)$/i, '');
   const idx = columns.findIndex((c) => c.name === cleanName || c.name === rawFieldExpr);
-  return idx >= 0 && row[idx] != null ? encodeURIComponent(String(row[idx])) : '';
+  if (idx < 0 || row[idx] == null) return '';
+  const s = String(row[idx]);
+  return encode ? encodeURIComponent(s) : s;
 }
 
 export function resolveDataLinkUrl(
@@ -318,22 +337,35 @@ export function resolveDataLinkUrl(
     timeRangeMs?.from_ms != null && timeRangeMs?.to_ms != null
       ? `from=${timeRangeMs.from_ms}&to=${timeRangeMs.to_ms}`
       : 'from=now-90d&to=now';
+  const encodeOpt = (val: string, fmt?: string) =>
+    fmt && /(?:raw|percentencode)/i.test(fmt) ? (fmt.toLowerCase().includes('raw') ? val : encodeURIComponent(val)) : encodeURIComponent(val);
+
   return rawUrl
     .replace(/\$\{__url_time_range\}/g, timeQs)
     .replace(/\$\{__dashboard\.uid\}/g, () => encodeURIComponent(dashUid))
-    .replace(/\$\{__data\.fields\["([^"]+)"\](?:[.:][^}]+)?\}/g, (_, name) =>
-      lookupDataField(columns, row, name)
+    .replace(/\$\{__data\.fields\["([^"]+)"\](?:[.:]([^}]+))?\}/g, (_, name, fmt) =>
+      lookupDataField(columns, row, name, !fmt?.toLowerCase().includes('raw'))
     )
-    .replace(/\$\{__data\.fields\['([^']+)'\](?:[.:][^}]+)?\}/g, (_, name) =>
-      lookupDataField(columns, row, name)
+    .replace(/\$\{__data\.fields\['([^']+)'\](?:[.:]([^}]+))?\}/g, (_, name, fmt) =>
+      lookupDataField(columns, row, name, !fmt?.toLowerCase().includes('raw'))
     )
-    .replace(/\$\{__data\.fields\.([^}:]+)(?:[.:][^}]+)?\}/g, (_, name) =>
-      lookupDataField(columns, row, name)
+    .replace(/\$\{__data\.fields\[([^\]"']+)\](?:[.:]([^}]+))?\}/g, (_, name, fmt) =>
+      lookupDataField(columns, row, name, !fmt?.toLowerCase().includes('raw'))
     )
-    .replace(/\$\{__value(?:\.raw|\.numeric|\.text)?(?::[^}]+)?\}/g, () =>
-      cellVal != null ? encodeURIComponent(String(cellVal)) : ''
+    .replace(/\$\{__data\.fields\.([^}:]+)(?:[.:]([^}]+))?\}/g, (_, name, fmt) =>
+      lookupDataField(columns, row, name, !fmt?.toLowerCase().includes('raw'))
     )
-    .replace(/\$\{([a-zA-Z0-9_]+)(?::[^}]+)?\}/g, (full, k) =>
+    .replace(/\$\{__value(?:\.raw|\.numeric|\.text)?(?::([^}]+))?\}/g, (_, fmt) =>
+      cellVal != null ? encodeOpt(String(cellVal), fmt) : ''
+    )
+    .replace(/\$\{([a-zA-Z0-9_]+)(?::([^}]+))?\}/g, (full, k, fmt) => {
+      if (vars[k] == null) return full;
+      if (fmt && fmt.toLowerCase() === 'queryparam') {
+        return `var-${encodeURIComponent(k)}=${encodeURIComponent(vars[k])}`;
+      }
+      return encodeOpt(vars[k], fmt);
+    })
+    .replace(/\$([a-zA-Z_][a-zA-Z0-9_]*)\b/g, (full, k) =>
       vars[k] != null ? encodeURIComponent(vars[k]) : full
     );
 }

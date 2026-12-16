@@ -42,15 +42,33 @@ export function GeomapPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
       const timeIdx = f.columns.findIndex(
         (c) => c.kind === 'time' || /^(time|ts|date)$/i.test(c.name)
       );
-      const lblIdx = f.columns.findIndex(
-        (c, idx) => idx !== latIdx && idx !== lonIdx && c.kind === 'string'
-      );
+      const driveIdIdx = f.columns.findIndex((c) => /^drive_id$/i.test(c.name));
+      const lblIdx = (() => {
+        const pref = f.columns.findIndex(
+          (c, idx) =>
+            idx !== latIdx &&
+            idx !== lonIdx &&
+            c.kind === 'string' &&
+            /^(city|loc_nm|location|name|address)$/i.test(c.name)
+        );
+        if (pref >= 0) return pref;
+        const nonIso = f.columns.findIndex(
+          (c, idx) =>
+            idx !== latIdx &&
+            idx !== lonIdx &&
+            c.kind === 'string' &&
+            !/^country_code$/i.test(c.name)
+        );
+        if (nonIso >= 0) return nonIso;
+        return f.columns.findIndex((c, idx) => idx !== latIdx && idx !== lonIdx && c.kind === 'string');
+      })();
       const sizeIdx = f.columns.findIndex(
         (c, idx) =>
           idx !== latIdx &&
           idx !== lonIdx &&
           c.kind === 'number' &&
-          /count|energy|kwh|added|used|total/i.test(c.name)
+          !/^drive_id$/i.test(c.name) &&
+          /count|energy|kwh|added|used|total|days/i.test(c.name)
       );
 
       let maxMetric = 1;
@@ -62,11 +80,16 @@ export function GeomapPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
       }
 
       const matchedLayer =
-        layers.find((ly: any) => ly?.filterData?.options?.refId === f.ref_id) || layers[fi];
+        layers.find((ly: any) =>
+          typeof ly?.filterData?.options === 'string'
+            ? ly.filterData.options === f.ref_id
+            : ly?.filterData?.options?.refId === f.ref_id
+        ) || layers[fi];
       const layerType = matchedLayer?.type || '';
       const isTrack =
         layerType === 'route' ||
         layerType === 'geojson' ||
+        driveIdIdx >= 0 ||
         (lblIdx < 0 && f.row_count > 60) ||
         f.row_count > 500;
 
@@ -75,6 +98,7 @@ export function GeomapPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         let prevLat = NaN;
         let prevLon = NaN;
         let prevTs = NaN;
+        let prevDid: any = null;
 
         for (let r = 0; r < f.row_count; r++) {
           const lat = Number(f.cols[latIdx]?.[r]);
@@ -89,7 +113,9 @@ export function GeomapPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
             continue;
           }
           const ts = timeIdx >= 0 ? Number(f.cols[timeIdx]?.[r]) : NaN;
+          const curDid = driveIdIdx >= 0 ? f.cols[driveIdIdx]?.[r] : null;
           if (currentSeg.length > 0) {
+            const driveChanged = driveIdIdx >= 0 && curDid != null && prevDid != null && curDid !== prevDid;
             const dtOver =
               Number.isFinite(ts) &&
               Number.isFinite(prevTs) &&
@@ -98,7 +124,7 @@ export function GeomapPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
               Number.isFinite(prevLat) &&
               Number.isFinite(prevLon) &&
               haversineMeters(prevLat, prevLon, lat, lon) > MAX_JUMP_METERS;
-            if (dtOver || jumpOver) {
+            if (driveChanged || dtOver || jumpOver) {
               if (currentSeg.length > 1) {
                 rawSegments.push(currentSeg);
                 rawTrackPointCount += currentSeg.length;
@@ -110,6 +136,7 @@ export function GeomapPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           prevLat = lat;
           prevLon = lon;
           prevTs = ts;
+          prevDid = curDid;
         }
         if (currentSeg.length > 0) {
           rawSegments.push(currentSeg);
