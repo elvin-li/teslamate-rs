@@ -10,7 +10,7 @@
 
 [![CI](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml)
 [![Release Containers & HA Add-on](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml)
-[![Version](https://img.shields.io/badge/version-v0.7.2-blue)](https://github.com/elvin-li/teslamate-rs/releases/tag/v0.7.2)
+[![Version](https://img.shields.io/badge/version-v0.7.3-blue)](https://github.com/elvin-li/teslamate-rs/releases/tag/v0.7.3)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-orange)](LICENSE)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-000000?logo=rust)](Cargo.toml)
 
@@ -31,14 +31,14 @@
 
 Verified against a production PostgreSQL 17 database (`11.18M+` rows in `positions`, `4.4M+` rows in a 1-year window):
 
-| Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.7.2`) |
+| Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.7.3`) |
 | --- | --- | --- |
 | **Runtime & Binary** | Elixir BEAM VM + Phoenix + external Grafana container | **`7.6 MB`** static/native Rust binary (`rustls`, zero OpenSSL, 2-worker Tokio runtime w/ `512 KiB` stack) |
-| **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 + ECharts 6 + Leaflet 1.9** SPA (**`~428 KB`**, `438,599 bytes`) |
-| **Memory Footprint** | `~550–650 MB` RSS across containers | **`~12.5 MB`** steady / **`16.1 MB`** peak physical footprint (`vmmap` measured under 24-dashboard load) |
+| **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 + ECharts 6 + Leaflet 1.9** SPA (**`~420 KB`**, `430,254 bytes`, ECharts strictly lazy-loaded) |
+| **Memory Footprint** | `~550–650 MB` RSS across containers | **`4.1 MB`** idle / **`11.0 MB`** under heavy 1y dashboard load (`vmmap` measured) |
 | **Idle DB Connections** | Persistent BEAM/Grafana connection pools | **Scale-to-zero** PG pool (`min_connections = 0`, `idle_timeout = 60s` → **`0`** connections while sleeping) |
 | **Disk Write IOPS** | Per-frame `positions` inserts | `PositionBatcher` **`UNNEST` micro-batches** (15 frames / 5s / state change / `SIGTERM` → **`85%+` fewer write txns**) |
-| **1-Year Analytics Speed** | Grafana panel-by-panel SQL queries (`12,358 ms` on 1y Drive Details) | Built-in engine in `BEGIN TRANSACTION READ ONLY` + columnar DataFrames (`127 ms` 1y `Drive Details`, `447 ms` 1y `Trip`, `234 ms` 1y `Temperatures`) |
+| **1-Year Analytics Speed** | Grafana panel-by-panel SQL queries (`12,358 ms` on 1y Drive Details) | Built-in engine in `BEGIN TRANSACTION READ ONLY` + gzip cache (`124 ms` 1y `Drive Details`, `135 ms` `Drive Stats`, `136 ms` `Projected Range`, `286 ms` `Charge Level`, **`1.1 ms`** cached repeats) |
 | **Schema & Token Symbiosis** | Upstream owner (`public.schema_migrations` + `Cloak.Ciphers.AES.GCM`) | **100% bidirectional**: runs `109` Ecto migrations directly (no `_sqlx_migrations`), decrypts `private.tokens` (`AES.GCM.V1`) with zero re-login |
 | **UI Localization & Themes** | English-only Grafana UI | Bilingual **English / 简体中文**, **5 curated Light + Dark themes**, zero-overflow mobile layout (`390×844`) |
 

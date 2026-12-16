@@ -149,7 +149,6 @@ fn main() {
 
     let mut dash_rs = String::from(
         "pub struct BuiltinDashboardMeta {\n\
-         \x20   pub rel_path: &'static str,\n\
          \x20   pub uid: &'static str,\n\
          \x20   pub title: &'static str,\n\
          \x20   pub folder: &'static str,\n\
@@ -206,8 +205,7 @@ fn main() {
         let br_path = dash_br_dir.join(format!("{idx}.json.br"));
         fs::write(&br_path, &br_buf).unwrap();
         dash_rs.push_str(&format!(
-            "    BuiltinDashboardMeta {{ rel_path: {:?}, uid: {:?}, title: {:?}, folder: {:?}, tags: &{:?}, panel_count: {}, br: include_bytes!({:?}) }},\n",
-            rel_trimmed,
+            "    BuiltinDashboardMeta {{ uid: {:?}, title: {:?}, folder: {:?}, tags: &{:?}, panel_count: {}, br: include_bytes!({:?}) }},\n",
             uid,
             title,
             folder,

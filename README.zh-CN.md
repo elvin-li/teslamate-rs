@@ -10,7 +10,7 @@
 
 [![CI](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml)
 [![Release Containers & HA Add-on](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml)
-[![Version](https://img.shields.io/badge/version-v0.7.2-blue)](https://github.com/elvin-li/teslamate-rs/releases/tag/v0.7.2)
+[![Version](https://img.shields.io/badge/version-v0.7.3-blue)](https://github.com/elvin-li/teslamate-rs/releases/tag/v0.7.3)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-orange)](LICENSE)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-000000?logo=rust)](Cargo.toml)
 
@@ -31,14 +31,14 @@
 
 基于真实生产级 PostgreSQL 17 数据库实测（`positions` 表 **`1,118 万+`** 行，1 年跨度 **`440 万+`** 行）：
 
-| 对比维度 | 官方原版 (Elixir + Grafana) | TeslaMate-RS (`v0.7.2`) |
+| 对比维度 | 官方原版 (Elixir + Grafana) | TeslaMate-RS (`v0.7.3`) |
 | --- | --- | --- |
 | **二进制与技术栈** | Elixir BEAM + Phoenix + 独立 Grafana 容器 | **`7.6 MB`** 单一 Rust 可执行文件（纯 `rustls` 零 OpenSSL，2 线程受限 Tokio 运行时，`512 KiB` 栈） |
-| **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 + ECharts 6 + Leaflet 1.9** SPA（**`~428 KB`**，`438,599 bytes`） |
-| **内存占用** | 多容器常驻 `~550–650 MB` RSS | `vmmap` 实测常驻 **`~12.5 MB`** / 24 面板并发查询峰值 **`16.1 MB`** |
+| **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 + ECharts 6 + Leaflet 1.9** SPA（**`~420 KB`**，`430,254 bytes`，ECharts 纯按需异步加载） |
+| **内存占用** | 多容器常驻 `~550–650 MB` RSS | `vmmap` 实测空闲仅 **`4.1 MB`** / 连续跑 5 个 1 年重报表后 **`11.0 MB`** |
 | **车辆休眠 DB 连接** | BEAM / Grafana 长连接池常驻 | **归零连接池**（`min_connections = 0`、`idle_timeout = 60s`，车辆休眠后 PG 活跃连接自动归 **`0`**） |
 | **磁盘写事务次数** | 逐帧写入 `positions` | `PositionBatcher` **`UNNEST` 微批原子写入**（满 15 帧 / 5 秒 / 状态切换 / `SIGTERM` 强制落盘，减少 **`85%+`** 写事务） |
-| **1 年跨度分析耗时** | Grafana 逐面板串行 SQL（1y `行程详情` `12,358 ms`） | 内置 `BEGIN TRANSACTION READ ONLY` + 列式 DataFrame 并发引擎（1y `行程详情` **`127 ms`**、`长途旅行合集` **`447 ms`**、`温度分析` **`234 ms`**） |
+| **1 年跨度分析耗时** | Grafana 逐面板串行 SQL（1y `行程详情` `12,358 ms`） | 内置 `BEGIN TRANSACTION READ ONLY` + gzip 缓存引擎（1y `行程详情` **`124 ms`**、`行程统计` **`135 ms`**、`满电续航估算` **`136 ms`**、`电量分布` **`286 ms`**，缓存命中 **`1.1 ms`**） |
 | **数据库与密钥共生** | 官方 Ecto 迁移与 `Cloak.Ciphers.AES.GCM` | **100% 双向兼容**：直接读写 `public.schema_migrations`（共 `109` 条迁移，绝不新建 `_sqlx_migrations`），原 `ENCRYPTION_KEY` 直接解密 `private.tokens`，**免重新登录** |
 | **本地化与界面体验** | 仅英文界面、割裂双端口 | 单端口一体化驾驶舱，支持 **简体中文 / English**、**5 套浅色/深色精选主题**、移动端 `390×844` 零横向溢出 |
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.3
+
+- **4.1 MB Idle Memory & Compressed Cache**: Replaced eager startup JSON parsing of all 24 built-in dashboards with a compile-time metadata catalog (`BUILTIN_DASHBOARDS`), added lazy Brotli normalization (`MAX_NORM_ENTRIES=4`, `180s` TTL), gzip-compressed `DashCache` storage, and periodic allocator memory trimming (`14.8 MB` → `4.1 MB` idle physical footprint; `11.0 MB` after 5× heavy 1-year queries).
+- **API Gzip & Single-Request HomeView**: Added automatic gzip compression middleware on `/api/*` JSON responses (`Visited` wire transfer `-84.1%`) and consolidated HomeView's 4 initial requests into a single `/api/home-summary` endpoint (`~145 KB` → `2.8 KB` gzip wire, `9.6–35.6 ms` steady-state).
+- **1-Year PostgreSQL Query Speedups**: Accelerated `Drive Details` (`zm7wN6Zgz`, `drive_id=all`) to `124 ms` cold (`5.5×`), `Drive Stats` (`_7WkNSyWk` P36 `drive_id IS NOT NULL` + float8) to `135 ms` (`3.2×`), `Projected Range` (`riqUfXgRz` single-pass 3-panel scan) to `136 ms` (`2.6×`, `1.1 ms` cached), and `Charge Level` (`WopVO_mgz` direct UTC binning + adaptive bucket) to `286 ms`.
+- **Frontend Bundle Pruning & Strict Lazy ECharts**: Pruned unused Bulma grid/helper Sass modules (`-33.0%` raw CSS, `-19.0%` Brotli CSS) and unified `LazyEChart` so the `648 KB` ECharts chunk never loads on HomeView (`#/`).
+- **UI Polish, Docs & CI Resilience**: Centered collapsed sidebar vehicle thumbnail, hid closed confirmation dialog, overhauled bilingual README with theme showcase, and routed CI Buildx/QEMU image pulls through `mirror.gcr.io`.
+
 ## 0.7.2
 
 - **Design Tokens**: Unified CSS tokens for border radius, spacing scale, typography hierarchy (`tabular-nums`), and transition motion (`web/src/styles/_tokens.scss`).
