@@ -15,7 +15,7 @@ interface Props {
   bootstrap: BootstrapData;
   summaries: Record<string, VehicleSummary>;
   onRefreshBootstrap: () => Promise<void>;
-  onOpenDashboard: (slug: string, carId: number) => void;
+  onOpenDashboard: (uid: string, carId: number) => void;
 }
 
 function fmtStateDuration(sinceMs: number): string {
@@ -37,22 +37,22 @@ function fmtDurationHours(hours: number | null): string {
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
-function stateLabel(state: string): { text: string; color: string } {
+function stateText(state: string): { label: string; cls: string } {
   switch (state) {
     case 'driving':
-      return { text: 'driving', color: 'var(--tm-orange)' };
+      return { label: 'driving', cls: 'has-text-warning' };
     case 'charging':
-      return { text: 'charging', color: 'var(--tm-red)' };
+      return { label: 'charging', cls: 'has-text-danger' };
     case 'asleep':
-      return { text: 'asleep', color: 'var(--tm-blue)' };
+      return { label: 'asleep', cls: 'has-text-link' };
     case 'suspended':
-      return { text: 'falling asleep', color: 'var(--tm-yellow)' };
+      return { label: 'falling asleep', cls: 'has-text-warning' };
     case 'offline':
-      return { text: 'offline', color: 'var(--tm-text-muted)' };
+      return { label: 'offline', cls: 'has-text-grey' };
     case 'updating':
-      return { text: 'updating', color: 'var(--tm-purple)' };
+      return { label: 'updating', cls: 'has-text-info' };
     default:
-      return { text: state || 'online', color: 'var(--tm-green)' };
+      return { label: state || 'online', cls: 'has-text-success' };
   }
 }
 
@@ -104,158 +104,133 @@ export function HomeView({
 
   if (cars.length === 0) {
     return (
-      <div class="tm-card p-6 text-center">
-        <div class="text-base font-semibold mb-2">No Vehicles Found</div>
-        <p class="text-sm mb-4" style={{ color: 'var(--tm-text-muted)' }}>
-          Sign in with your Tesla OAuth tokens in Settings to start logging vehicles.
-        </p>
+      <div class="box has-text-centered py-6">
+        <p class="title is-5">No Vehicles Found</p>
+        <p class="subtitle is-6">Sign in with your Tesla API tokens in Settings to start logging vehicles.</p>
       </div>
     );
   }
 
   return (
-    <div class="space-y-4">
-      {err && (
-        <div
-          class="tm-card px-4 py-2 text-sm"
-          style={{ borderColor: 'var(--tm-red)', color: 'var(--tm-red)' }}
-        >
-          {err}
-        </div>
-      )}
+    <div>
+      {err && <div class="notification is-danger is-light">{err}</div>}
 
       {cars.some((c) => {
         const inc = incompleteMap[c.car.id];
         return inc && (inc.drives.length > 0 || inc.charges.length > 0);
       }) && (
-        <div class="tm-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div class="flex items-center gap-2">
-            <span class="font-semibold" style={{ color: 'var(--tm-yellow)' }}>
-              Incomplete Data Detected:
-            </span>
-            {cars.map((c) => {
-              const inc = incompleteMap[c.car.id];
-              if (!inc || (inc.drives.length === 0 && inc.charges.length === 0)) return null;
-              return (
-                <span key={c.car.id} class="inline-flex items-center gap-2">
-                  <span>{c.car.name || c.car.vin}:</span>
-                  {inc.drives.length > 0 && (
-                    <button
-                      type="button"
-                      class="tm-link cursor-pointer bg-transparent border-0 p-0 text-xs"
-                      onClick={() => onOpenDashboard('drives', c.car.id)}
-                    >
-                      {inc.drives.length} incomplete drive(s)
-                    </button>
-                  )}
-                  {inc.charges.length > 0 && (
-                    <button
-                      type="button"
-                      class="tm-link cursor-pointer bg-transparent border-0 p-0 text-xs"
-                      onClick={() => onOpenDashboard('charges', c.car.id)}
-                    >
-                      {inc.charges.length} incomplete charge(s)
-                    </button>
-                  )}
-                </span>
-              );
-            })}
-          </div>
-          <span style={{ color: 'var(--tm-text-muted)' }}>Open Drives / Charges or Data &amp; Backups to close/repair</span>
+        <div class="notification is-warning is-light is-size-7 mb-4">
+          <strong>Incomplete Data Detected: </strong>
+          {cars.map((c) => {
+            const inc = incompleteMap[c.car.id];
+            if (!inc || (inc.drives.length === 0 && inc.charges.length === 0)) return null;
+            return (
+              <span key={c.car.id} class="mr-3">
+                {c.car.name || c.car.vin}:{' '}
+                {inc.drives.length > 0 && (
+                  <a onClick={() => onOpenDashboard('Y8upc6ZRk', c.car.id)}>
+                    {inc.drives.length} drive(s)
+                  </a>
+                )}{' '}
+                {inc.charges.length > 0 && (
+                  <a onClick={() => onOpenDashboard('bh1_X5fWz', c.car.id)}>
+                    {inc.charges.length} charge(s)
+                  </a>
+                )}
+              </span>
+            );
+          })}
+          <span class="is-pulled-right">Repair in Settings → Advanced</span>
         </div>
       )}
 
-      <div class="grid gap-5 md:grid-cols-2">
-        {cars.map((info) => {
-          const id = info.car.id;
-          const summary = summaries[String(id)];
-          const carName = summary?.display_name || info.car.name || `Model ${info.car.model || ''} (${info.car.vin.slice(-6)})`;
-          const st = stateLabel(summary?.state || 'offline');
+      {cars.map((info) => {
+        const id = info.car.id;
+        const summary = summaries[String(id)];
+        const carName =
+          summary?.display_name ||
+          info.car.name ||
+          `Model ${info.car.model || ''} (${info.car.vin.slice(-6)})`;
+        const st = stateText(summary?.state || 'offline');
 
-          const rawRangeKm =
-            settings.preferred_range === 'rated'
-              ? (summary?.rated_battery_range_km ?? summary?.ideal_battery_range_km ?? null)
-              : (summary?.ideal_battery_range_km ?? summary?.rated_battery_range_km ?? null);
+        const rawRangeKm =
+          settings.preferred_range === 'rated'
+            ? (summary?.rated_battery_range_km ?? summary?.ideal_battery_range_km ?? null)
+            : (summary?.ideal_battery_range_km ?? summary?.rated_battery_range_km ?? null);
 
-          const soc = summary?.battery_level ?? null;
-          const projected100Km =
-            rawRangeKm != null && soc != null && soc >= 5
-              ? (rawRangeKm / soc) * 100
-              : null;
+        const soc = summary?.battery_level ?? null;
+        const projected100Km =
+          rawRangeKm != null && soc != null && soc >= 5 ? (rawRangeKm / soc) * 100 : null;
 
-          const hasTpms =
-            summary &&
-            (summary.tpms_pressure_fl != null ||
-              summary.tpms_pressure_fr != null ||
-              summary.tpms_pressure_rl != null ||
-              summary.tpms_pressure_rr != null);
+        const hasTpms =
+          summary &&
+          (summary.tpms_pressure_fl != null ||
+            summary.tpms_pressure_fr != null ||
+            summary.tpms_pressure_rl != null ||
+            summary.tpms_pressure_rr != null);
 
-          const canSleep =
-            summary?.state === 'online' &&
-            summary?.charging_state !== 'Charging' &&
-            (summary?.speed ?? 0) === 0;
-          const canCancelSleep = summary?.state === 'suspended';
+        const canSleep =
+          summary?.state === 'online' &&
+          summary?.charging_state !== 'Charging' &&
+          (summary?.speed ?? 0) === 0;
+        const canCancelSleep = summary?.state === 'suspended';
 
-          return (
-            <article key={id} class="tm-car-card overflow-hidden">
-              {/* Top 175px embedded OpenStreetMap matching car_live/summary.html.heex */}
+        return (
+          <div key={id} class="car card">
+            <div class="card-image">
               {summary?.latitude != null && summary?.longitude != null ? (
                 <OsmMap
                   center={[summary.latitude, summary.longitude]}
                   zoom={14}
-                  height={175}
+                  height={220}
+                  fillParent
                   heading={summary.heading}
                   showGcjToggle
                 />
               ) : (
                 <div
-                  class="flex items-center justify-center text-xs"
-                  style={{ height: '175px', background: 'var(--tm-surface-2)', color: 'var(--tm-text-muted)' }}
+                  class="is-flex is-align-items-center is-justify-content-center is-size-7 has-text-grey"
+                  style={{ height: '100%', minHeight: '220px' }}
                 >
                   Waiting for GPS position…
                 </div>
               )}
+            </div>
 
-              {/* Card Header: Name + Status Icons */}
-              <div
-                class="px-4 py-3 border-b flex items-center justify-between gap-2"
-                style={{ borderColor: 'var(--tm-border)' }}
-              >
-                <div>
-                  <div class="text-lg font-semibold leading-tight" style={{ color: 'var(--tm-text-strong)' }}>
+            <div class="card-content">
+              <div class="media mb-4">
+                <div class="media-content">
+                  <p class="title is-5 mb-1" title={info.car.vin}>
                     {carName}
-                  </div>
-                  <div class="text-xs mt-0.5" style={{ color: 'var(--tm-text-muted)' }}>
-                    {info.car.marketing_name || `Model ${info.car.model || '?'}`}
-                    {info.car.trim_badging ? ` · ${info.car.trim_badging}` : ''}
+                  </p>
+                  <p class="subtitle is-6 has-text-weight-light mb-0">
+                    Model {info.car.model || '?'}{' '}
+                    <span title={info.car.trim_badging || undefined}>
+                      {info.car.marketing_name || info.car.trim_badging || ''}
+                    </span>
                     {!info.settings.enabled && ' · (Logging disabled)'}
-                  </div>
+                  </p>
                 </div>
                 {summary && <CarStatusIcons car={summary} />}
               </div>
 
-              {/* Body: 2-Column Property Table */}
-              <div class="px-4 py-2">
+              <div class="content">
                 {!summary ? (
-                  <div class="py-6 text-center text-xs" style={{ color: 'var(--tm-text-muted)' }}>
-                    Connecting telemetry…
-                  </div>
+                  <p class="is-size-7 has-text-grey">Connecting telemetry…</p>
                 ) : (
-                  <table class="tm-table text-sm">
+                  <table class="table is-narrow is-fullwidth mb-3">
                     <tbody>
                       <tr>
-                        <td class="w-40 font-medium" style={{ color: 'var(--tm-text-muted)' }}>Status</td>
+                        <th>Status</th>
                         <td>
-                          <span class="font-semibold" style={{ color: st.color }}>
-                            {st.text}
-                          </span>
+                          <span class={`has-text-weight-semibold ${st.cls}`}>{st.label}</span>
                           {summary.since_unix_ms > 0 && (
-                            <span class="ml-2 text-xs" style={{ color: 'var(--tm-text-muted)' }}>
+                            <span class="ml-2 is-size-7 has-text-grey">
                               for {fmtStateDuration(summary.since_unix_ms)}
                             </span>
                           )}
                           {summary.state === 'driving' && summary.speed != null && (
-                            <span class="ml-2 font-mono text-xs">
+                            <span class="ml-2 is-tabular is-size-7">
                               {fmtLen(summary.speed, settings.unit_of_length, 0)}/h
                               {summary.power != null ? ` · ${summary.power} kW` : ''}
                             </span>
@@ -264,60 +239,51 @@ export function HomeView({
                       </tr>
 
                       <tr>
-                        <td class="font-medium" style={{ color: 'var(--tm-text-muted)' }}>
-                          Range ({settings.preferred_range})
-                        </td>
-                        <td>
+                        <th>Range ({settings.preferred_range})</th>
+                        <td class="is-tabular">
                           <span
-                            title={
+                            class="has-tooltip-top"
+                            data-tooltip={
                               projected100Km != null
                                 ? `≈ ${fmtLen(projected100Km, settings.unit_of_length, 0)} at 100%`
                                 : undefined
                             }
-                            class="font-medium"
                           >
                             {fmtLen(rawRangeKm, settings.unit_of_length, 1)}
                           </span>
                           {projected100Km != null && (
-                            <span class="ml-2 text-xs" style={{ color: 'var(--tm-text-muted)' }}>
+                            <span class="ml-2 is-size-7 has-text-grey">
                               (≈ {fmtLen(projected100Km, settings.unit_of_length, 0)} at 100%)
-                            </span>
-                          )}
-                          {summary.est_battery_range_km != null && (
-                            <span class="ml-2 text-xs" style={{ color: 'var(--tm-text-muted)' }}>
-                              · est. {fmtLen(summary.est_battery_range_km, settings.unit_of_length, 0)}
                             </span>
                           )}
                         </td>
                       </tr>
 
+                      {summary.est_battery_range_km != null && (
+                        <tr>
+                          <th>Estimated Range</th>
+                          <td class="is-tabular">{fmtLen(summary.est_battery_range_km, settings.unit_of_length, 0)}</td>
+                        </tr>
+                      )}
+
                       <tr>
-                        <td class="font-medium" style={{ color: 'var(--tm-text-muted)' }}>State of Charge</td>
+                        <th>State of Charge</th>
                         <td>
-                          <div class="flex items-center gap-2">
-                            <span class="font-semibold" style={{ color: 'var(--tm-text-strong)' }}>
-                              {soc != null ? `${soc}%` : '—'}
-                            </span>
+                          <div class="is-flex is-align-items-center" style={{ gap: '0.5rem' }}>
+                            <strong class="is-tabular">{soc != null ? `${soc}%` : '—'}</strong>
                             {summary.usable_battery_level != null &&
                               summary.usable_battery_level !== soc && (
-                                <span class="text-xs" style={{ color: 'var(--tm-text-muted)' }}>
+                                <span class="is-size-7 has-text-grey">
                                   ({summary.usable_battery_level}% usable)
                                 </span>
                               )}
                             {soc != null && (
-                              <div
-                                class="flex-1 max-w-[120px] h-2 rounded-xs overflow-hidden"
-                                style={{ background: 'var(--tm-surface-2)' }}
-                              >
-                                <div
-                                  class="h-full"
-                                  style={{
-                                    width: `${Math.min(100, Math.max(0, soc))}%`,
-                                    background:
-                                      soc > 20 ? 'var(--tm-green)' : 'var(--tm-orange)',
-                                  }}
-                                />
-                              </div>
+                              <progress
+                                class={`progress is-small mb-0 ${soc > 20 ? 'is-success' : 'is-warning'}`}
+                                style={{ maxWidth: '120px' }}
+                                value={soc}
+                                max={100}
+                              />
                             )}
                           </div>
                         </td>
@@ -325,8 +291,8 @@ export function HomeView({
 
                       {(summary.charging_state === 'Charging' || summary.plugged_in) && (
                         <tr>
-                          <td class="font-medium" style={{ color: 'var(--tm-text-muted)' }}>Charging</td>
-                          <td class="text-xs space-y-0.5">
+                          <th>Charging</th>
+                          <td class="is-size-7 is-tabular">
                             <div>
                               {summary.charger_power != null ? `${summary.charger_power} kW` : '—'}
                               {summary.charger_actual_current != null ? ` · ${summary.charger_actual_current} A` : ''}
@@ -335,7 +301,7 @@ export function HomeView({
                                 ? ` · ${summary.charger_phases}~`
                                 : ''}
                             </div>
-                            <div style={{ color: 'var(--tm-text-muted)' }}>
+                            <div class="has-text-grey">
                               Added: {summary.charge_energy_added != null ? `${summary.charge_energy_added.toFixed(2)} kWh` : '—'}
                               {summary.charge_limit_soc != null ? ` · Limit: ${summary.charge_limit_soc}%` : ''}
                               {summary.time_to_full_charge != null && summary.time_to_full_charge > 0
@@ -346,56 +312,52 @@ export function HomeView({
                         </tr>
                       )}
 
-                      {(summary.outside_temp != null || summary.inside_temp != null) && (
+                      {summary.outside_temp != null && (
                         <tr>
-                          <td class="font-medium" style={{ color: 'var(--tm-text-muted)' }}>Temperature</td>
-                          <td class="text-xs">
-                            <span>Outside: {fmtTemp(summary.outside_temp, settings.unit_of_temperature)}</span>
-                            <span class="mx-2" style={{ color: 'var(--tm-text-muted)' }}>·</span>
-                            <span>Inside: {fmtTemp(summary.inside_temp, settings.unit_of_temperature)}</span>
-                          </td>
+                          <th>Outside Temperature</th>
+                          <td class="is-tabular">{fmtTemp(summary.outside_temp, settings.unit_of_temperature)}</td>
+                        </tr>
+                      )}
+
+                      {summary.inside_temp != null && (
+                        <tr>
+                          <th>Inside Temperature</th>
+                          <td class="is-tabular">{fmtTemp(summary.inside_temp, settings.unit_of_temperature)}</td>
                         </tr>
                       )}
 
                       {summary.odometer != null && (
                         <tr>
-                          <td class="font-medium" style={{ color: 'var(--tm-text-muted)' }}>Mileage</td>
-                          <td class="font-mono text-xs">
-                            {fmtLen(summary.odometer, settings.unit_of_length, 0)}
-                          </td>
+                          <th>Mileage</th>
+                          <td class="is-tabular">{fmtLen(summary.odometer, settings.unit_of_length, 0)}</td>
                         </tr>
                       )}
 
                       {hasTpms && (
                         <tr>
-                          <td class="font-medium" style={{ color: 'var(--tm-text-muted)' }}>Tire Pressure</td>
-                          <td class="font-mono text-xs">
-                            <span>FL {fmtPress(summary.tpms_pressure_fl, settings.unit_of_pressure)}</span>
-                            <span class="mx-1.5">·</span>
-                            <span>FR {fmtPress(summary.tpms_pressure_fr, settings.unit_of_pressure)}</span>
-                            <span class="mx-1.5">·</span>
-                            <span>RL {fmtPress(summary.tpms_pressure_rl, settings.unit_of_pressure)}</span>
-                            <span class="mx-1.5">·</span>
-                            <span>RR {fmtPress(summary.tpms_pressure_rr, settings.unit_of_pressure)}</span>
+                          <th>Tire Pressure</th>
+                          <td class="is-tabular is-size-7">
+                            FL {fmtPress(summary.tpms_pressure_fl, settings.unit_of_pressure)} · FR{' '}
+                            {fmtPress(summary.tpms_pressure_fr, settings.unit_of_pressure)} · RL{' '}
+                            {fmtPress(summary.tpms_pressure_rl, settings.unit_of_pressure)} · RR{' '}
+                            {fmtPress(summary.tpms_pressure_rr, settings.unit_of_pressure)}
                           </td>
                         </tr>
                       )}
 
                       {(summary.geofence || summary.latitude != null) && (
                         <tr>
-                          <td class="font-medium" style={{ color: 'var(--tm-text-muted)' }}>Location</td>
-                          <td class="text-xs">
+                          <th>Location</th>
+                          <td class="is-size-7">
                             {summary.geofence ? (
-                              <span class="font-medium">{summary.geofence}</span>
+                              <span>{summary.geofence}</span>
                             ) : (
-                              <span class="font-mono">
+                              <span class="is-tabular">
                                 {summary.latitude?.toFixed(5)}, {summary.longitude?.toFixed(5)}
                               </span>
                             )}
                             {summary.elevation != null && (
-                              <span class="ml-2" style={{ color: 'var(--tm-text-muted)' }}>
-                                ({summary.elevation} m)
-                              </span>
+                              <span class="ml-1 has-text-grey">({summary.elevation} m)</span>
                             )}
                           </td>
                         </tr>
@@ -403,10 +365,9 @@ export function HomeView({
 
                       {summary.version && (
                         <tr>
-                          <td class="font-medium" style={{ color: 'var(--tm-text-muted)' }}>Version</td>
-                          <td class="text-xs">
+                          <th>Version</th>
+                          <td class="is-size-7">
                             <a
-                              class="tm-link font-mono"
                               href={`https://www.notateslaapp.com/software-updates/version/${encodeURIComponent(
                                 summary.version.split(' ')[0]
                               )}/release-notes`}
@@ -416,10 +377,7 @@ export function HomeView({
                               {summary.version.split(' ')[0]}
                             </a>
                             {summary.update_available && summary.update_version && (
-                              <span
-                                class="ml-2 px-1.5 py-0.5 rounded text-[11px]"
-                                style={{ background: 'rgba(115, 191, 105, 0.16)', color: 'var(--tm-green)' }}
-                              >
+                              <span class="tag is-success is-light ml-2">
                                 Update: {summary.update_version}
                               </span>
                             )}
@@ -429,71 +387,49 @@ export function HomeView({
                     </tbody>
                   </table>
                 )}
-              </div>
 
-              {/* Card Footer Actions */}
-              <div
-                class="px-4 py-2.5 border-t flex flex-wrap items-center justify-between gap-2"
-                style={{ borderColor: 'var(--tm-border)', background: 'var(--tm-surface-2)' }}
-              >
-                <div class="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    class="tm-btn text-xs py-1 px-2.5"
-                    onClick={() => onOpenDashboard('overview', id)}
-                  >
-                    Overview
-                  </button>
-                  <button
-                    type="button"
-                    class="tm-btn text-xs py-1 px-2.5"
-                    onClick={() => onOpenDashboard('drives', id)}
-                  >
-                    Drives
-                  </button>
-                  <button
-                    type="button"
-                    class="tm-btn text-xs py-1 px-2.5"
-                    onClick={() => onOpenDashboard('charges', id)}
-                  >
-                    Charges
-                  </button>
-                  <button
-                    type="button"
-                    class="tm-btn text-xs py-1 px-2.5"
-                    onClick={() => onOpenDashboard('battery-health', id)}
-                  >
-                    Battery Health
-                  </button>
-                </div>
+                <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.4rem' }}>
+                  <div class="buttons are-small mb-0">
+                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('kOuP_Fggz', id)}>
+                      Overview
+                    </button>
+                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('Y8upc6ZRk', id)}>
+                      Drives
+                    </button>
+                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('bh1_X5fWz', id)}>
+                      Charges
+                    </button>
+                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('808c6f2f-d890-4a45-aa4c-d2556b07c702', id)}>
+                      Battery Health
+                    </button>
+                  </div>
 
-                <div>
                   {canSleep && (
                     <button
                       type="button"
                       disabled={busyCar === id}
-                      class="tm-btn text-xs py-1 px-3"
+                      class={`button is-small is-fullwidth mt-2 ${busyCar === id ? 'is-loading' : ''}`}
                       onClick={() => doSleep(id)}
                     >
-                      {busyCar === id ? 'Suspending…' : 'try to sleep'}
+                      try to sleep
                     </button>
                   )}
                   {canCancelSleep && (
                     <button
                       type="button"
                       disabled={busyCar === id}
-                      class="tm-btn text-xs py-1 px-3"
+                      class={`button is-small is-warning is-light is-fullwidth mt-2 ${busyCar === id ? 'is-loading' : ''}`}
                       onClick={() => doResume(id)}
                     >
-                      {busyCar === id ? 'Resuming…' : 'cancel sleep attempt'}
+                      cancel sleep attempt
                     </button>
                   )}
                 </div>
               </div>
-            </article>
-          );
-        })}
-      </div>
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 }

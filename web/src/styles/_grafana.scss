@@ -1,0 +1,119 @@
+.gf-grid {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  grid-auto-rows: 34px;
+  gap: 0.75rem;
+}
+
+.gf-panel {
+  border-radius: 6px;
+  background-color: var(--bulma-scheme-main, #181b1f);
+  padding: 0.65rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  content-visibility: auto;
+  contain-intrinsic-size: 220px;
+}
+
+.gf-panel-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--bulma-text-strong);
+  text-align: center;
+  margin-bottom: 0.35rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gf-row-header {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.35rem 0.75rem;
+  border-radius: 6px;
+  border: 1px solid rgba(204, 204, 220, 0.14);
+  background-color: var(--bulma-scheme-main-bis, rgba(128, 128, 140, 0.08));
+  cursor: pointer;
+  user-select: none;
+  font-weight: 600;
+  font-size: 0.88rem;
+  color: var(--bulma-text-strong);
+}
+
+.gf-stat-value {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.gf-table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  container-type: inline-size;
+
+  table {
+    width: max-content;
+    min-width: 100%;
+  }
+
+  table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background-color: var(--bulma-scheme-main, #181b1f);
+  }
+}
+
+.gf-state-ribbon {
+  display: flex;
+  width: 100%;
+  height: 26px;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid rgba(128, 128, 140, 0.25);
+}
+
+@media (max-width: 960px) {
+  .gf-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .gf-panel {
+    min-height: 110px;
+  }
+}
+
+// Responsive card table stacking for narrow containers
+@container (width < 580px) {
+  .tm-resp-table thead {
+    display: none;
+  }
+
+  .tm-resp-table,
+  .tm-resp-table tbody,
+  .tm-resp-table tr,
+  .tm-resp-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .tm-resp-table tr {
+    border: 1px solid rgba(128, 128, 140, 0.22);
+    border-radius: 6px;
+    padding: 0.45rem 0.65rem;
+    margin-bottom: 0.5rem;
+  }
+
+  .tm-resp-table td::before {
+    content: attr(data-label) ": ";
+    opacity: 0.65;
+    font-size: 0.75rem;
+  }
+}

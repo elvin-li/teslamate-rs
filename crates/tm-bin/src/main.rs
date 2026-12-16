@@ -1,7 +1,9 @@
 mod actor;
 mod assets;
 mod backup;
+mod cloud_backup;
 mod config;
+mod grafana_store;
 mod web;
 
 use std::collections::HashMap;
@@ -24,7 +26,9 @@ use tm_db::{create_pool, run_migrations};
 use tm_io::{OsmGeocoder, SrtmError, SrtmReader, spawn_mqtt_client};
 
 use crate::actor::{AppState, spawn_car_actors};
+use crate::cloud_backup::CloudBackupProgress;
 use crate::config::AppConfig;
+use crate::grafana_store::GrafanaStore;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -120,6 +124,11 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         (Some(tx), Some(h))
     };
 
+    let grafana_dir = cfg.grafana_dashboards_dir.clone().or_else(|| {
+        cfg.backup_dir
+            .as_ref()
+            .and_then(|d| d.parent().map(|p| p.join("dashboards")))
+    });
     let state = Arc::new(AppState {
         config: cfg.clone(),
         pool: pool.clone(),
@@ -139,6 +148,8 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         import_message: Arc::new(RwLock::new(None)),
         backup_running: Arc::new(AtomicBool::new(false)),
         backup_message: Arc::new(RwLock::new(None)),
+        cloud_progress: Arc::new(RwLock::new(CloudBackupProgress::default())),
+        grafana: Arc::new(GrafanaStore::load(grafana_dir)),
     });
 
     let terrain_handle = if !cfg.disable_terrain && cfg.srtm_cache_dir.is_some() {

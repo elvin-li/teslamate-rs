@@ -1,17 +1,34 @@
 import { defineConfig } from 'vite';
 import preact from '@preact/preset-vite';
-import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   base: './',
-  plugins: [preact(), tailwindcss()],
+  plugins: [preact()],
+  css: {
+    preprocessorOptions: {
+      scss: {
+        silenceDeprecations: ['import', 'legacy-js-api', 'global-builtin'],
+      },
+    },
+  },
   build: {
     target: 'es2022',
     cssCodeSplit: false,
     sourcemap: false,
+    chunkSizeWarningLimit: 700,
     rollupOptions: {
       output: {
-        manualChunks: undefined,
+        manualChunks(id) {
+          if (id.includes('node_modules/echarts') || id.includes('node_modules/zrender')) {
+            return 'echarts';
+          }
+          if (id.includes('node_modules/leaflet')) {
+            return 'leaflet';
+          }
+          if (id.includes('node_modules/uplot')) {
+            return 'uplot';
+          }
+        },
       },
     },
   },

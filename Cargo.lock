@@ -2357,13 +2357,19 @@ dependencies = [
 name = "teslamate-rs"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "axum",
+ "base64 0.22.1",
  "brotli",
  "chrono",
  "clap",
  "flate2",
  "futures-util",
+ "hex",
+ "hmac",
+ "rand 0.8.8",
  "reqwest",
+ "ring",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -2376,6 +2382,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

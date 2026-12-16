@@ -1145,3 +1145,205 @@ export const dashboardsApi = {
   databaseInfo: (carId: number) =>
     req<DatabaseInfoDashboard>(`/api/dashboards/database-info?car_id=${carId}`),
 };
+
+// ============================================================================
+// Generic Grafana Engine & Incremental Cloud Backup APIs
+// ============================================================================
+
+export interface GrafanaDashboardListItem {
+  uid: string;
+  title: string;
+  folder: string;
+  source: string;
+  tags: string[];
+  panel_count: number;
+}
+
+export interface GrafanaTemplateVarOption {
+  value: string;
+  text: string;
+}
+
+export interface GrafanaTemplateVar {
+  name: string;
+  label: string | null;
+  kind: string;
+  hide: number;
+  multi: boolean;
+  include_all: boolean;
+  all_value: string | null;
+  current: string | null;
+  options: GrafanaTemplateVarOption[];
+}
+
+export interface NormalizedTarget {
+  ref_id: string;
+  raw_sql: string;
+  format: string | null;
+  shared_panel_id: number | null;
+}
+
+export interface NormalizedPanel {
+  id: number;
+  panel_type: string;
+  title: string;
+  description: string | null;
+  grid_pos: { x: number; y: number; w: number; h: number };
+  options: any;
+  field_config: any;
+  transformations: any[];
+  datasource_shared: boolean;
+  targets: NormalizedTarget[];
+  collapsed: boolean;
+  parent_row_id: number | null;
+}
+
+export interface NormalizedDashboard {
+  uid: string;
+  title: string;
+  folder: string;
+  tags: string[];
+  source: string;
+  time_from: string;
+  time_to: string;
+  templating: GrafanaTemplateVar[];
+  panels: NormalizedPanel[];
+}
+
+export interface ColumnDef {
+  name: string;
+  kind: 'time' | 'number' | 'boolean' | 'string' | string;
+}
+
+export interface ColumnarDataFrame {
+  ref_id: string;
+  columns: ColumnDef[];
+  cols: any[][];
+  row_count: number;
+  elapsed_ms: number;
+  error: string | null;
+}
+
+export interface PanelQueryResult {
+  panel_id: number;
+  frames: ColumnarDataFrame[];
+  error: string | null;
+  shared_from_panel_id: number | null;
+}
+
+export interface GrafanaQueryResponse {
+  uid: string;
+  from_ms: number;
+  to_ms: number;
+  resolved_vars: Record<string, string>;
+  panels: Record<string, PanelQueryResult>;
+  elapsed_ms: number;
+  cached: boolean;
+}
+
+export const grafanaApi = {
+  list: () => req<GrafanaDashboardListItem[]>('/api/grafana/dashboards'),
+  get: (uid: string) => req<NormalizedDashboard>(`/api/grafana/dashboards/${encodeURIComponent(uid)}`),
+  query: (
+    uid: string,
+    body: {
+      from_ms?: number;
+      to_ms?: number;
+      vars?: Record<string, string>;
+      tz_offset_mins?: number;
+      panel_ids?: number[];
+    }
+  ) =>
+    req<GrafanaQueryResponse>(`/api/grafana/dashboards/${encodeURIComponent(uid)}/query`, {
+      method: 'POST',
+      body: JSON.stringify({ tz_offset_mins: localTzOffsetMins(), ...body }),
+    }),
+  syncUpstream: () => req<{ synced: number }>('/api/grafana/sync-upstream', { method: 'POST' }),
+  importJson: (raw: any) =>
+    req<GrafanaDashboardListItem>('/api/grafana/import', {
+      method: 'POST',
+      body: JSON.stringify(raw),
+    }),
+  deleteCustom: (uid: string) =>
+    req<{ ok: boolean }>(`/api/grafana/dashboards/${encodeURIComponent(uid)}`, {
+      method: 'DELETE',
+    }),
+};
+
+export type CloudProvider = 'gcs' | 'gdrive' | 's3' | 'webdav';
+
+export interface MaskedCloudBackupConfig {
+  provider: CloudProvider;
+  enabled: boolean;
+  encrypt: boolean;
+  prefix: string;
+  gcs_bucket: string;
+  has_gcs_service_account_json: boolean;
+  gdrive_client_id: string;
+  has_gdrive_client_secret: boolean;
+  has_gdrive_refresh_token: boolean;
+  gdrive_folder_id: string;
+  s3_endpoint: string;
+  s3_region: string;
+  s3_bucket: string;
+  s3_access_key_id: string;
+  has_s3_secret_access_key: boolean;
+  s3_force_path_style: boolean;
+  webdav_url: string;
+  webdav_username: string;
+  has_webdav_password: boolean;
+}
+
+export interface CloudBackupProgress {
+  running: boolean;
+  phase: string;
+  chunks_total: number;
+  chunks_uploaded: number;
+  chunks_reused: number;
+  bytes_uploaded: number;
+  total_raw_bytes: number;
+  dedup_pct: number;
+  message: string | null;
+}
+
+export interface CloudSnapshotManifest {
+  id: string;
+  created_at: string;
+  schema_version: number | null;
+  encrypted: boolean;
+  total_raw_bytes: number;
+  uploaded_bytes: number;
+  total_chunks: number;
+  uploaded_chunks: number;
+  reused_chunks: number;
+  dedup_pct: number;
+  chunks: string[];
+}
+
+export const cloudBackupApi = {
+  getConfig: () => req<MaskedCloudBackupConfig>('/api/cloud-backup/config'),
+  putConfig: (patch: Record<string, any>) =>
+    req<MaskedCloudBackupConfig>('/api/cloud-backup/config', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  test: () => req<{ ok: boolean; message: string }>('/api/cloud-backup/test', { method: 'POST' }),
+  status: () => req<CloudBackupProgress>('/api/cloud-backup/status'),
+  run: () => req<CloudBackupProgress>('/api/cloud-backup/run', { method: 'POST' }),
+  snapshots: () => req<CloudSnapshotManifest[]>('/api/cloud-backup/snapshots'),
+  verify: (id: string) =>
+    req<{ ok: boolean; id: string; chunks_verified: number; total_raw_bytes: number }>(
+      `/api/cloud-backup/snapshots/${encodeURIComponent(id)}/verify`,
+      { method: 'POST' }
+    ),
+  downloadUrl: (id: string) =>
+    apiUrl(`/api/cloud-backup/snapshots/${encodeURIComponent(id)}/download`),
+  deleteSnapshot: (id: string) =>
+    req<{ ok: boolean }>(`/api/cloud-backup/snapshots/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  prune: () =>
+    req<{ deleted_chunks: number; kept_chunks: number }>('/api/cloud-backup/prune', {
+      method: 'POST',
+    }),
+};

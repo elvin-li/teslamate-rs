@@ -3,7 +3,6 @@ import L from 'leaflet';
 import type { OverviewStateSpan, TimeRangeQuery, VehicleSummary } from '../lib/api';
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../lib/coords';
 import { addBaseTileLayer } from '../lib/tiles';
-import { EChart, useThemeColors } from './EChart';
 
 /** Official TeslaMate wordmark SVG from elixir/priv/static/images/logo.svg */
 export function TmLogoSvg({ height = 16 }: { height?: number }) {
@@ -23,9 +22,17 @@ export function TmLogoSvg({ height = 16 }: { height?: number }) {
   );
 }
 
-function StatusIcon({ title, activeColor, path }: { title: string; activeColor?: string; path: string }) {
+function StatusIcon({
+  title,
+  colorClass,
+  path,
+}: {
+  title: string;
+  colorClass?: string;
+  path: string;
+}) {
   return (
-    <span title={title} style={{ color: activeColor || 'var(--tm-text-muted)', display: 'inline-flex' }}>
+    <span class={`icon has-tooltip-top ${colorClass || ''}`} data-tooltip={title} title={title}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-label={title}>
         <path d={path} />
       </svg>
@@ -33,56 +40,55 @@ function StatusIcon({ title, activeColor, path }: { title: string; activeColor?:
   );
 }
 
-/** Upstream Car Card icons row from car_live/summary.html.heex */
 export function CarStatusIcons({ car }: { car: VehicleSummary }) {
   return (
-    <div class="flex items-center gap-1.5 flex-wrap">
+    <div class="icons is-flex is-align-items-center" style={{ gap: '0.25rem', flexWrap: 'wrap' }}>
       {car.is_climate_on && (
         <StatusIcon
           title={car.is_preconditioning ? 'Preconditioning' : 'Climate On'}
-          activeColor="var(--tm-blue)"
+          colorClass="has-text-info"
           path="M12 2a3 3 0 0 1 3 3c0 1.4-1 2.6-2.3 2.9l-.2 2.4l2.1-1.2a3 3 0 1 1 3 5.2c-1.2.7-2.7.4-3.6-.6l-2-1.2v2.4a3 3 0 1 1-2 0v-2.4l-2 1.2a3 3 0 1 1-3-5.2l2.1 1.2-.2-2.4A3 3 0 0 1 12 2Z"
         />
       )}
       {car.sentry_mode && (
         <StatusIcon
           title="Sentry Mode"
-          activeColor="var(--tm-red)"
+          colorClass="has-text-danger"
           path="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5M12 17a5 5 0 1 1 0-10a5 5 0 0 1 0 10m0-8a3 3 0 1 0 0 6a3 3 0 0 0 0-6Z"
         />
       )}
       {car.plugged_in && (
         <StatusIcon
           title={car.charge_port_door_open ? 'Plugged in (Charge port open)' : 'Plugged in'}
-          activeColor="var(--tm-green)"
+          colorClass="has-text-success"
           path="M16 7V3h-2v4h-4V3H8v4C6.9 7 6 7.9 6 9v5.5L9.5 18v3h5v-3l3.5-3.5V9c0-1.1-.9-2-2-2Z"
         />
       )}
       {car.doors_open && (
         <StatusIcon
           title="Doors open"
-          activeColor="var(--tm-orange)"
+          colorClass="has-text-warning"
           path="M19 19V5a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v14H3v2h18v-2h-2m-4-6h-2v-2h2v2Z"
         />
       )}
       {car.windows_open && (
         <StatusIcon
           title="Windows open"
-          activeColor="var(--tm-orange)"
+          colorClass="has-text-warning"
           path="M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2m0 16H5v-6h14v6m0-8H5V5h14v6Z"
         />
       )}
       {(car.trunk_open || car.frunk_open) && (
         <StatusIcon
           title={car.trunk_open ? 'Trunk open' : 'Frunk open'}
-          activeColor="var(--tm-orange)"
+          colorClass="has-text-warning"
           path="M18.92 6.01C18.72 5.42 18.16 5 17.5 5h-11c-.66 0-1.21.42-1.42 1.01L3 12v8a1 1 0 0 0 1 1h1a1 1 0 0 0 1-1v-1h12v1a1 1 0 0 0 1 1h1a1 1 0 0 0 1-1v-8l-2.08-5.99M6.5 16a1.5 1.5 0 1 1 0-3a1.5 1.5 0 0 1 0 3m11 0a1.5 1.5 0 1 1 0-3a1.5 1.5 0 0 1 0 3M5 11l1.5-4.5h11L19 11H5Z"
         />
       )}
       {car.locked !== null && (
         <StatusIcon
           title={car.locked ? 'Locked' : 'Unlocked'}
-          activeColor={car.locked ? 'var(--tm-text-muted)' : 'var(--tm-orange)'}
+          colorClass={car.locked ? '' : 'has-text-warning'}
           path={
             car.locked
               ? 'M12 1a5 5 0 0 1 5 5v3h1a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h1V6a5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3v3h6V6a3 3 0 0 0-3-3Z'
@@ -93,14 +99,14 @@ export function CarStatusIcons({ car }: { car: VehicleSummary }) {
       {car.update_available && (
         <StatusIcon
           title={`Software update available${car.update_version ? `: ${car.update_version}` : ''}`}
-          activeColor="var(--tm-green)"
+          colorClass="has-text-success"
           path="M12 2a10 10 0 1 0 0 20a10 10 0 0 0 0-20m1 10h3l-4 4l-4-4h3V8h2v4Z"
         />
       )}
       {!car.healthy && (
         <StatusIcon
           title="Health warning: logger error or stale connection"
-          activeColor="var(--tm-red)"
+          colorClass="has-text-danger"
           path="M13 13h-2V7h2m0 10h-2v-2h2M12 2L1 21h22L12 2Z"
         />
       )}
@@ -112,7 +118,7 @@ export function StatPanel({
   title,
   value,
   sub,
-  color = 'var(--tm-text-strong)',
+  color,
 }: {
   title: string;
   value: string;
@@ -120,68 +126,14 @@ export function StatPanel({
   color?: string;
 }) {
   return (
-    <div class="gf-panel justify-between">
+    <div class="gf-panel is-justify-content-space-between">
       <div class="gf-panel-title">{title}</div>
-      <div class="text-center py-2">
-        <div class="text-2xl font-bold tracking-tight" style={{ color }}>
+      <div class="has-text-centered py-2">
+        <div class="is-size-4 gf-stat-value" style={color ? { color } : undefined}>
           {value}
         </div>
-        {sub && <div class="text-xs mt-1" style={{ color: 'var(--tm-text-muted)' }}>{sub}</div>}
+        {sub && <div class="is-size-7 has-text-grey mt-1">{sub}</div>}
       </div>
-    </div>
-  );
-}
-
-export function GaugePanel({
-  title,
-  value,
-  max = 100,
-  unit = '%',
-  color = '#73bf69',
-  height = 175,
-}: {
-  title: string;
-  value: number | null | undefined;
-  max?: number;
-  unit?: string;
-  color?: string;
-  height?: number;
-}) {
-  const c = useThemeColors();
-  const safe = value != null && !Number.isNaN(value) ? value : 0;
-  return (
-    <div class="gf-panel">
-      <div class="gf-panel-title">{title}</div>
-      <EChart
-        height={height}
-        option={{
-          series: [
-            {
-              type: 'gauge',
-              startAngle: 205,
-              endAngle: -25,
-              min: 0,
-              max,
-              radius: '92%',
-              progress: { show: true, width: 14, itemStyle: { color } },
-              axisLine: { lineStyle: { width: 14, color: [[1, c.grid]] } },
-              axisTick: { show: false },
-              splitLine: { show: false },
-              axisLabel: { show: false },
-              pointer: { show: false },
-              detail: {
-                valueAnimation: true,
-                offsetCenter: [0, '8%'],
-                fontSize: 20,
-                fontWeight: 'bold',
-                color: value == null ? c.muted : c.text,
-                formatter: value == null ? '—' : `{value}${unit}`,
-              },
-              data: [{ value: Number(safe.toFixed(1)) }],
-            },
-          ],
-        }}
-      />
     </div>
   );
 }
@@ -207,7 +159,7 @@ export function StateTimelinePanel({
     return (
       <div class="gf-panel">
         <div class="gf-panel-title">{title}</div>
-        <div class="text-xs text-center py-6" style={{ color: 'var(--tm-text-muted)' }}>No state spans in selected range</div>
+        <div class="is-size-7 has-text-centered py-4 has-text-grey">No state spans in range</div>
       </div>
     );
   }
@@ -218,7 +170,7 @@ export function StateTimelinePanel({
   return (
     <div class="gf-panel">
       <div class="gf-panel-title">{title}</div>
-      <div class="w-full h-8 rounded overflow-hidden flex border" style={{ borderColor: 'var(--tm-border)' }}>
+      <div class="gf-state-ribbon">
         {spans.map((s, idx) => {
           const pct = Math.max(0.25, ((s.end_ms - s.start_ms) / total) * 100);
           return (
@@ -233,53 +185,12 @@ export function StateTimelinePanel({
           );
         })}
       </div>
-      <div class="flex flex-wrap gap-3 mt-2 text-xs" style={{ color: 'var(--tm-text-muted)' }}>
+      <div class="is-flex is-flex-wrap-wrap mt-2 is-size-7" style={{ gap: '0.75rem' }}>
         {Object.entries(STATE_COLORS).map(([k, col]) => (
-          <span key={k} class="inline-flex items-center gap-1">
-            <span class="w-2.5 h-2.5 rounded-xs" style={{ background: col }} />
-            {k}
+          <span key={k} class="is-inline-flex is-align-items-center" style={{ gap: '0.3rem' }}>
+            <span style={{ width: '9px', height: '9px', background: col, borderRadius: '2px', display: 'inline-block' }} />
+            <span>{k}</span>
           </span>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-export function BarGaugeList({
-  title,
-  items,
-  unit = '',
-  color = '#5794f2',
-}: {
-  title: string;
-  items: { label: string; value: number; sub?: string }[];
-  unit?: string;
-  color?: string;
-}) {
-  const max = Math.max(1e-6, ...items.map((i) => i.value));
-  return (
-    <div class="gf-panel">
-      <div class="gf-panel-title">{title}</div>
-      <div class="space-y-2 text-xs">
-        {items.length === 0 && (
-          <div class="text-center py-4" style={{ color: 'var(--tm-text-muted)' }}>No data</div>
-        )}
-        {items.map((item, idx) => (
-          <div key={`${item.label}-${idx}`}>
-            <div class="flex justify-between gap-2 mb-0.5">
-              <span class="truncate" title={item.label}>{item.label}</span>
-              <span class="shrink-0 font-mono font-semibold">
-                {item.value.toFixed(item.value >= 100 ? 0 : 1)} {unit}
-                {item.sub ? ` · ${item.sub}` : ''}
-              </span>
-            </div>
-            <div class="w-full h-1.5 rounded overflow-hidden" style={{ background: 'var(--tm-surface-2)' }}>
-              <div
-                class="h-full rounded"
-                style={{ width: `${Math.min(100, (item.value / max) * 100)}%`, background: color }}
-              />
-            </div>
-          </div>
         ))}
       </div>
     </div>
@@ -306,48 +217,52 @@ export function TimeRangeBar({
   const [toIn, setToIn] = useState(value.to || '');
 
   return (
-    <div class="flex flex-wrap items-center gap-1.5 text-xs">
-      {presets.map((p) => {
-        const active = (value.range || '7d') === p.key && !value.from;
-        return (
+    <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.5rem' }}>
+      <div class="buttons has-addons mb-0">
+        {presets.map((p) => {
+          const active = (value.range || '90d') === p.key && !value.from;
+          return (
+            <button
+              key={p.key}
+              type="button"
+              class={`button is-small mb-0 ${active ? 'is-link is-selected' : ''}`}
+              onClick={() => onChange({ range: p.key })}
+            >
+              {p.label}
+            </button>
+          );
+        })}
+      </div>
+      <div class="field has-addons mb-0">
+        <div class="control">
+          <input
+            type="date"
+            class="input is-small"
+            value={fromIn}
+            onInput={(e) => setFromIn((e.target as HTMLInputElement).value)}
+          />
+        </div>
+        <div class="control">
+          <input
+            type="date"
+            class="input is-small"
+            value={toIn}
+            onInput={(e) => setToIn((e.target as HTMLInputElement).value)}
+          />
+        </div>
+        <div class="control">
           <button
-            key={p.key}
             type="button"
-            class={`tm-btn py-1 px-2 text-xs ${active ? 'tm-btn-primary' : ''}`}
-            onClick={() => onChange({ range: p.key })}
+            class="button is-small"
+            onClick={() => {
+              if (fromIn || toIn) {
+                onChange({ from: fromIn || undefined, to: toIn || undefined });
+              }
+            }}
           >
-            {p.label}
+            Apply
           </button>
-        );
-      })}
-      <div class="flex items-center gap-1 ml-1">
-        <input
-          type="date"
-          class="tm-input py-1 px-1.5 text-xs"
-          value={fromIn}
-          onInput={(e) => setFromIn((e.target as HTMLInputElement).value)}
-        />
-        <span>→</span>
-        <input
-          type="date"
-          class="tm-input py-1 px-1.5 text-xs"
-          value={toIn}
-          onInput={(e) => setToIn((e.target as HTMLInputElement).value)}
-        />
-        <button
-          type="button"
-          class="tm-btn py-1 px-2 text-xs"
-          onClick={() => {
-            if (fromIn || toIn) {
-              onChange({
-                from: fromIn || undefined,
-                to: toIn || undefined,
-              });
-            }
-          }}
-        >
-          Apply
-        </button>
+        </div>
       </div>
     </div>
   );
@@ -365,6 +280,7 @@ export function OsmMap({
   center,
   zoom = 13,
   height = 175,
+  fillParent = false,
   heading,
   polyline,
   polylines,
@@ -379,6 +295,7 @@ export function OsmMap({
   center?: [number, number] | null;
   zoom?: number;
   height?: number;
+  fillParent?: boolean;
   heading?: number | null;
   polyline?: [number, number][];
   polylines?: [number, number][][];
@@ -397,14 +314,11 @@ export function OsmMap({
   const cursorMarkerRef = useRef<L.CircleMarker | null>(null);
   const [gcj02, setGcj02] = useState(initialGcj02);
   const [expanded, setExpanded] = useState(false);
+
   const gcjRef = useRef(gcj02);
   gcjRef.current = gcj02;
   const clickRef = useRef(onClickCoord);
   clickRef.current = onClickCoord;
-
-  const isDark =
-    typeof document !== 'undefined' &&
-    document.documentElement.getAttribute('data-theme') !== 'light';
 
   const toMapCoord = (lat: number, lon: number): [number, number] =>
     gcj02 ? wgs84ToGcj02(lat, lon) : [lat, lon];
@@ -433,12 +347,31 @@ export function OsmMap({
       });
     }
 
+    let alive = true;
+    const ro = new ResizeObserver(() => {
+      if (!alive || !mapRef.current) return;
+      try {
+        map.invalidateSize({ animate: false });
+      } catch {
+        // ignore torn-down map
+      }
+    });
+    ro.observe(el);
+
     return () => {
-      map.remove();
+      alive = false;
+      ro.disconnect();
       mapRef.current = null;
       tileRef.current = null;
       layerGroupRef.current = null;
       cursorMarkerRef.current = null;
+      try {
+        map.stop();
+        map.off();
+        map.remove();
+      } catch {
+        // ignore Leaflet animation frame teardown
+      }
     };
   }, []);
 
@@ -526,12 +459,21 @@ export function OsmMap({
     }
 
     if (boundsPts.length >= 2) {
-      map.fitBounds(L.latLngBounds(boundsPts), { padding: [20, 20], maxZoom: 15 });
+      map.fitBounds(L.latLngBounds(boundsPts), { padding: [20, 20], maxZoom: 15, animate: false });
     } else if (boundsPts.length === 1) {
       map.setView(boundsPts[0], zoom, { animate: false });
     }
 
-    setTimeout(() => map.invalidateSize(), 50);
+    const t = window.setTimeout(() => {
+      if (mapRef.current === map) {
+        try {
+          map.invalidateSize({ animate: false });
+        } catch {
+          // ignore
+        }
+      }
+    }, 60);
+    return () => window.clearTimeout(t);
   }, [center?.[0], center?.[1], heading, circleMeters, polyline, polylines, pins, gcj02, zoom, expanded]);
 
   useEffect(() => {
@@ -560,33 +502,46 @@ export function OsmMap({
 
   return (
     <div
-      class={expanded ? 'fixed inset-4 z-50 rounded border shadow-2xl overflow-hidden' : 'relative w-full overflow-hidden rounded'}
-      style={{
-        height: expanded ? 'calc(100vh - 2rem)' : `${height}px`,
-        borderColor: 'var(--tm-border-strong)',
-        background: 'var(--tm-surface)',
-      }}
+      class={`tm-osm-map-wrap ${expanded ? 'is-map-fullscreen' : ''}`}
+      style={
+        expanded
+          ? undefined
+          : fillParent
+          ? { minHeight: `${height}px`, height: '100%' }
+          : { height: `${height}px` }
+      }
     >
       <div
         ref={hostRef}
-        class={`w-full h-full tm-osm-map ${isDark && !gcj02 ? 'tm-osm-dark' : ''}`}
+        class={`tm-osm-map ${!gcj02 ? 'tm-osm-apply-dark' : ''}`}
       />
-      <div class="absolute top-2 right-2 z-[400] flex items-center gap-1">
+      <div
+        style={{
+          position: 'absolute',
+          top: '0.5rem',
+          right: '0.5rem',
+          zIndex: 1000,
+          display: 'flex',
+          gap: '0.3rem',
+        }}
+      >
         {showGcjToggle && (
           <button
             type="button"
-            class={`tm-btn py-0.5 px-2 text-[11px] ${gcj02 ? 'tm-btn-primary' : ''}`}
+            class={`button is-small ${gcj02 ? 'is-link' : 'map-fullscreen-button'}`}
+            style={{ position: 'static', width: 'auto' }}
             onClick={() => setGcj02((v) => !v)}
-            title="Switch between free OpenStreetMap (WGS-84) and AutoNavi (GCJ-02 China)"
+            title="Switch between free OpenStreetMap (WGS-84) and AutoNavi (GCJ-02)"
           >
             {gcj02 ? 'GCJ-02' : 'OSM'}
           </button>
         )}
         <button
           type="button"
-          class="tm-btn py-0.5 px-1.5 text-[11px]"
+          class="button is-small map-fullscreen-button"
+          style={{ position: 'static', width: '2rem' }}
           onClick={() => setExpanded((e) => !e)}
-          title={expanded ? 'Exit fullscreen' : 'Fullscreen map'}
+          title={expanded ? 'Minimize map' : 'Maximize map'}
         >
           {expanded ? '✕' : '⛶'}
         </button>

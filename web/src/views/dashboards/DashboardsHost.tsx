@@ -1,227 +1,132 @@
 import { useEffect, useState } from 'preact/hooks';
-import { CarInfo, Geofence, GlobalSettings, TimeRangeQuery } from '../../lib/api';
+import {
+  CarInfo,
+  GlobalSettings,
+  GrafanaDashboardListItem,
+  TimeRangeQuery,
+} from '../../lib/api';
 import { TimeRangeBar } from '../../components/GrafanaWidgets';
+import { GrafanaDashboardView } from './GrafanaDashboardView';
 import {
-  ChargeLevelDashboardView,
-  MileageDashboardView,
-  OverviewDashboardView,
-  ProjectedRangeDashboardView,
-  StatesDashboardView,
-  TemperaturesDashboardView,
-} from './OverviewAndSeriesDashboards';
-import {
-  DrivesDashboardView,
-  DriveStatsDashboardView,
-  TimelineDashboardView,
-  TripDashboardView,
-} from './DrivesAndTripDashboards';
-import {
-  ChargesDashboardView,
-  ChargingStatsDashboardView,
-  StatisticsDashboardView,
-} from './ChargesAndStatsDashboards';
-import {
-  BatteryHealthDashboardView,
-  DatabaseInfoDashboardView,
-  EfficiencyDashboardView,
-  LocationsDashboardView,
+  ChargeDetailPanel,
+  DriveDetailPanel,
   MonthlyReportDashboardView,
-  UpdatesDashboardView,
-  VampireDrainDashboardView,
-  VisitedDashboardView,
-} from './BatteryEfficiencyGeoDashboards';
-
-export interface DashboardEntry {
-  slug: string;
-  title: string;
-  supportsRange: boolean;
-}
-
-export const DASHBOARD_CATALOG: DashboardEntry[] = [
-  { slug: 'battery-health', title: 'Battery Health', supportsRange: false },
-  { slug: 'charge-level', title: 'Charge Level', supportsRange: true },
-  { slug: 'charges', title: 'Charges', supportsRange: true },
-  { slug: 'charging-stats', title: 'Charging Stats', supportsRange: true },
-  { slug: 'database-info', title: 'Database Information', supportsRange: false },
-  { slug: 'drive-stats', title: 'Drive Stats', supportsRange: true },
-  { slug: 'drives', title: 'Drives', supportsRange: true },
-  { slug: 'efficiency', title: 'Efficiency', supportsRange: true },
-  { slug: 'locations', title: 'Locations', supportsRange: true },
-  { slug: 'mileage', title: 'Mileage', supportsRange: true },
-  { slug: 'monthly-report', title: 'Monthly Report', supportsRange: false },
-  { slug: 'overview', title: 'Overview', supportsRange: true },
-  { slug: 'projected-range', title: 'Projected Range', supportsRange: true },
-  { slug: 'states', title: 'States', supportsRange: true },
-  { slug: 'statistics', title: 'Statistics', supportsRange: false },
-  { slug: 'temperatures', title: 'Temperatures', supportsRange: true },
-  { slug: 'timeline', title: 'Timeline', supportsRange: true },
-  { slug: 'trip', title: 'Trip', supportsRange: true },
-  { slug: 'updates', title: 'Updates', supportsRange: false },
-  { slug: 'vampire-drain', title: 'Vampire Drain', supportsRange: false },
-  { slug: 'visited', title: 'Visited', supportsRange: true },
-];
+} from './DetailAndReportViews';
 
 interface Props {
-  slug: string;
+  uid: string;
+  dashboards: GrafanaDashboardListItem[];
   carId: number;
   cars: CarInfo[];
   settings: GlobalSettings;
-  geofences: Geofence[];
   onNavigateHome: () => void;
-  onSelectDashboard: (slug: string) => void;
+  onSelectDashboard: (uid: string) => void;
   onSelectCarId: (carId: number) => void;
 }
 
 export function DashboardsHost({
-  slug,
+  uid,
+  dashboards,
   carId,
   cars,
   settings,
-  geofences,
   onNavigateHome,
   onSelectDashboard,
   onSelectCarId,
 }: Props) {
   const [timeRange, setTimeRange] = useState<TimeRangeQuery>({ range: '30d' });
-  const [drillDriveId, setDrillDriveId] = useState<number | null>(null);
-  const [drillChargeId, setDrillChargeId] = useState<number | null>(null);
+  const [driveDetailId, setDriveDetailId] = useState<number | null>(null);
+  const [chargeDetailId, setChargeDetailId] = useState<number | null>(null);
 
   useEffect(() => {
-    if (slug !== 'drives') setDrillDriveId(null);
-    if (slug !== 'charges') setDrillChargeId(null);
-  }, [slug]);
+    setDriveDetailId(null);
+    setChargeDetailId(null);
+  }, [uid]);
 
-  const entry = DASHBOARD_CATALOG.find((d) => d.slug === slug) || DASHBOARD_CATALOG.find((d) => d.slug === 'overview')!;
+  const currentItem = dashboards.find((d) => d.uid === uid);
+  const title =
+    driveDetailId != null
+      ? `Drive #${driveDetailId}`
+      : chargeDetailId != null
+      ? `Charge #${chargeDetailId}`
+      : uid === 'monthly-report'
+      ? 'Monthly Report'
+      : currentItem?.title || uid;
 
   return (
-    <div class="space-y-4">
-      <div class="tm-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-2 text-sm">
-          <button
-            type="button"
-            class="tm-link cursor-pointer bg-transparent border-0 p-0 text-sm"
-            onClick={onNavigateHome}
-          >
-            Home
-          </button>
-          <span style={{ color: 'var(--tm-text-muted)' }}>/</span>
-          <span style={{ color: 'var(--tm-text-muted)' }}>Dashboards</span>
-          <span style={{ color: 'var(--tm-text-muted)' }}>/</span>
-          <select
-            aria-label="Dashboard selector"
-            class="tm-select text-xs font-semibold"
-            value={entry.slug}
-            onChange={(e) => onSelectDashboard((e.target as HTMLSelectElement).value)}
-          >
-            {DASHBOARD_CATALOG.map((d) => (
-              <option key={d.slug} value={d.slug}>
-                {d.title}
-              </option>
-            ))}
-          </select>
+    <div>
+      <nav class="breadcrumb mb-3" aria-label="breadcrumbs">
+        <ul>
+          <li><a onClick={onNavigateHome}>Home</a></li>
+          <li><a onClick={() => onSelectDashboard('kOuP_Fggz')}>Dashboards</a></li>
+          <li class="is-active"><a aria-current="page">{title}</a></li>
+        </ul>
+      </nav>
 
-          {cars.length > 1 && (
-            <select
-              aria-label="Vehicle selector"
-              class="tm-select text-xs ml-1"
-              value={carId}
-              onChange={(e) => onSelectCarId(Number((e.target as HTMLSelectElement).value))}
-            >
-              {cars.map((c) => (
-                <option key={c.car.id} value={c.car.id}>
-                  {c.car.name || c.car.vin}
-                </option>
-              ))}
-            </select>
+      {driveDetailId == null && chargeDetailId == null && (
+        <div class="box py-2 px-3 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-4" style={{ gap: '0.5rem' }}>
+          <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.5rem' }}>
+            <div class="select is-small">
+              <select
+                aria-label="Select dashboard"
+                value={uid}
+                onChange={(e) => onSelectDashboard((e.target as HTMLSelectElement).value)}
+              >
+                {dashboards.map((d) => (
+                  <option key={d.uid} value={d.uid}>
+                    {d.title}{d.folder === 'Internal' ? ' (Internal)' : ''}
+                  </option>
+                ))}
+                <option value="monthly-report">Monthly Report (Footprint)</option>
+              </select>
+            </div>
+
+            {cars.length > 1 && (
+              <div class="select is-small">
+                <select
+                  aria-label="Select vehicle"
+                  value={carId}
+                  onChange={(e) => onSelectCarId(Number((e.target as HTMLSelectElement).value))}
+                >
+                  {cars.map((c) => (
+                    <option key={c.car.id} value={c.car.id}>
+                      {c.car.name || c.car.vin}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          {uid !== 'monthly-report' && (
+            <TimeRangeBar value={timeRange} onChange={setTimeRange} />
           )}
         </div>
+      )}
 
-        {entry.supportsRange && <TimeRangeBar value={timeRange} onChange={setTimeRange} />}
-      </div>
-
-      {entry.slug === 'overview' && (
-        <OverviewDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'states' && (
-        <StatesDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'charge-level' && (
-        <ChargeLevelDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'mileage' && (
-        <MileageDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'projected-range' && (
-        <ProjectedRangeDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'temperatures' && (
-        <TemperaturesDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'drives' && (
-        <DrivesDashboardView
-          carId={carId}
+      {driveDetailId != null ? (
+        <DriveDetailPanel
+          driveId={driveDetailId}
           settings={settings}
-          timeRange={timeRange}
-          geofences={geofences}
-          initialDriveId={drillDriveId}
+          onClose={() => setDriveDetailId(null)}
         />
-      )}
-      {entry.slug === 'drive-stats' && (
-        <DriveStatsDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'trip' && (
-        <TripDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'timeline' && (
-        <TimelineDashboardView
-          carId={carId}
+      ) : chargeDetailId != null ? (
+        <ChargeDetailPanel
+          chargeId={chargeDetailId}
           settings={settings}
-          timeRange={timeRange}
-          onOpenDrive={(id) => {
-            setDrillDriveId(id);
-            onSelectDashboard('drives');
-          }}
-          onOpenCharge={(id) => {
-            setDrillChargeId(id);
-            onSelectDashboard('charges');
-          }}
+          onClose={() => setChargeDetailId(null)}
         />
-      )}
-      {entry.slug === 'charges' && (
-        <ChargesDashboardView
-          carId={carId}
-          settings={settings}
-          timeRange={timeRange}
-          initialChargeId={drillChargeId}
-        />
-      )}
-      {entry.slug === 'charging-stats' && (
-        <ChargingStatsDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'statistics' && (
-        <StatisticsDashboardView carId={carId} settings={settings} />
-      )}
-      {entry.slug === 'battery-health' && (
-        <BatteryHealthDashboardView carId={carId} settings={settings} />
-      )}
-      {entry.slug === 'efficiency' && (
-        <EfficiencyDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'vampire-drain' && (
-        <VampireDrainDashboardView carId={carId} settings={settings} />
-      )}
-      {entry.slug === 'locations' && (
-        <LocationsDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'visited' && (
-        <VisitedDashboardView carId={carId} settings={settings} timeRange={timeRange} />
-      )}
-      {entry.slug === 'updates' && <UpdatesDashboardView carId={carId} />}
-      {entry.slug === 'database-info' && (
-        <DatabaseInfoDashboardView carId={carId} settings={settings} />
-      )}
-      {entry.slug === 'monthly-report' && (
+      ) : uid === 'monthly-report' ? (
         <MonthlyReportDashboardView carId={carId} settings={settings} />
+      ) : (
+        <GrafanaDashboardView
+          uid={uid}
+          carId={carId}
+          settings={settings}
+          timeRange={timeRange}
+          onOpenDrive={(id) => setDriveDetailId(id)}
+          onOpenCharge={(id) => setChargeDetailId(id)}
+        />
       )}
     </div>
   );

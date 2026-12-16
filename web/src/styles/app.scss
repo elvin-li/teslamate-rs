@@ -1,0 +1,297 @@
+@charset "utf-8";
+
+@use "bulma/sass/utilities" with (
+  $widescreen-enabled: false,
+  $fullhd-enabled: false,
+  $radius: 6px,
+  $radius-large: 6px
+);
+
+@use "bulma/sass/components/modal" with (
+  $modal-z: 1200,
+  $modal-content-width: 560px,
+  $modal-card-head-padding: 15px,
+  $modal-card-body-padding: 5px 15px 10px
+);
+
+@use "bulma/sass/elements/table" with (
+  $table-background-color: transparent
+);
+
+@use "bulma/sass/elements/notification" with (
+  $notification-padding: 0.75rem 1.25rem 0.75rem 0.75rem
+);
+
+@use "bulma/sass/components/card" with (
+  $card-radius: 6px
+);
+
+@use "bulma/sass/utilities/mixins" as mx;
+
+@forward "bulma/sass/base";
+@forward "bulma/sass/components/breadcrumb";
+@forward "bulma/sass/components/dropdown";
+@forward "bulma/sass/components/message";
+@forward "bulma/sass/components/navbar";
+@forward "bulma/sass/components/tabs";
+@forward "bulma/sass/elements/box";
+@forward "bulma/sass/elements/button";
+@forward "bulma/sass/elements/icon";
+@forward "bulma/sass/elements/progress";
+@forward "bulma/sass/elements/tag";
+@forward "bulma/sass/elements/title";
+@forward "bulma/sass/form";
+@forward "bulma/sass/grid";
+@forward "bulma/sass/helpers";
+@forward "bulma/sass/layout/container";
+@forward "bulma/sass/layout/section";
+@forward "bulma/sass/themes";
+
+@import "./themes/light";
+@import "./themes/dark";
+@import "@creativebulma/bulma-tooltip/dist/bulma-tooltip.css";
+@import "@creativebulma/bulma-divider/dist/bulma-divider.css";
+@import "bulma-switch/dist/css/bulma-switch.min.css";
+@import "./grafana";
+
+:root {
+  color-scheme: light dark;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+.select {
+  overflow: hidden;
+
+  select {
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    appearance: none;
+    background-image: none;
+    overflow: hidden;
+
+    &::picker-icon {
+      display: none;
+    }
+  }
+}
+
+// Critical stacking order fix: navbar & dropdowns always float above Leaflet maps
+nav.navbar {
+  position: sticky;
+  top: 0;
+  z-index: 1050;
+  background-color: #191c20;
+
+  a.navbar-item,
+  a.navbar-link,
+  button.navbar-item {
+    display: flex;
+    align-items: center;
+    text-decoration: none;
+  }
+
+  .navbar-dropdown {
+    z-index: 1060;
+    max-height: 75vh;
+    overflow-y: auto;
+  }
+}
+
+// Isolate Leaflet's internal z-index: 400..1000 panes inside its wrapper
+.tm-osm-map-wrap {
+  position: relative;
+  isolation: isolate;
+  z-index: 0;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 6px;
+}
+
+.tm-osm-map {
+  width: 100%;
+  height: 100%;
+  font-family: inherit;
+}
+
+.car {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 25px;
+  overflow: visible;
+
+  .card-content {
+    padding: 0.8rem 0.75rem;
+  }
+
+  .content table td,
+  .content table th {
+    border: none;
+  }
+
+  .tm-osm-map-wrap {
+    border-radius: 6px 6px 0 0;
+  }
+
+  .card-image {
+    position: relative;
+
+    .map-fullscreen-button {
+      position: absolute;
+      top: 0.5rem;
+      right: 0.5rem;
+      z-index: 1000;
+      height: 1.9rem;
+      padding: 0 0.45rem;
+      border-color: var(--map-fullscreen-button-border-color, rgba(36, 41, 46, 0.14));
+      background-color: var(--map-fullscreen-button-background-color, rgba(255, 255, 255, 0.86));
+      color: var(--map-fullscreen-button-color, rgba(36, 41, 46, 0.82));
+      box-shadow: var(--map-fullscreen-button-shadow, 0 1px 4px rgba(36, 41, 46, 0.14));
+
+      &:hover,
+      &:focus {
+        border-color: var(--map-fullscreen-button-hover-border-color, rgba(36, 41, 46, 0.22));
+        background-color: var(--map-fullscreen-button-hover-background-color, rgba(255, 255, 255, 0.96));
+        color: var(--map-fullscreen-button-hover-color, rgb(36, 41, 46));
+      }
+    }
+  }
+
+  .card-content {
+    .media {
+      padding: 0 0.25em;
+      justify-content: space-between;
+      align-items: flex-start;
+    }
+
+    .table {
+      &.is-narrow td,
+      &.is-narrow th {
+        padding: 0.22em 0.35em;
+      }
+
+      th:first-of-type {
+        width: 44%;
+        font-weight: 500;
+        opacity: 0.75;
+      }
+    }
+  }
+
+  @include mx.tablet {
+    flex-direction: row;
+
+    .card-image {
+      min-width: 300px;
+      width: 50%;
+
+      .tm-osm-map-wrap:not(.is-map-fullscreen) {
+        position: absolute !important;
+        inset: 0;
+        height: 100% !important;
+        border-radius: 6px 0 0 6px;
+      }
+    }
+
+    .card-content {
+      width: 100%;
+      max-width: 550px;
+      padding: 0.85rem 1.4rem;
+    }
+  }
+}
+
+.is-map-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 2000 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  border-radius: 0 !important;
+  background: var(--bulma-body-background-color);
+}
+
+.navbar-brand a.navbar-item:hover {
+  background-color: transparent !important;
+}
+
+.field.is-horizontal {
+  &.center-vertically .field {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+
+    .control:not(.addon) {
+      flex-grow: 1;
+    }
+  }
+
+  .field-label {
+    min-width: 195px;
+  }
+}
+
+.title-with-addon {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+#app {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+main.section {
+  flex: 1;
+  padding-top: 1.5rem;
+  padding-bottom: 2.5rem;
+}
+
+.footer {
+  padding: 0.75rem 1rem;
+  opacity: 0.75;
+  margin-top: auto;
+  background: transparent;
+}
+
+.is-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  display: inline-block;
+  margin-left: 8px;
+}
+
+.ws-dot.is-online {
+  background: #48c78e;
+}
+
+.ws-dot.is-offline {
+  background: #7a7a85;
+}

@@ -1224,5 +1224,44 @@ async fn dashboards_all_endpoints_execute_cleanly() {
     let detail = get_drive_telemetry(&pool, d_id).await.unwrap();
     assert_eq!(detail.ts.len(), 2);
 
+    // Also test generic official Grafana JSON engine against real upstream dashboards!
+    for file in [
+        "../../dashboards_builtin/overview.json",
+        "../../dashboards_builtin/charging-stats.json",
+        "../../dashboards_builtin/drives.json",
+        "../../dashboards_builtin/battery-health.json",
+        "../../dashboards_builtin/drive-stats.json",
+        "../../dashboards_builtin/charge-level.json",
+        "../../dashboards_builtin/charges.json",
+        "../../dashboards_builtin/statistics.json",
+        "../../dashboards_builtin/timeline.json",
+        "../../dashboards_builtin/database-info.json",
+        "../../dashboards_builtin/efficiency.json",
+    ] {
+        let json_str = std::fs::read_to_string(file).expect(file);
+        let raw: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let uid = raw["uid"].as_str().unwrap().to_owned();
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("car_id".to_owned(), cid.to_string());
+        let req = tm_db::grafana_engine::GrafanaQueryRequest {
+            from_ms: Some(1_700_000_000_000),
+            to_ms: Some(1_900_000_000_000),
+            vars,
+            tz_offset_mins: Some(480),
+            panel_ids: None,
+        };
+        let resp = tm_db::grafana_engine::query_grafana_dashboard(&pool, &raw, &uid, &req)
+            .await
+            .unwrap();
+        assert!(!resp.panels.is_empty(), "{file} returned 0 panels");
+        for (pid, pres) in &resp.panels {
+            assert!(
+                pres.error.is_none(),
+                "{file} panel {pid} failed: {:?}",
+                pres.error
+            );
+        }
+    }
+
     pool.close().await;
 }

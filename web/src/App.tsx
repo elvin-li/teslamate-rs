@@ -1,13 +1,18 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { api, BootstrapData, VehicleSummary } from './lib/api';
+import {
+  api,
+  BootstrapData,
+  grafanaApi,
+  GrafanaDashboardListItem,
+  VehicleSummary,
+} from './lib/api';
 import { TmLogoSvg } from './components/GrafanaWidgets';
 import { HomeView } from './views/HomeView';
 import { GeofencesView } from './views/GeofencesView';
 import { SettingsView } from './views/SettingsView';
-import { DataManagementView } from './views/DataManagementView';
-import { DASHBOARD_CATALOG, DashboardsHost } from './views/dashboards/DashboardsHost';
+import { DashboardsHost } from './views/dashboards/DashboardsHost';
 
-type Section = 'home' | 'dashboards' | 'geofences' | 'data' | 'settings';
+type Section = 'home' | 'dashboards' | 'geofences' | 'settings';
 
 function resolveTheme(mode: string | undefined): 'dark' | 'light' {
   if (mode === 'light') return 'light';
@@ -20,17 +25,27 @@ function resolveTheme(mode: string | undefined): 'dark' | 'light' {
 
 export function App() {
   const [section, setSection] = useState<Section>('home');
-  const [dashSlug, setDashSlug] = useState<string>('overview');
+  const [dashUid, setDashUid] = useState<string>('kOuP_Fggz');
+  const [dashList, setDashList] = useState<GrafanaDashboardListItem[]>([]);
   const [boot, setBoot] = useState<BootstrapData | null>(null);
   const [carId, setCarId] = useState<number>(1);
   const [summaries, setSummaries] = useState<Record<string, VehicleSummary>>({});
   const [wsConnected, setWsConnected] = useState(false);
+  const [burgerOpen, setBurgerOpen] = useState(false);
   const [dashOpen, setDashOpen] = useState(false);
+  const [styleTheme, setStyleTheme] = useState<string>(
+    () => (typeof localStorage !== 'undefined' && localStorage.getItem('tm-theme-style')) || 'default'
+  );
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const dashMenuRef = useRef<HTMLDivElement>(null);
 
   async function refreshBootstrap() {
-    const data = await api.bootstrap();
+    const [data, list] = await Promise.all([
+      api.bootstrap(),
+      grafanaApi.list().catch(() => []),
+    ]);
     setBoot(data);
+    setDashList(list);
     setSummaries((prev) => ({ ...prev, ...data.summaries }));
     if (data.cars.length > 0) {
       const preferred =
@@ -40,13 +55,37 @@ export function App() {
   }
 
   useEffect(() => {
+    if (dashOpen && dashMenuRef.current) {
+      dashMenuRef.current.scrollTop = 0;
+    }
+  }, [dashOpen]);
+
+  useEffect(() => {
     refreshBootstrap();
   }, []);
 
   useEffect(() => {
+    if (dashOpen && dashMenuRef.current) {
+      dashMenuRef.current.scrollTop = 0;
+    }
+  }, [dashOpen]);
+
+  useEffect(() => {
     const mode = boot?.settings.theme_mode;
     const apply = () => {
-      document.documentElement.setAttribute('data-theme', resolveTheme(mode));
+      const resolved = resolveTheme(mode);
+      document.documentElement.setAttribute('data-theme', resolved);
+      document.documentElement.setAttribute('data-style-theme', styleTheme);
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      if (meta) {
+        meta.setAttribute('content', mode === 'light' || mode === 'dark' ? mode : 'light dark');
+      }
+      try {
+        if (mode) localStorage.setItem('tm-theme-mode', mode);
+        localStorage.setItem('tm-theme-style', styleTheme);
+      } catch {
+        // ignore storage errors
+      }
     };
     apply();
     if (mode === 'system' && typeof window !== 'undefined') {
@@ -54,7 +93,13 @@ export function App() {
       mq.addEventListener('change', apply);
       return () => mq.removeEventListener('change', apply);
     }
-  }, [boot?.settings.theme_mode]);
+  }, [boot?.settings.theme_mode, styleTheme]);
+
+  useEffect(() => {
+    if (dashOpen && dashMenuRef.current) {
+      dashMenuRef.current.scrollTop = 0;
+    }
+  }, [dashOpen]);
 
   useEffect(() => {
     function onDocClick(ev: MouseEvent) {
@@ -63,7 +108,10 @@ export function App() {
       }
     }
     function onKey(ev: KeyboardEvent) {
-      if (ev.key === 'Escape') setDashOpen(false);
+      if (ev.key === 'Escape') {
+        setDashOpen(false);
+        setBurgerOpen(false);
+      }
     }
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey);
@@ -72,6 +120,12 @@ export function App() {
       document.removeEventListener('keydown', onKey);
     };
   }, []);
+
+  useEffect(() => {
+    if (dashOpen && dashMenuRef.current) {
+      dashMenuRef.current.scrollTop = 0;
+    }
+  }, [dashOpen]);
 
   useEffect(() => {
     let closed = false;
@@ -101,179 +155,169 @@ export function App() {
     };
   }, []);
 
-  function openDashboard(slug: string, cid?: number) {
+  function openDashboard(uid: string, cid?: number) {
     if (cid != null) setCarId(cid);
-    setDashSlug(slug);
+    setDashUid(uid);
     setSection('dashboards');
     setDashOpen(false);
+    setBurgerOpen(false);
   }
 
   if (!boot) {
     return (
-      <div class="min-h-screen flex items-center justify-center text-sm" style={{ color: 'var(--tm-text-muted)' }}>
-        Loading TeslaMate…
-      </div>
+      <section class="section">
+        <div class="container has-text-centered is-size-6 has-text-grey">Loading TeslaMate…</div>
+      </section>
     );
   }
 
+  // Match upstream: show primary dashboards in main navbar dropdown (internal kept in dashboard switcher)
+  const navDashboards = dashList.filter((d) => d.folder !== 'Internal');
+
   return (
-    <div class="min-h-screen flex flex-col">
-      <nav class="tm-navbar" aria-label="main navigation">
-        <div class="tm-navbar-inner">
-          <div class="flex items-center gap-3">
-            <button
-              type="button"
+    <>
+      <nav class="navbar is-dark" role="navigation" aria-label="main navigation">
+        <div class="container">
+          <div class="navbar-brand">
+            <a
+              class="navbar-item"
               onClick={() => {
                 setSection('home');
                 setDashOpen(false);
+                setBurgerOpen(false);
               }}
-              class="flex items-center gap-2 bg-transparent border-0 p-0 cursor-pointer text-white hover:opacity-90"
-              title="TeslaMate Home"
             >
               <TmLogoSvg height={16} />
-            </button>
-            <span
-              class={`inline-block h-2 w-2 rounded-full ${wsConnected ? 'bg-emerald-400' : 'bg-zinc-500'}`}
-              title={wsConnected ? 'Live Telemetry WebSocket Connected' : 'WebSocket Reconnecting'}
-            />
+              <span
+                class={`ws-dot ${wsConnected ? 'is-online' : 'is-offline'}`}
+                title={wsConnected ? 'Live WebSocket Connected' : 'WebSocket Reconnecting'}
+              />
+            </a>
+
+            <a
+              role="button"
+              class={`navbar-burger burger ${burgerOpen ? 'is-active' : ''}`}
+              aria-label="menu"
+              aria-expanded={burgerOpen}
+              onClick={() => setBurgerOpen((b) => !b)}
+            >
+              <span aria-hidden="true" />
+              <span aria-hidden="true" />
+              <span aria-hidden="true" />
+            </a>
           </div>
 
-          <div class="flex items-center gap-1 sm:gap-2 text-sm">
-            {/* Dashboards Dropdown matching layout/root.html.heex */}
-            <div ref={dropdownRef} class="relative">
-              <button
-                type="button"
-                aria-expanded={dashOpen}
-                onClick={() => setDashOpen((v) => !v)}
-                class={`px-2.5 py-1.5 rounded text-xs sm:text-sm font-medium cursor-pointer bg-transparent border-0 transition-colors flex items-center gap-1 ${
-                  section === 'dashboards' ? 'text-white bg-white/10' : 'text-[#d8d9da] hover:text-white hover:bg-white/5'
-                }`}
+          <div class={`navbar-menu ${burgerOpen ? 'is-active' : ''}`}>
+            <div class="navbar-end">
+              <div
+                ref={dropdownRef}
+                class={`navbar-item has-dropdown ${dashOpen ? 'is-active' : ''}`}
               >
-                <span>Dashboards</span>
-                <span class="text-[10px]">▾</span>
-              </button>
-              {dashOpen && (
-                <div
-                  class="absolute right-0 mt-1 w-56 max-h-[75vh] overflow-y-auto rounded shadow-xl border py-1 z-50"
-                  style={{
-                    background: 'var(--tm-surface)',
-                    borderColor: 'var(--tm-border-strong)',
-                  }}
+                <a
+                  class="navbar-link is-arrowless"
+                  aria-expanded={dashOpen}
+                  onClick={() => setDashOpen((v) => !v)}
                 >
-                  {DASHBOARD_CATALOG.map((d) => (
-                    <button
-                      key={d.slug}
-                      type="button"
-                      onClick={() => openDashboard(d.slug)}
-                      class={`w-full text-left px-3 py-1.5 text-xs cursor-pointer border-0 bg-transparent transition-colors block ${
-                        section === 'dashboards' && dashSlug === d.slug
-                          ? 'font-semibold'
-                          : ''
-                      }`}
-                      style={{
-                        color:
-                          section === 'dashboards' && dashSlug === d.slug
-                            ? 'var(--tm-link)'
-                            : 'var(--tm-text)',
-                      }}
+                  <span>Dashboards ▾</span>
+                </a>
+                <div ref={dashMenuRef} class="navbar-dropdown is-boxed">
+                  {navDashboards.map((d) => (
+                    <a
+                      key={d.uid}
+                      class={`navbar-item ${section === 'dashboards' && dashUid === d.uid ? 'is-active' : ''}`}
+                      onClick={() => openDashboard(d.uid)}
                     >
                       {d.title}
-                    </button>
+                    </a>
                   ))}
+                  <hr class="navbar-divider" />
+                  <a
+                    class={`navbar-item ${section === 'dashboards' && dashUid === 'monthly-report' ? 'is-active' : ''}`}
+                    onClick={() => openDashboard('monthly-report')}
+                  >
+                    Monthly Report
+                  </a>
                 </div>
-              )}
+              </div>
+
+              <a
+                class={`navbar-item mr-4 ${section === 'geofences' ? 'is-active' : ''}`}
+                onClick={() => {
+                  setSection('geofences');
+                  setDashOpen(false);
+                  setBurgerOpen(false);
+                }}
+              >
+                Geo-Fences
+              </a>
+
+              <a
+                class={`navbar-item mr-2 ${section === 'settings' ? 'is-active' : ''}`}
+                onClick={() => {
+                  setSection('settings');
+                  setDashOpen(false);
+                  setBurgerOpen(false);
+                }}
+              >
+                Settings
+              </a>
             </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSection('geofences');
-                setDashOpen(false);
-              }}
-              class={`px-2.5 py-1.5 rounded text-xs sm:text-sm font-medium cursor-pointer bg-transparent border-0 transition-colors ${
-                section === 'geofences' ? 'text-white bg-white/10' : 'text-[#d8d9da] hover:text-white hover:bg-white/5'
-              }`}
-            >
-              Geo-Fences
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSection('data');
-                setDashOpen(false);
-              }}
-              class={`px-2.5 py-1.5 rounded text-xs sm:text-sm font-medium cursor-pointer bg-transparent border-0 transition-colors ${
-                section === 'data' ? 'text-white bg-white/10' : 'text-[#d8d9da] hover:text-white hover:bg-white/5'
-              }`}
-            >
-              Data &amp; Backups
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSection('settings');
-                setDashOpen(false);
-              }}
-              class={`px-2.5 py-1.5 rounded text-xs sm:text-sm font-medium cursor-pointer bg-transparent border-0 transition-colors ${
-                section === 'settings' ? 'text-white bg-white/10' : 'text-[#d8d9da] hover:text-white hover:bg-white/5'
-              }`}
-            >
-              Settings
-            </button>
           </div>
         </div>
       </nav>
 
-      <main class="flex-1 tm-container w-full">
-        {section === 'home' && (
-          <HomeView
-            bootstrap={boot}
-            summaries={summaries}
-            onRefreshBootstrap={refreshBootstrap}
-            onOpenDashboard={openDashboard}
-          />
-        )}
+      <main role="main" class="section">
+        <div class="container">
+          {section === 'home' && (
+            <HomeView
+              bootstrap={boot}
+              summaries={summaries}
+              onRefreshBootstrap={refreshBootstrap}
+              onOpenDashboard={openDashboard}
+            />
+          )}
 
-        {section === 'dashboards' && (
-          <DashboardsHost
-            slug={dashSlug}
-            carId={carId}
-            cars={boot.cars}
-            settings={boot.settings}
-            geofences={boot.geofences}
-            onNavigateHome={() => setSection('home')}
-            onSelectDashboard={(s) => setDashSlug(s)}
-            onSelectCarId={(cid) => setCarId(cid)}
-          />
-        )}
+          {section === 'dashboards' && (
+            <DashboardsHost
+              uid={dashUid}
+              dashboards={dashList}
+              carId={carId}
+              cars={boot.cars}
+              settings={boot.settings}
+              onNavigateHome={() => setSection('home')}
+              onSelectDashboard={(u) => setDashUid(u)}
+              onSelectCarId={(cid) => setCarId(cid)}
+            />
+          )}
 
-        {section === 'geofences' && (
-          <GeofencesView
-            geofences={boot.geofences}
-            summaries={summaries}
-            onUpdated={refreshBootstrap}
-          />
-        )}
+          {section === 'geofences' && (
+            <GeofencesView
+              geofences={boot.geofences}
+              summaries={summaries}
+              onNavigateHome={() => setSection('home')}
+              onUpdated={refreshBootstrap}
+            />
+          )}
 
-        {section === 'data' && (
-          <DataManagementView
-            carId={carId}
-            cars={boot.cars}
-            onCarsChanged={refreshBootstrap}
-          />
-        )}
-
-        {section === 'settings' && (
-          <SettingsView
-            bootstrap={boot}
-            selectedCarId={carId}
-            onSelectCarId={(cid) => setCarId(cid)}
-            onUpdated={refreshBootstrap}
-          />
-        )}
+          {section === 'settings' && (
+            <SettingsView
+              bootstrap={boot}
+              selectedCarId={carId}
+              styleTheme={styleTheme}
+              onChangeStyleTheme={setStyleTheme}
+              onSelectCarId={(cid) => setCarId(cid)}
+              onNavigateHome={() => setSection('home')}
+              onUpdated={refreshBootstrap}
+            />
+          )}
+        </div>
       </main>
-    </div>
+
+      <footer class="footer">
+        <div class="content has-text-centered is-size-7">
+          TeslaMate-RS · Native PostgreSQL &amp; Grafana Engine
+        </div>
+      </footer>
+    </>
   );
 }

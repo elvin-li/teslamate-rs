@@ -51,5 +51,5 @@ export function UPlotChart({ options, data, height = 260, onCursorIdx }: Props) 
     };
   }, [options, data, height]);
 
-  return <div ref={hostRef} class="w-full overflow-hidden" />;
+  return <div ref={hostRef} style={{ width: '100%', overflow: 'hidden' }} />;
 }

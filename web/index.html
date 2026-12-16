@@ -1,12 +1,30 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark light" />
-    <meta name="theme-color" content="#090c12" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem('tm-theme-mode') || 'system';
+          var style = localStorage.getItem('tm-theme-style') || 'default';
+          var resolved =
+            mode === 'light' || mode === 'dark'
+              ? mode
+              : window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+              ? 'dark'
+              : 'light';
+          document.documentElement.setAttribute('data-theme', resolved);
+          document.documentElement.setAttribute('data-style-theme', style);
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) meta.setAttribute('content', mode === 'light' || mode === 'dark' ? mode : 'light dark');
+        } catch (e) {}
+      })();
+    </script>
+    <meta name="theme-color" content="#191c20" />
     <link rel="manifest" href="./manifest.webmanifest" />
-    <title>TeslaMate</title>
+    <title>Home · TeslaMate</title>
   </head>
   <body>
     <div id="app"></div>

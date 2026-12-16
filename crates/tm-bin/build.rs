@@ -133,4 +133,25 @@ fn main() {
     ));
 
     fs::write(out_dir.join("embedded_assets.rs"), table).unwrap();
+
+    // Embed official Grafana JSON definitions from tracked dashboards_builtin/
+    let dash_dir = Path::new(&manifest_dir).join("../../dashboards_builtin");
+    println!("cargo:rerun-if-changed={}", dash_dir.display());
+    let mut dash_files = Vec::new();
+    collect_files(&dash_dir, &dash_dir, &mut dash_files);
+    dash_files.retain(|(rel, _)| rel.ends_with(".json"));
+    dash_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut dash_rs = String::from("pub static BUILTIN_DASHBOARDS: &[(&str, &str)] = &[\n");
+    for (rel, disk_path) in dash_files {
+        println!("cargo:rerun-if-changed={}", disk_path.display());
+        let rel_trimmed = rel.trim_start_matches('/');
+        dash_rs.push_str(&format!(
+            "    ({:?}, include_str!({:?})),\n",
+            rel_trimmed,
+            disk_path.to_string_lossy()
+        ));
+    }
+    dash_rs.push_str("];\n");
+    fs::write(out_dir.join("embedded_dashboards.rs"), dash_rs).unwrap();
 }

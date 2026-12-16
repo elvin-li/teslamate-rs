@@ -121,6 +121,9 @@ pub struct AppConfig {
 
     #[arg(long, env = "PG_DUMP_BIN")]
     pub pg_dump_bin: Option<String>,
+
+    #[arg(long, env = "GRAFANA_DASHBOARDS_DIR")]
+    pub grafana_dashboards_dir: Option<PathBuf>,
 }
 
 impl AppConfig {

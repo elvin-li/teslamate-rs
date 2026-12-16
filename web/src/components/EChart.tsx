@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import * as echarts from 'echarts/core';
 import type { EChartsCoreOption } from 'echarts/core';
 import {
@@ -38,14 +38,26 @@ echarts.use([
 ]);
 
 export function useThemeColors() {
-  const isDark =
-    typeof document !== 'undefined' &&
+  const readDark = () =>
+    typeof document === 'undefined' ||
     document.documentElement.getAttribute('data-theme') !== 'light';
+
+  const [isDark, setIsDark] = useState(readDark);
+
+  useEffect(() => {
+    const obs = new MutationObserver(() => setIsDark(readDark()));
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-style-theme'],
+    });
+    return () => obs.disconnect();
+  }, []);
+
   return {
     isDark,
-    text: isDark ? '#ccccdc' : '#2a2e33',
-    muted: isDark ? '#8e8e9e' : '#6b7280',
-    grid: isDark ? 'rgba(204,204,220,0.1)' : 'rgba(36,41,46,0.1)',
+    text: isDark ? '#ccccdc' : '#24292e',
+    muted: isDark ? '#9295a6' : '#6b7280',
+    grid: isDark ? 'rgba(204,204,220,0.12)' : 'rgba(36,41,46,0.1)',
     surface: isDark ? '#181b1f' : '#ffffff',
   };
 }
@@ -53,12 +65,14 @@ export function useThemeColors() {
 interface Props {
   option: EChartsCoreOption;
   height?: number;
-  className?: string;
+  onHoverTimeMs?: (tsMs: number | null) => void;
 }
 
-export function EChart({ option, height = 240, className = '' }: Props) {
+export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const hoverRef = useRef(onHoverTimeMs);
+  hoverRef.current = onHoverTimeMs;
 
   useEffect(() => {
     const el = hostRef.current;
@@ -66,6 +80,17 @@ export function EChart({ option, height = 240, className = '' }: Props) {
     const chart = echarts.init(el, undefined, { renderer: 'canvas' });
     chartRef.current = chart;
     chart.setOption(option, true);
+
+    chart.on('updateAxisPointer', (ev: any) => {
+      if (!hoverRef.current) return;
+      const val = ev?.axesInfo?.[0]?.value;
+      if (typeof val === 'number' && val > 1_000_000_000_000) {
+        hoverRef.current(val);
+      }
+    });
+    chart.on('globalout', () => {
+      hoverRef.current?.(null);
+    });
 
     const ro = new ResizeObserver(() => {
       chartRef.current?.resize();
@@ -85,11 +110,5 @@ export function EChart({ option, height = 240, className = '' }: Props) {
     }
   }, [option]);
 
-  return (
-    <div
-      ref={hostRef}
-      class={className}
-      style={{ width: '100%', height: `${height}px` }}
-    />
-  );
+  return <div ref={hostRef} style={{ width: '100%', height: `${height}px` }} />;
 }

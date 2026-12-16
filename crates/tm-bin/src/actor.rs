@@ -30,7 +30,9 @@ use tm_db::types::{CarWithSettings, GeofenceRow, NewCharge, StateStatus};
 use tm_db::{CloseDriveOutcome, NewPosition, PositionBatcher, close_drive};
 use tm_io::{MqttCommand, OsmGeocoder, SrtmReader, match_geofence};
 
+use crate::cloud_backup::CloudBackupProgress;
 use crate::config::AppConfig;
+use crate::grafana_store::GrafanaStore;
 
 #[derive(Clone, Debug)]
 pub enum CarActorCmd {
@@ -58,6 +60,8 @@ pub struct AppState {
     pub import_message: Arc<RwLock<Option<String>>>,
     pub backup_running: Arc<AtomicBool>,
     pub backup_message: Arc<RwLock<Option<String>>>,
+    pub cloud_progress: Arc<RwLock<CloudBackupProgress>>,
+    pub grafana: Arc<GrafanaStore>,
 }
 
 impl AppState {

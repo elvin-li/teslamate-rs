@@ -10,11 +10,13 @@
 
 Verified on a production PostgreSQL 17 database (`11.18M+` rows in `positions`):
 
-- **Single Binary (`~7.6 MB`)**: Compile-time Brotli-11 embedded **Preact + ECharts + uPlot + Leaflet Canvas** Web UI (**`288.9 KB` compressed**) with **zero external Grafana container**, zero OpenSSL (`rustls`), and a 2-worker Tokio runtime.
-- **Minimal Memory Footprint**: **`22.7 MB`** physical footprint (`vmmap`) on macOS (vs `384 MB` Elixir container + `~220 MB` Grafana), and automatic **0 idle PostgreSQL connections** during vehicle sleep.
-- **100% Native Web UI + All 20+ Grafana Dashboards Built-In**:
-  - Upstream dark/light theme parity, `#191c20` navbar with `Dashboards ▾`, live `.car.card` with status badges, **free OpenStreetMap tiles** (`tile.openstreetmap.org`, zero API key) with monochrome dark filter + optional China `GCJ-02` toggle.
-  - Full built-in Grafana suite: `Overview`, `Drives` (15-panel Drive Details w/ 50k+ pt 60fps synced `uPlot` cursor + TPMS + Speed Bands), `Charges` (11-panel Charge Details w/ inline cost editing), `Drive Stats`, `Charging Stats` (7×24 heatmap, AC/DC pie, DC curve, station map), `Battery Health`, `Efficiency`, `Trip`, `Charge Level`, `Mileage`, `Projected Range`, `States` (24h wakeup timeline), `Statistics`, `Temperatures` (quantile candlestick), `Timeline`, `Locations`, `Visited`, `Updates`, `Vampire Drain`, `Database Information`, and `Monthly Report`.
+- **Single Binary (`~9.6 MB`)**: Compile-time Brotli-11 embedded **Preact + Bulma 1.0 + ECharts + uPlot + Leaflet Canvas** Web UI (**`609 KB`** compressed across 12 `.br` chunks) with **zero external Grafana container**, zero OpenSSL (`rustls`), and a 2-worker Tokio runtime.
+- **Minimal Memory Footprint**: **`9.1 MB`** idle physical footprint (`vmmap`, `9344K`) on macOS (vs `384 MB` Elixir container + `~220 MB` Grafana), and automatic **0 idle PostgreSQL connections** during vehicle sleep.
+- **1:1 Official Bulma Web UI + Free OpenStreetMap Tiles**:
+  - Ported upstream Bulma light/dark theme tokens (`#111217` / `#fbfbfb`), `#191c20` navbar with `Dashboards ▾`, live `.car.card` with status badges, Geo-Fences editor, and Settings UI — plus optional style presets (`Default`, `Midnight`, `Nord`, `Amber`).
+  - Zero API-key **OpenStreetMap tiles** (`tile.openstreetmap.org`) with monochrome dark filter and optional China `GCJ-02` toggle.
+- **Generic Grafana Dashboard JSON Engine (All 24 Official Dashboards + Upstream Sync)**:
+  - Parses and executes upstream Grafana JSON definitions directly inside PostgreSQL (`BEGIN TRANSACTION READ ONLY` + bounded concurrency + 2-pass template variables + `-- Dashboard --` shared panel dedup + columnar DataFrames), supporting all 24 official dashboards (`Overview`, `Drives`, `Charges`, `Drive Stats`, `Charging Stats`, `Battery Health`, `Efficiency`, `Trip`, `Charge Level`, `Mileage`, `Projected Range`, `States`, `Statistics`, `Temperatures`, `Timeline`, `Locations`, `Visited`, `Updates`, `Vampire Drain`, `Database Information`, `Drives - Dutch tax`, etc.) plus `Monthly Report`, custom JSON import, and one-click GitHub upstream sync.
 - **93% Fewer Write Transactions**: Micro-batched `UNNEST` writes (`PositionBatcher`) flush every 15 frames / 5s or on state change & graceful `SIGTERM` shutdown with zero data loss.
 - **100% Drop-In Schema & Vault Symbiosis**:
   - Uses native Ecto `public.schema_migrations` (`migrations_ecto/*.sql`, never creates `_sqlx_migrations`).
@@ -25,11 +27,12 @@ Verified on a production PostgreSQL 17 database (`11.18M+` rows in `positions`):
 
 ---
 
-## Data Backup & History Merge Management
+## Incremental Cloud Backup & History Merge Management
 
-Built right into the **Data & Backups** tab (and inline bulk selection on **Drives** / **Charges**):
+Consolidated under **Settings → Advanced · Data & Cloud Backup** (and inline bulk selection on **Drives** / **Charges**):
 
-- **Automated & On-Demand Backups**: Scheduled or manual `pg_dump` + gzip snapshots (`BACKUP_DIR`, `BACKUP_SCHEDULE_HOURS`, `BACKUP_RETENTION_COUNT`), retention pruning (preserving manually named archives), streaming browser download, and **full Gzip CRC + Ecto schema verification**.
+- **Content-Defined Incremental Cloud Backup**: FastCDC rolling-hash stream chunker (`SHA-256` dedup + gzip + optional AES-256-GCM encryption via `ENCRYPTION_KEY`) uploads only changed chunks to **Google Cloud Storage**, **Google Drive**, **S3-Compatible**, or **WebDAV**, with snapshot integrity verification, streaming `.sql.gz` restore, and orphan chunk GC.
+- **On-Demand & Optional Scheduled Local Backups**: Automatic scheduled local backups default to **OFF** (`BACKUP_SCHEDULE_HOURS=0`), with on-demand `pg_dump` + gzip snapshots, retention pruning, streaming browser download, and full Gzip CRC + Ecto schema verification.
 - **Split Drive & Charge Merge**: Auto-detects adjacent split drives (gap ≤ 15 min, ≤ 500 m) and charging sessions (gap ≤ 30 min, same location), or manually select multiple drives/charges to merge cleanly with continuous `charge_energy_added` curves and official `close_drive` / `complete_charging_process` / `recalculate_efficiency` aggregation.
 - **Orphan & Ghost Record Cleanup**: Safely closes stale unclosed drives/charges, deletes empty shells, cleans short ghost drives (`< 0.25 km` / `0 min`) while preserving raw `positions`, and supports consolidating duplicate car profiles (`merge_cars`).
 

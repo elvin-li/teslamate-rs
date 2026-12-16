@@ -22,6 +22,14 @@ sqlx.workspace = true
 reqwest.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
+aes-gcm.workspace = true
+sha2.workspace = true
+rand.workspace = true
+base64 = "0.22"
+hex = "0.4"
+hmac = "0.12"
+ring = "0.17"
+url = "2"
 
 [build-dependencies]
 brotli.workspace = true

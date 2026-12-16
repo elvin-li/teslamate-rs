@@ -58,6 +58,15 @@ use crate::backup::{
     BackupFileInfo, BackupVerifyResult, create_backup_blocking, delete_backup, list_backups,
     resolve_pg_dump_bin, validate_backup_filename, verify_backup_blocking,
 };
+use crate::cloud_backup::{
+    CloudBackupConfigPatch, CloudBackupProgress, CloudSnapshotManifest, MaskedCloudBackupConfig,
+    RemoteStorage, decode_chunk, load_config as load_cloud_config, run_incremental_cloud_backup,
+    save_config as save_cloud_config,
+};
+use crate::grafana_store::DashboardListItem;
+use tm_db::grafana_engine::{
+    GrafanaQueryRequest, GrafanaQueryResponse, NormalizedDashboard,
+};
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -118,6 +127,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/settings", patch(patch_settings))
         .route("/api/tokens", post(post_tokens).delete(del_tokens))
         .route("/api/tokens/refresh", post(post_refresh_tokens))
+        .route("/api/grafana/dashboards", get(grafana_dashboards_list))
+        .route(
+            "/api/grafana/dashboards/{uid}",
+            get(grafana_dashboard_get).delete(grafana_dashboard_delete),
+        )
+        .route("/api/grafana/dashboards/{uid}/query", post(grafana_dashboard_query))
+        .route("/api/grafana/sync-upstream", post(grafana_sync_upstream))
+        .route("/api/grafana/import", post(grafana_import))
+        .route("/api/cloud-backup/config", get(cloud_config_get).put(cloud_config_put))
+        .route("/api/cloud-backup/test", post(cloud_test))
+        .route("/api/cloud-backup/status", get(cloud_status))
+        .route("/api/cloud-backup/run", post(cloud_run))
+        .route("/api/cloud-backup/snapshots", get(cloud_snapshots_list))
+        .route("/api/cloud-backup/snapshots/{id}/verify", post(cloud_snapshot_verify))
+        .route("/api/cloud-backup/snapshots/{id}/download", get(cloud_snapshot_download))
+        .route("/api/cloud-backup/snapshots/{id}", delete(cloud_snapshot_delete))
+        .route("/api/cloud-backup/prune", post(cloud_prune))
         .route("/ws/live", get(ws_live))
         .fallback(assets::serve_static)
         .with_state(state)
@@ -373,6 +399,7 @@ async fn patch_charge_cost(
     let cost = update_charge_cost(&state.pool, id, body.cost, body.cost_per_kwh)
         .await
         .map_err(db_err)?;
+    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "cost": cost })))
 }
 
@@ -936,6 +963,7 @@ async fn maintenance_merge_drives(
     let res = merge_drives(&state.pool, &body.drive_ids)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.grafana.cache.clear().await;
     Ok(Json(res))
 }
 
@@ -951,6 +979,7 @@ async fn maintenance_merge_charges(
     let res = merge_charges(&state.pool, &body.charge_ids)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.grafana.cache.clear().await;
     Ok(Json(res))
 }
 
@@ -961,6 +990,7 @@ async fn maintenance_delete_drives(
     let deleted = delete_drives(&state.pool, &body.drive_ids)
         .await
         .map_err(db_err)?;
+    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
@@ -971,6 +1001,7 @@ async fn maintenance_delete_charges(
     let deleted = delete_charges(&state.pool, &body.charge_ids)
         .await
         .map_err(db_err)?;
+    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
@@ -981,6 +1012,7 @@ async fn maintenance_repair_orphan_drives(
     let (closed, deleted) = repair_orphan_drives(&state.pool, &body.drive_ids)
         .await
         .map_err(db_err)?;
+    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "closed": closed, "deleted": deleted })))
 }
 
@@ -991,6 +1023,7 @@ async fn maintenance_repair_orphan_charges(
     let (completed, deleted) = repair_orphan_charges(&state.pool, &body.charge_ids)
         .await
         .map_err(db_err)?;
+    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "completed": completed, "deleted": deleted })))
 }
 
@@ -1018,6 +1051,7 @@ async fn maintenance_merge_cars(
     )
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.grafana.cache.clear().await;
     Ok(Json(res))
 }
 
@@ -1327,6 +1361,7 @@ async fn patch_settings(
     let updated = update_global_settings(&state.pool, &patch)
         .await
         .map_err(db_err)?;
+    state.grafana.cache.clear().await;
     Ok(Json(updated))
 }
 
@@ -1427,4 +1462,315 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
             }
         }
     }
+}
+
+// ============================================================================
+// Generic Grafana JSON Engine Endpoints
+// ============================================================================
+
+async fn grafana_dashboards_list(
+    State(state): State<Arc<AppState>>,
+) -> Json<Vec<DashboardListItem>> {
+    Json(state.grafana.list().await)
+}
+
+async fn grafana_dashboard_get(
+    State(state): State<Arc<AppState>>,
+    Path(uid): Path<String>,
+) -> ApiRes<NormalizedDashboard> {
+    let norm = state
+        .grafana
+        .get_normalized(&state.pool, &uid)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    Ok(Json(norm))
+}
+
+async fn grafana_dashboard_query(
+    State(state): State<Arc<AppState>>,
+    Path(uid): Path<String>,
+    Json(req): Json<GrafanaQueryRequest>,
+) -> ApiRes<GrafanaQueryResponse> {
+    let res = state
+        .grafana
+        .query(&state.pool, &uid, &req)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(res))
+}
+
+async fn grafana_sync_upstream(
+    State(state): State<Arc<AppState>>,
+) -> ApiRes<serde_json::Value> {
+    let synced_count = state
+        .grafana
+        .sync_from_upstream(&state.http)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(serde_json::json!({ "synced": synced_count })))
+}
+
+async fn grafana_import(
+    State(state): State<Arc<AppState>>,
+    Json(raw): Json<serde_json::Value>,
+) -> ApiRes<DashboardListItem> {
+    let item = state
+        .grafana
+        .import_json(raw)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(item))
+}
+
+async fn grafana_dashboard_delete(
+    State(state): State<Arc<AppState>>,
+    Path(uid): Path<String>,
+) -> ApiRes<serde_json::Value> {
+    state
+        .grafana
+        .delete_custom(&uid)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// ============================================================================
+// Pure-Rust Incremental Cloud Backup Endpoints
+// ============================================================================
+
+fn cloud_cfg_dir(state: &AppState) -> Result<&std::path::Path, (StatusCode, String)> {
+    state.config.backup_dir.as_deref().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "BACKUP_DIR is not configured".to_owned(),
+        )
+    })
+}
+
+async fn cloud_config_get(
+    State(state): State<Arc<AppState>>,
+) -> ApiRes<MaskedCloudBackupConfig> {
+    let dir = cloud_cfg_dir(&state)?;
+    let cfg = load_cloud_config(dir, state.vault.as_ref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(cfg.to_masked()))
+}
+
+async fn cloud_config_put(
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<CloudBackupConfigPatch>,
+) -> ApiRes<MaskedCloudBackupConfig> {
+    let dir = cloud_cfg_dir(&state)?;
+    let mut cfg = load_cloud_config(dir, state.vault.as_ref()).unwrap_or_default();
+    cfg.apply_patch(patch);
+    save_cloud_config(dir, state.vault.as_ref(), &cfg)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(cfg.to_masked()))
+}
+
+async fn connect_cloud(state: &AppState) -> Result<RemoteStorage, (StatusCode, String)> {
+    let dir = cloud_cfg_dir(state)?;
+    let cfg = load_cloud_config(dir, state.vault.as_ref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    RemoteStorage::connect(state.http.clone(), cfg)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+async fn cloud_test(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
+    let st = connect_cloud(&state).await?;
+    let msg = st
+        .test_connection()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(serde_json::json!({ "ok": true, "message": msg })))
+}
+
+async fn cloud_status(State(state): State<Arc<AppState>>) -> Json<CloudBackupProgress> {
+    Json(state.cloud_progress.read().await.clone())
+}
+
+async fn cloud_run(State(state): State<Arc<AppState>>) -> ApiRes<CloudBackupProgress> {
+    {
+        let cur = state.cloud_progress.read().await;
+        if cur.running {
+            return Ok(Json(cur.clone()));
+        }
+    }
+    let dir = cloud_cfg_dir(&state)?;
+    let cfg = load_cloud_config(dir, state.vault.as_ref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let db_cfg = state
+        .config
+        .to_db_config()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let storage = Arc::new(
+        RemoteStorage::connect(state.http.clone(), cfg.clone())
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+    );
+    let schema_ver: Option<(i64,)> =
+        sqlx::query_as("SELECT COALESCE(MAX(version), 0) FROM public.schema_migrations")
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten();
+
+    let enc_key = state.config.encryption_key.clone().filter(|s| !s.is_empty());
+    let pg_dump = state.config.pg_dump_bin.clone();
+    let prog = Arc::clone(&state.cloud_progress);
+    {
+        let mut p = prog.write().await;
+        *p = CloudBackupProgress {
+            running: true,
+            phase: "starting".to_owned(),
+            message: Some("Connecting to cloud storage…".to_owned()),
+            ..Default::default()
+        };
+    }
+
+    tokio::spawn(async move {
+        if let Err(err) = run_incremental_cloud_backup(
+            storage,
+            db_cfg,
+            pg_dump,
+            cfg.encrypt,
+            enc_key,
+            schema_ver.map(|(v,)| v),
+            Arc::clone(&prog),
+        )
+        .await
+        {
+            let mut p = prog.write().await;
+            p.running = false;
+            p.phase = "error".to_owned();
+            p.message = Some(format!("Incremental cloud backup failed: {err}"));
+        }
+    });
+
+    Ok(Json(state.cloud_progress.read().await.clone()))
+}
+
+async fn cloud_snapshots_list(
+    State(state): State<Arc<AppState>>,
+) -> ApiRes<Vec<CloudSnapshotManifest>> {
+    let st = match connect_cloud(&state).await {
+        Ok(st) => st,
+        Err((StatusCode::BAD_REQUEST, _)) => return Ok(Json(Vec::new())),
+        Err(e) => return Err(e),
+    };
+    let list = st
+        .list_snapshots()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(list))
+}
+
+async fn cloud_snapshot_verify(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiRes<serde_json::Value> {
+    let st = connect_cloud(&state).await?;
+    let enc_key = state.config.encryption_key.as_deref().filter(|s| !s.is_empty());
+    let (chunks, raw_bytes) = st
+        .verify_snapshot(&id, enc_key)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "chunks_verified": chunks,
+        "total_raw_bytes": raw_bytes
+    })))
+}
+
+async fn cloud_snapshot_download(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Response, (StatusCode, String)> {
+    let st = Arc::new(connect_cloud(&state).await?);
+    let (snap, gmap) = st
+        .get_snapshot_by_id(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    let enc_key = state.config.encryption_key.clone().filter(|s| !s.is_empty());
+
+    let dir = cloud_cfg_dir(&state)?;
+    let cfg = load_cloud_config(dir, state.vault.as_ref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let prefix = cfg.prefix;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for hash in &snap.chunks {
+            let shard = &hash[..2.min(hash.len())];
+            let rel = if prefix.is_empty() {
+                format!("chunks/{shard}/{hash}.bin")
+            } else {
+                format!("{prefix}/chunks/{shard}/{hash}.bin")
+            };
+            let gid = gmap.get(&format!("{hash}.bin")).map(String::as_str);
+            let blob = match st.get_object(&rel, gid).await {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e))).await;
+                    return;
+                }
+            };
+            let raw = match decode_chunk(&blob, enc_key.as_deref()) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e))).await;
+                    return;
+                }
+            };
+            if std::io::Write::write_all(&mut gz_enc, &raw).is_err() {
+                return;
+            }
+            let buf = std::mem::take(gz_enc.get_mut());
+            if !buf.is_empty() && tx.send(Ok(Bytes::from(buf))).await.is_err() {
+                return;
+            }
+        }
+        if let Ok(tail) = gz_enc.finish()
+            && !tail.is_empty()
+        {
+            let _ = tx.send(Ok(Bytes::from(tail))).await;
+        }
+    });
+
+    let body_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let disp = format!("attachment; filename=\"teslamate-{id}.sql.gz\"");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/gzip")
+        .header(header::CONTENT_DISPOSITION, disp)
+        .body(Body::from_stream(body_stream))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn cloud_snapshot_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiRes<serde_json::Value> {
+    let st = connect_cloud(&state).await?;
+    st.delete_snapshot_by_id(&id)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn cloud_prune(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
+    let st = connect_cloud(&state).await?;
+    let (deleted_chunks, kept_chunks) = st
+        .prune_unreferenced_chunks()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(serde_json::json!({
+        "deleted_chunks": deleted_chunks,
+        "kept_chunks": kept_chunks
+    })))
 }

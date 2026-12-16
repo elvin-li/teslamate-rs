@@ -1,0 +1,1494 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sqlx::{Column, PgPool, Row, TypeInfo};
+use tokio::sync::Semaphore;
+
+use crate::error::Result;
+use crate::queries::get_global_settings;
+use crate::types::{LengthUnit, PreferredRange, PressureUnit, TemperatureUnit};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GrafanaVariableOption {
+    pub value: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GrafanaTemplateVar {
+    pub name: String,
+    pub label: Option<String>,
+    pub kind: String,
+    pub hide: i64,
+    pub multi: bool,
+    pub include_all: bool,
+    pub all_value: Option<String>,
+    pub current: Option<String>,
+    pub options: Vec<GrafanaVariableOption>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NormalizedTarget {
+    pub ref_id: String,
+    pub raw_sql: String,
+    pub format: Option<String>,
+    pub shared_panel_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NormalizedPanel {
+    pub id: i64,
+    pub panel_type: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub grid_pos: Value,
+    pub options: Value,
+    pub field_config: Value,
+    pub transformations: Vec<Value>,
+    pub datasource_shared: bool,
+    pub targets: Vec<NormalizedTarget>,
+    pub collapsed: bool,
+    pub parent_row_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NormalizedDashboard {
+    pub uid: String,
+    pub title: String,
+    pub folder: String,
+    pub tags: Vec<String>,
+    pub source: String,
+    pub time_from: String,
+    pub time_to: String,
+    pub templating: Vec<GrafanaTemplateVar>,
+    pub panels: Vec<NormalizedPanel>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ColumnDef {
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ColumnarDataFrame {
+    pub ref_id: String,
+    pub columns: Vec<ColumnDef>,
+    pub cols: Vec<Vec<Value>>,
+    pub row_count: usize,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PanelQueryResult {
+    pub panel_id: i64,
+    pub frames: Vec<ColumnarDataFrame>,
+    pub error: Option<String>,
+    pub shared_from_panel_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GrafanaQueryRequest {
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    #[serde(default)]
+    pub vars: HashMap<String, String>,
+    pub tz_offset_mins: Option<i32>,
+    pub panel_ids: Option<Vec<i64>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GrafanaQueryResponse {
+    pub uid: String,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub resolved_vars: HashMap<String, String>,
+    pub panels: HashMap<String, PanelQueryResult>,
+    pub elapsed_ms: u64,
+    pub cached: bool,
+}
+
+pub fn normalize_dashboard(raw: &Value, folder: &str, source: &str) -> std::result::Result<NormalizedDashboard, String> {
+    let uid = raw
+        .get("uid")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Grafana JSON missing 'uid'".to_owned())?
+        .to_owned();
+    let title = raw
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&uid)
+        .to_owned();
+    let tags = raw
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let time_from = raw
+        .pointer("/time/from")
+        .and_then(|v| v.as_str())
+        .unwrap_or("now-90d")
+        .to_owned();
+    let time_to = raw
+        .pointer("/time/to")
+        .and_then(|v| v.as_str())
+        .unwrap_or("now")
+        .to_owned();
+
+    let templating = raw
+        .pointer("/templating/list")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let name = item.get("name")?.as_str()?.to_owned();
+                    let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("custom").to_owned();
+                    let hide = item.get("hide").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let multi = item.get("multi").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let include_all = item.get("includeAll").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let all_value = item.get("allValue").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+                    let q_str = item.get("query").and_then(|q| q.as_str()).unwrap_or("");
+                    let mut options: Vec<GrafanaVariableOption> = item
+                        .get("options")
+                        .and_then(|v| v.as_array())
+                        .map(|opts| {
+                            opts.iter()
+                                .filter_map(|o| {
+                                    let val = o.get("value").and_then(val_to_var_string)?;
+                                    let txt = o.get("text").and_then(|v| v.as_str()).unwrap_or(&val).to_owned();
+                                    Some(GrafanaVariableOption { value: val, text: txt })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if options.is_empty() && kind == "custom" && !q_str.is_empty() {
+                        options = parse_custom_options(q_str);
+                    }
+                    let current = match kind.as_str() {
+                        "custom" => item
+                            .pointer("/current/value")
+                            .and_then(val_to_var_string)
+                            .or_else(|| {
+                                if include_all {
+                                    all_value.clone().or_else(|| Some("$__all".to_owned()))
+                                } else {
+                                    options.first().map(|o| o.value.clone())
+                                }
+                            }),
+                        "query" => item
+                            .pointer("/current/value")
+                            .and_then(val_to_var_string)
+                            .or_else(|| all_value.clone()),
+                        _ => item
+                            .pointer("/current/value")
+                            .and_then(val_to_var_string)
+                            .or_else(|| item.get("query").and_then(val_to_var_string)),
+                    };
+                    Some(GrafanaTemplateVar {
+                        name,
+                        label: item.get("label").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+                        kind,
+                        hide,
+                        multi,
+                        include_all,
+                        all_value,
+                        current,
+                        options,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out_panels = Vec::new();
+    if let Some(panels) = raw.get("panels").and_then(|v| v.as_array()) {
+        for p in panels {
+            let p_type = p.get("type").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let p_id = p.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let collapsed = p.get("collapsed").and_then(|v| v.as_bool()).unwrap_or(false);
+            out_panels.push(extract_panel(p, collapsed, None));
+            if p_type == "row"
+                && let Some(children) = p.get("panels").and_then(|v| v.as_array())
+            {
+                for c in children {
+                    out_panels.push(extract_panel(c, collapsed, Some(p_id)));
+                }
+            }
+        }
+    }
+
+    Ok(NormalizedDashboard {
+        uid,
+        title,
+        folder: folder.to_owned(),
+        tags,
+        source: source.to_owned(),
+        time_from,
+        time_to,
+        templating,
+        panels: out_panels,
+    })
+}
+
+fn parse_custom_options(query: &str) -> Vec<GrafanaVariableOption> {
+    query
+        .split(',')
+        .filter_map(|entry| {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some((left, right)) = trimmed.split_once(':') {
+                let text = left.trim().to_owned();
+                let value = right.trim().to_owned();
+                if !value.is_empty() {
+                    return Some(GrafanaVariableOption { value, text });
+                }
+            }
+            Some(GrafanaVariableOption {
+                value: trimmed.to_owned(),
+                text: trimmed.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn val_to_var_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr.iter().filter_map(val_to_var_string).collect();
+            if parts.is_empty() { None } else { Some(parts.join("|")) }
+        }
+        _ => None,
+    }
+}
+
+fn extract_panel(p: &Value, collapsed: bool, parent_row_id: Option<i64>) -> NormalizedPanel {
+    let id = p.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let panel_type = p.get("type").and_then(|v| v.as_str()).unwrap_or("unknown").to_owned();
+    let title = p.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let description = p.get("description").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+    let grid_pos = p.get("gridPos").cloned().unwrap_or_else(|| serde_json::json!({ "x": 0, "y": 0, "w": 24, "h": 8 }));
+    let options = p.get("options").cloned().unwrap_or(Value::Object(Map::new()));
+    let field_config = p.get("fieldConfig").cloned().unwrap_or(Value::Object(Map::new()));
+    let transformations = p
+        .get("transformations")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let ds_uid = p
+        .get("datasource")
+        .and_then(|d| d.as_str().or_else(|| d.get("uid").and_then(|u| u.as_str())))
+        .unwrap_or("");
+    let datasource_shared = ds_uid == "-- Dashboard --";
+    let targets = p
+        .get("targets")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(idx, t)| NormalizedTarget {
+                    ref_id: t
+                        .get("refId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(match idx {
+                            0 => "A",
+                            1 => "B",
+                            _ => "C",
+                        })
+                        .to_owned(),
+                    raw_sql: t.get("rawSql").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                    format: t.get("format").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                    shared_panel_id: t.get("panelId").and_then(|v| v.as_i64()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    NormalizedPanel {
+        id,
+        panel_type,
+        title,
+        description,
+        grid_pos,
+        options,
+        field_config,
+        transformations,
+        datasource_shared,
+        targets,
+        collapsed,
+        parent_row_id,
+    }
+}
+
+/// Verify SQL is strictly a single read-only SELECT/WITH statement (no DDL/DML/multi-statement).
+pub fn validate_read_only_sql(sql: &str) -> std::result::Result<(), String> {
+    let trimmed = strip_leading_sql_comments(sql).trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if !(upper.starts_with("SELECT")
+        || upper.starts_with("WITH")
+        || upper.starts_with("SHOW ")
+        || upper.starts_with("("))
+    {
+        return Err("only SELECT / WITH / SHOW queries are permitted".to_owned());
+    }
+    // Check for disallowed top-level semicolons before the very end
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_double && b == b'\'' {
+            if in_single && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            in_single = !in_single;
+        } else if !in_single && b == b'"' {
+            in_double = !in_double;
+        } else if !in_single && !in_double {
+            if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b';' {
+                let rest = trimmed[i + 1..].trim();
+                if !rest.is_empty() {
+                    return Err("multi-statement SQL is not allowed".to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn strip_leading_sql_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if s.starts_with("--") {
+            if let Some(nl) = s.find('\n') {
+                s = &s[nl + 1..];
+            } else {
+                return "";
+            }
+        } else if s.starts_with("/*") {
+            if let Some(end) = s.find("*/") {
+                s = &s[end + 2..];
+            } else {
+                return "";
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+fn quote_sql_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn sanitize_pg_interval(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('\'');
+    if trimmed.is_empty() {
+        return "'1 hour'".to_owned();
+    }
+    // Map Grafana shorthands ("5s", "1m", "15m", "1h", "1d", "7d") -> valid PG intervals
+    if let Some((num, unit)) = split_compact_interval(trimmed) {
+        return format!("'{num} {unit}'");
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-')
+    {
+        return format!("'{trimmed}'");
+    }
+    "'1 hour'".to_owned()
+}
+
+fn split_compact_interval(s: &str) -> Option<(u64, &'static str)> {
+    let s = s.trim();
+    if s.len() < 2 {
+        return None;
+    }
+    let (digits, suffix) = s.split_at(s.len() - 1);
+    let num: u64 = digits.parse().ok()?;
+    let unit = match suffix {
+        "s" => "seconds",
+        "m" => "minutes",
+        "h" => "hours",
+        "d" => "days",
+        "w" => "weeks",
+        _ => return None,
+    };
+    Some((num.max(1), unit))
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            if in_single && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            in_single = !in_single;
+        } else if !in_single {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_args(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            if in_single && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            in_single = !in_single;
+        } else if !in_single {
+            match b {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    out.push(inner[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out.push(inner[start..].trim());
+    out
+}
+
+pub fn auto_interval_for_span(from_ms: i64, to_ms: i64) -> String {
+    let secs = ((to_ms - from_ms) / 1000).max(60);
+    if secs <= 6 * 3600 {
+        "1 minute".to_owned()
+    } else if secs <= 48 * 3600 {
+        "5 minutes".to_owned()
+    } else if secs <= 14 * 86400 {
+        "30 minutes".to_owned()
+    } else if secs <= 90 * 86400 {
+        "2 hours".to_owned()
+    } else if secs <= 365 * 86400 {
+        "12 hours".to_owned()
+    } else {
+        "1 day".to_owned()
+    }
+}
+
+pub fn format_tz_offset(tz_mins: i32) -> String {
+    let clamped = tz_mins.clamp(-720, 840);
+    let sign = if clamped >= 0 { '+' } else { '-' };
+    let abs = clamped.abs();
+    format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
+}
+
+/// Compile Grafana macros and template variables into pure PostgreSQL SQL.
+pub fn compile_grafana_sql(
+    raw_sql: &str,
+    from_ms: i64,
+    to_ms: i64,
+    tz_mins: i32,
+    vars: &HashMap<String, String>,
+    trusted_raw_vars: &HashSet<String>,
+) -> String {
+    let from_iso = DateTime::<Utc>::from_timestamp_millis(from_ms)
+        .unwrap_or_else(Utc::now)
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let to_iso = DateTime::<Utc>::from_timestamp_millis(to_ms)
+        .unwrap_or_else(Utc::now)
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let from_sec = (from_ms / 1000).to_string();
+    let to_sec = (to_ms / 1000).to_string();
+    let from_ts_sql = format!("TIMESTAMPTZ '{from_iso}'");
+    let to_ts_sql = format!("TIMESTAMPTZ '{to_iso}'");
+    let interval_str = auto_interval_for_span(from_ms, to_ms);
+    let tz_str = format_tz_offset(tz_mins);
+
+    // Step 1: Substitute variables FIRST so macros like $__timeGroup(date, $interval) expand $interval cleanly
+    let mut s = raw_sql.to_owned();
+    s = s
+        .replace("${__from:date:seconds}", &from_sec)
+        .replace("${__to:date:seconds}", &to_sec)
+        .replace("${__from:date:iso}", &quote_sql_literal(&from_iso))
+        .replace("${__to:date:iso}", &quote_sql_literal(&to_iso))
+        .replace("$__interval", &interval_str)
+        .replace("$__timezone", &tz_str)
+        .replace("$__unixEpochFrom()", &from_sec)
+        .replace("$__unixEpochTo()", &to_sec)
+        .replace("$__timeFrom()", &quote_sql_literal(&from_iso))
+        .replace("$__timeTo()", &quote_sql_literal(&to_iso))
+        .replace("$__from", &from_ms.to_string())
+        .replace("$__to", &to_ms.to_string());
+
+    // Substitute user/template vars sorted longest-first so $min_distance matches before $min_dist
+    let mut var_keys: Vec<&String> = vars.keys().collect();
+    var_keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    for key in var_keys {
+        let raw_val = vars.get(key).map(String::as_str).unwrap_or("");
+        let safe_val = sanitize_var_value(key, raw_val, trusted_raw_vars.contains(key));
+        let bare_val = if key == "geofence" {
+            safe_val.replace('|', ",")
+        } else {
+            safe_val.clone()
+        };
+
+        // Braced variants
+        let braced_raw = format!("${{{key}:raw}}");
+        if s.contains(&braced_raw) {
+            if trusted_raw_vars.contains(key) {
+                s = s.replace(&braced_raw, raw_val);
+            } else {
+                s = s.replace(&braced_raw, &safe_val);
+            }
+        }
+        s = s
+            .replace(&format!("${{{key}:pipe}}"), &safe_val)
+            .replace(&format!("${{{key}:text}}"), &safe_val)
+            .replace(&format!("${{{key}:sqlstring}}"), &quote_sql_literal(raw_val))
+            .replace(&format!("${{{key}}}"), &bare_val)
+            .replace(&format!("[[{key}]]"), &bare_val);
+
+        // Bare $var replacement (boundary check: next char must not be [a-zA-Z0-9_])
+        let needle = format!("${key}");
+        s = replace_bare_var(&s, &needle, &bare_val);
+    }
+
+    // Step 2: Expand function-style Grafana macros with balanced parentheses
+    s = expand_macro(&s, "$__timeFilter", |args| {
+        let col = args.first().copied().unwrap_or("date");
+        format!("({col} >= {from_ts_sql} AND {col} <= {to_ts_sql})")
+    });
+    s = expand_macro(&s, "$__timeGroupAlias", |args| {
+        let col = args.first().copied().unwrap_or("date");
+        let iv = args.get(1).copied().unwrap_or("1h");
+        let pg_iv = sanitize_pg_interval(iv);
+        format!("date_bin({pg_iv}::interval, {col}, TIMESTAMPTZ '1970-01-01T00:00:00Z') AS time")
+    });
+    s = expand_macro(&s, "$__timeGroup", |args| {
+        let col = args.first().copied().unwrap_or("date");
+        let iv = args.get(1).copied().unwrap_or("1h");
+        let pg_iv = sanitize_pg_interval(iv);
+        format!("date_bin({pg_iv}::interval, {col}, TIMESTAMPTZ '1970-01-01T00:00:00Z')")
+    });
+    s = expand_macro(&s, "$__time", |args| {
+        let col = args.first().copied().unwrap_or("date");
+        format!("{col} AS time")
+    });
+
+    s.trim().trim_end_matches(';').to_owned()
+}
+
+fn sanitize_var_value(key: &str, raw: &str, is_trusted_raw: bool) -> String {
+    if is_trusted_raw {
+        return raw.to_owned();
+    }
+    let t = raw.trim();
+    match key {
+        "car_id" | "selected_car_id" | "drive_id" | "charging_process_id" => {
+            t.parse::<i64>().map(|n| n.to_string()).unwrap_or_else(|_| "1".to_owned())
+        }
+        "top_n" => t.parse::<i64>().map(|n| n.clamp(1, 500).to_string()).unwrap_or_else(|_| "20".to_owned()),
+        "min_duration" | "min_dist" | "min_distance" | "min_speed" | "bucket_width"
+        | "days_moving_average_percentiles" => {
+            t.parse::<f64>().map(|n| n.to_string()).unwrap_or_else(|_| "0".to_owned())
+        }
+        "cost" => {
+            if t.is_empty() {
+                String::new()
+            } else {
+                t.parse::<f64>().map(|n| n.to_string()).unwrap_or_default()
+            }
+        }
+        "length_unit" | "alternative_length_unit" | "distance_unit" => {
+            if t == "mi" { "mi".to_owned() } else { "km".to_owned() }
+        }
+        "temp_unit" => {
+            if t == "F" { "F".to_owned() } else { "C".to_owned() }
+        }
+        "pressure_unit" => {
+            if t == "psi" { "psi".to_owned() } else { "bar".to_owned() }
+        }
+        "preferred_range" => {
+            if t == "rated" { "rated".to_owned() } else { "ideal".to_owned() }
+        }
+        "efficiency" => {
+            if t == "by distance" { "by distance".to_owned() } else { "slope-adjusted".to_owned() }
+        }
+        "interval" => {
+            sanitize_pg_interval(t).trim_matches('\'').to_owned()
+        }
+        "geofence" | "period" => {
+            // Restrict to safe identifier/pipe tokens (e.g. "-1" or "1|2|3" or "month")
+            let filtered: String = t
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '|' | ','))
+                .collect();
+            if filtered.is_empty() { "-1".to_owned() } else { filtered }
+        }
+        "min_duration_min"
+        | "include_average_percentiles"
+        | "high_precision"
+        | "intervals_moving_average_percentiles"
+        | "duration" => t.parse::<i64>().map(|n| n.to_string()).unwrap_or_else(|_| "0".to_owned()),
+        "action_filter" | "charge_type" => {
+            // Grafana multi-select string variables belong inside `IN ($var)` or `ARRAY[$var]` -> `'A','B'`
+            if t.starts_with('\'') {
+                t.to_owned()
+            } else {
+                let joined = t
+                    .split([',', '|'])
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && *p != "$__all")
+                    .map(quote_sql_literal)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if joined.is_empty() {
+                    "''".to_owned()
+                } else {
+                    joined
+                }
+            }
+        }
+        _ => t.replace('\'', "''"),
+    }
+}
+
+fn replace_bare_var(input: &str, needle: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(needle) {
+        out.push_str(&rest[..pos]);
+        let after_idx = pos + needle.len();
+        let next_ch = rest[after_idx..].chars().next();
+        if next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            out.push_str(needle);
+        } else {
+            out.push_str(replacement);
+        }
+        rest = &rest[after_idx..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn expand_macro<F: Fn(&[&str]) -> String>(input: &str, name: &str, build: F) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        if input[i..].starts_with(name) {
+            let after_name = i + name.len();
+            let rest_trimmed = input[after_name..].trim_start();
+            let ws = input[after_name..].len() - rest_trimmed.len();
+            if rest_trimmed.starts_with('(') {
+                let open_idx = after_name + ws;
+                if let Some(close_idx) = find_matching_paren(input, open_idx) {
+                    let inner = &input[open_idx + 1..close_idx];
+                    let args = split_top_level_args(inner);
+                    out.push_str(&build(&args));
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Resolve dashboard defaults and execute templating query variables read-only against PG.
+pub async fn resolve_dashboard_vars(
+    pool: &PgPool,
+    raw_dash: &Value,
+    req: &GrafanaQueryRequest,
+    from_ms: i64,
+    to_ms: i64,
+) -> (HashMap<String, String>, HashSet<String>, Vec<GrafanaTemplateVar>) {
+    let settings = get_global_settings(pool).await.ok();
+    let tz_mins = req.tz_offset_mins.unwrap_or(0);
+
+    let mut vars = HashMap::new();
+    let mut trusted_raw = HashSet::new();
+
+    let (len_u, alt_len_u, temp_u, press_u, pref_range, base_url) = if let Some(s) = &settings {
+        let lu = match s.unit_of_length {
+            LengthUnit::Mi => ("mi", "ft"),
+            LengthUnit::Km => ("km", "m"),
+        };
+        let tu = match s.unit_of_temperature {
+            TemperatureUnit::Fahrenheit => "F",
+            TemperatureUnit::Celsius => "C",
+        };
+        let pu = match s.unit_of_pressure {
+            PressureUnit::Psi => "psi",
+            PressureUnit::Bar => "bar",
+        };
+        let pr = match s.preferred_range {
+            PreferredRange::Rated => "rated",
+            PreferredRange::Ideal => "ideal",
+        };
+        (lu.0, lu.1, tu, pu, pr, s.base_url.clone().unwrap_or_default())
+    } else {
+        ("km", "m", "C", "bar", "ideal", String::new())
+    };
+
+    vars.insert("length_unit".to_owned(), len_u.to_owned());
+    vars.insert("alternative_length_unit".to_owned(), alt_len_u.to_owned());
+    vars.insert("distance_unit".to_owned(), len_u.to_owned());
+    vars.insert("temp_unit".to_owned(), temp_u.to_owned());
+    vars.insert("pressure_unit".to_owned(), press_u.to_owned());
+    vars.insert("preferred_range".to_owned(), pref_range.to_owned());
+    vars.insert("base_url".to_owned(), base_url);
+    vars.insert("car_id".to_owned(), "1".to_owned());
+    vars.insert("selected_car_id".to_owned(), "1".to_owned());
+
+    // Apply car default dynamically if cars exist
+    if let Ok(Some((first_car_id,))) = sqlx::query_as::<_, (i16,)>(
+        "SELECT c.id FROM public.cars c LEFT JOIN public.car_settings cs ON cs.id = c.settings_id ORDER BY COALESCE(cs.enabled, true) DESC, c.id ASC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    {
+        vars.insert("car_id".to_owned(), first_car_id.to_string());
+        vars.insert("selected_car_id".to_owned(), first_car_id.to_string());
+    }
+
+    // Apply request overrides before resolving dependent query vars
+    let mut req_keys: HashSet<String> = HashSet::new();
+    for (k, v) in &req.vars {
+        vars.insert(k.clone(), v.clone());
+        req_keys.insert(k.clone());
+    }
+    if let Some(cid) = vars.get("car_id").cloned()
+        && !req_keys.contains("selected_car_id")
+    {
+        vars.insert("selected_car_id".to_owned(), cid);
+    }
+
+    let tlist = raw_dash
+        .pointer("/templating/list")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    struct PendingVar {
+        name: String,
+        label: Option<String>,
+        kind: String,
+        hide: i64,
+        multi: bool,
+        include_all: bool,
+        all_value: Option<String>,
+        q_sql: String,
+        cur_val: Option<String>,
+        options: Vec<GrafanaVariableOption>,
+    }
+
+    let mut parsed_items: Vec<PendingVar> = Vec::with_capacity(tlist.len());
+    for item in &tlist {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let kind = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("custom")
+            .to_owned();
+        let hide = item.get("hide").and_then(|v| v.as_i64()).unwrap_or(0);
+        let multi = item.get("multi").and_then(|v| v.as_bool()).unwrap_or(false);
+        let include_all = item.get("includeAll").and_then(|v| v.as_bool()).unwrap_or(false);
+        let all_value = item.get("allValue").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+        let q_sql = item
+            .get("query")
+            .and_then(|q| q.as_str().or_else(|| q.get("rawSql").and_then(|r| r.as_str())))
+            .unwrap_or("")
+            .to_owned();
+        let cur_val = item.pointer("/current/value").and_then(val_to_var_string);
+
+        let mut options: Vec<GrafanaVariableOption> = item
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|o| {
+                        let v = o.get("value").and_then(val_to_var_string)?;
+                        let t = o.get("text").and_then(|s| s.as_str()).unwrap_or(&v).to_owned();
+                        Some(GrafanaVariableOption { value: v, text: t })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if options.is_empty() && kind == "custom" && !q_sql.is_empty() {
+            options = parse_custom_options(&q_sql);
+        }
+
+        // Phase A: resolve non-query items first so dependent hidden query items see them
+        if kind != "query" {
+            let expand_all = |opts: &[GrafanaVariableOption], all_v: &Option<String>| -> Option<String> {
+                all_v.clone().or_else(|| {
+                    let joined: Vec<&str> = opts.iter().map(|o| o.value.as_str()).collect();
+                    if joined.is_empty() { None } else { Some(joined.join(",")) }
+                })
+            };
+
+            if vars.get(name).is_some_and(|v| v == "$__all")
+                && let Some(expanded) = expand_all(&options, &all_value)
+            {
+                vars.insert(name.to_owned(), expanded);
+            }
+
+            if !vars.contains_key(name) {
+                let resolved = match cur_val.as_deref() {
+                    Some("$__all") => expand_all(&options, &all_value),
+                    Some(v) if !v.is_empty() => Some(v.to_owned()),
+                    _ if (multi || include_all) && all_value.is_none() => {
+                        expand_all(&options, &all_value)
+                    }
+                    _ => all_value
+                        .clone()
+                        .or_else(|| options.first().map(|o| o.value.clone()))
+                        .or_else(|| (kind == "textbox").then(String::new))
+                        .or_else(|| (!q_sql.is_empty() && kind == "constant").then(|| q_sql.clone())),
+                };
+                if let Some(val) = resolved {
+                    vars.insert(name.to_owned(), val);
+                }
+            }
+        }
+
+        parsed_items.push(PendingVar {
+            name: name.to_owned(),
+            label: item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            kind,
+            hide,
+            multi,
+            include_all,
+            all_value,
+            q_sql,
+            cur_val,
+            options,
+        });
+    }
+
+    // Phase B: execute query variables in 2 passes (handles out-of-order dependent hidden queries
+    // such as database-info.json's pg_stat_statements_* referencing pg_stat_statements_enabled)
+    for pass in 0..2 {
+        for pv in &mut parsed_items {
+            if pv.kind != "query" || pv.q_sql.is_empty() {
+                continue;
+            }
+            if pass == 1 && !pv.options.is_empty() {
+                continue;
+            }
+            if validate_read_only_sql(&pv.q_sql).is_err() {
+                continue;
+            }
+            let compiled =
+                compile_grafana_sql(&pv.q_sql, from_ms, to_ms, tz_mins, &vars, &trusted_raw);
+            if validate_read_only_sql(&compiled).is_ok()
+                && let Ok(df) = execute_readonly_query(pool, "var", &compiled).await
+            {
+                let val_col_idx = df
+                    .columns
+                    .iter()
+                    .position(|c| c.name == "__value")
+                    .unwrap_or(0);
+                let text_col_idx = df
+                    .columns
+                    .iter()
+                    .position(|c| c.name == "__text")
+                    .unwrap_or(val_col_idx);
+                let mut fetched = Vec::new();
+                for r in 0..df.row_count {
+                    let v_str = json_val_to_plain_str(&df.cols[val_col_idx][r]);
+                    let t_str = json_val_to_plain_str(&df.cols[text_col_idx][r]);
+                    if !v_str.is_empty()
+                        || pv.name.starts_with("pg_stat_")
+                        || pv.name == "exclude_formatted_string"
+                    {
+                        fetched.push(GrafanaVariableOption {
+                            value: v_str,
+                            text: t_str,
+                        });
+                    }
+                }
+                if !fetched.is_empty() {
+                    pv.options = fetched;
+                }
+            }
+            if pv.hide == 2
+                && !req_keys.contains(&pv.name)
+                && pv.name != "car_id"
+                && pv.name != "selected_car_id"
+                && let Some(first) = pv.options.first()
+            {
+                vars.insert(pv.name.clone(), first.value.clone());
+                trusted_raw.insert(pv.name.clone());
+            }
+        }
+    }
+
+    let mut resolved_list = Vec::with_capacity(parsed_items.len());
+    for pv in parsed_items {
+        if pv.kind == "query" {
+            let expand_all = |opts: &[GrafanaVariableOption], all_v: &Option<String>| -> Option<String> {
+                all_v.clone().or_else(|| {
+                    let joined: Vec<&str> = opts.iter().map(|o| o.value.as_str()).collect();
+                    if joined.is_empty() { None } else { Some(joined.join(",")) }
+                })
+            };
+
+            if vars.get(&pv.name).is_some_and(|v| v == "$__all")
+                && let Some(expanded) = expand_all(&pv.options, &pv.all_value)
+            {
+                vars.insert(pv.name.clone(), expanded);
+            }
+
+            if !vars.contains_key(&pv.name) {
+                let def = match pv.cur_val.as_deref() {
+                    Some("$__all") => expand_all(&pv.options, &pv.all_value),
+                    Some(v) if !v.is_empty() => Some(v.to_owned()),
+                    _ => pv
+                        .all_value
+                        .clone()
+                        .or_else(|| pv.options.first().map(|o| o.value.clone())),
+                };
+                if let Some(d) = def {
+                    vars.insert(pv.name.clone(), d);
+                }
+            }
+        }
+
+        resolved_list.push(GrafanaTemplateVar {
+            name: pv.name.clone(),
+            label: pv.label,
+            kind: pv.kind,
+            hide: pv.hide,
+            multi: pv.multi,
+            include_all: pv.include_all,
+            all_value: pv.all_value,
+            current: vars.get(&pv.name).cloned(),
+            options: pv.options,
+        });
+    }
+
+    // Fallback defaults ONLY for variables still unresolved after templating.list
+    for (k, v) in [
+        ("geofence", "-1"),
+        ("min_duration", "0"),
+        ("min_duration_min", "0"),
+        ("min_dist", "0"),
+        ("min_distance", "0"),
+        ("min_speed", "0"),
+        ("text_filter", ""),
+        ("location", ""),
+        ("cost", ""),
+        ("efficiency", "slope-adjusted"),
+        ("interval", "1 hour"),
+        ("period", "month"),
+        ("top_n", "20"),
+        ("bucket_width", "7200"),
+        ("days_moving_average_percentiles", "30"),
+        ("include_average_percentiles", "1"),
+        ("action_filter", ""),
+        ("aux", ""),
+        ("show_cities", "true"),
+        ("country_code", ""),
+        ("city", ""),
+        ("region", ""),
+        ("address", ""),
+    ] {
+        vars.entry(k.to_owned()).or_insert_with(|| v.to_owned());
+    }
+
+    (vars, trusted_raw, resolved_list)
+}
+
+fn json_val_to_plain_str(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Execute a single read-only SQL statement inside `BEGIN TRANSACTION READ ONLY` and build a Columnar DataFrame.
+pub async fn execute_readonly_query(
+    pool: &PgPool,
+    ref_id: &str,
+    sql: &str,
+) -> std::result::Result<ColumnarDataFrame, String> {
+    let t0 = Instant::now();
+    validate_read_only_sql(sql)?;
+    if sql.trim().is_empty() {
+        return Ok(ColumnarDataFrame {
+            ref_id: ref_id.to_owned(),
+            columns: Vec::new(),
+            cols: Vec::new(),
+            row_count: 0,
+            elapsed_ms: 0,
+            error: None,
+        });
+    }
+
+    let mut conn = pool.acquire().await.map_err(|e| format!("pool error: {e}"))?;
+    sqlx::query("BEGIN TRANSACTION READ ONLY")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| format!("tx begin error: {e}"))?;
+    let _ = sqlx::query("SET LOCAL statement_timeout = '8000ms'")
+        .execute(&mut *conn)
+        .await;
+
+    let rows_res = sqlx::query(sql).fetch_all(&mut *conn).await;
+    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+
+    let rows = match rows_res {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(format!("{e}"));
+        }
+    };
+
+    let row_count = rows.len();
+    let Some(first) = rows.first() else {
+        return Ok(ColumnarDataFrame {
+            ref_id: ref_id.to_owned(),
+            columns: Vec::new(),
+            cols: Vec::new(),
+            row_count: 0,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            error: None,
+        });
+    };
+
+    let col_defs: Vec<ColumnDef> = first
+        .columns()
+        .iter()
+        .map(|col| {
+            let tname = col.type_info().name();
+            let kind = match tname {
+                "TIMESTAMPTZ" | "TIMESTAMP" => "time",
+                "INT2" | "INT4" | "INT8" | "FLOAT4" | "FLOAT8" | "NUMERIC" => "number",
+                "BOOL" => "boolean",
+                _ => "string",
+            };
+            ColumnDef {
+                name: col.name().to_owned(),
+                kind: kind.to_owned(),
+            }
+        })
+        .collect();
+
+    let n_cols = col_defs.len();
+    let mut cols: Vec<Vec<Value>> = (0..n_cols).map(|_| Vec::with_capacity(row_count)).collect();
+
+    for row in &rows {
+        for (c_idx, col) in row.columns().iter().enumerate() {
+            let tname = col.type_info().name();
+            let val = decode_pg_cell(row, c_idx, tname);
+            cols[c_idx].push(val);
+        }
+    }
+
+    Ok(ColumnarDataFrame {
+        ref_id: ref_id.to_owned(),
+        columns: col_defs,
+        cols,
+        row_count,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        error: None,
+    })
+}
+
+fn decode_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, type_name: &str) -> Value {
+    match type_name {
+        "BOOL" => match row.try_get::<Option<bool>, _>(idx) {
+            Ok(Some(b)) => Value::Bool(b),
+            _ => Value::Null,
+        },
+        "INT2" => match row.try_get::<Option<i16>, _>(idx) {
+            Ok(Some(v)) => Value::from(v),
+            _ => Value::Null,
+        },
+        "INT4" => match row.try_get::<Option<i32>, _>(idx) {
+            Ok(Some(v)) => Value::from(v),
+            _ => Value::Null,
+        },
+        "INT8" => match row.try_get::<Option<i64>, _>(idx) {
+            Ok(Some(v)) => Value::from(v),
+            _ => Value::Null,
+        },
+        "FLOAT4" => match row.try_get::<Option<f32>, _>(idx) {
+            Ok(Some(v)) => serde_json::Number::from_f64(v as f64)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        },
+        "FLOAT8" => match row.try_get::<Option<f64>, _>(idx) {
+            Ok(Some(v)) => serde_json::Number::from_f64(v)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        },
+        "NUMERIC" => match row.try_get::<Option<Decimal>, _>(idx) {
+            Ok(Some(d)) => d
+                .to_f64()
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .unwrap_or_else(|| Value::String(d.to_string())),
+            _ => Value::Null,
+        },
+        "TIMESTAMPTZ" => match row.try_get::<Option<DateTime<Utc>>, _>(idx) {
+            Ok(Some(dt)) => Value::from(dt.timestamp_millis()),
+            _ => Value::Null,
+        },
+        "TIMESTAMP" => match row.try_get::<Option<NaiveDateTime>, _>(idx) {
+            Ok(Some(ndt)) => Value::from(ndt.and_utc().timestamp_millis()),
+            _ => Value::Null,
+        },
+        "DATE" => match row.try_get::<Option<NaiveDate>, _>(idx) {
+            Ok(Some(d)) => Value::String(d.to_string()),
+            _ => Value::Null,
+        },
+        "JSON" | "JSONB" => match row.try_get::<Option<Value>, _>(idx) {
+            Ok(Some(v)) => v,
+            _ => Value::Null,
+        },
+        _ => {
+            if let Ok(opt) = row.try_get::<Option<String>, _>(idx) {
+                return opt.map(Value::String).unwrap_or(Value::Null);
+            }
+            if let Ok(opt) = row.try_get::<Option<i64>, _>(idx) {
+                return opt.map(Value::from).unwrap_or(Value::Null);
+            }
+            if let Ok(opt) = row.try_get::<Option<f64>, _>(idx) {
+                return opt
+                    .and_then(serde_json::Number::from_f64)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null);
+            }
+            Value::Null
+        }
+    }
+}
+
+/// Resolve Grafana relative time strings (`now-90d`, `now-7d`, `now`) to UTC epoch millis.
+pub fn resolve_time_bounds(req: &GrafanaQueryRequest, default_from: &str) -> (i64, i64) {
+    let now_ms = Utc::now().timestamp_millis();
+    let to_ms = req.to_ms.unwrap_or(now_ms);
+    let from_ms = req.from_ms.unwrap_or_else(|| parse_relative_time(default_from, to_ms));
+    (from_ms, to_ms)
+}
+
+fn parse_relative_time(expr: &str, now_ms: i64) -> i64 {
+    let e = expr.trim();
+    if let Some(suffix) = e.strip_prefix("now-") {
+        if let Some((n, unit)) = split_compact_interval(suffix) {
+            let secs = match unit {
+                "seconds" => n as i64,
+                "minutes" => n as i64 * 60,
+                "hours" => n as i64 * 3600,
+                "days" => n as i64 * 86400,
+                "weeks" => n as i64 * 7 * 86400,
+                _ => 90 * 86400,
+            };
+            return now_ms - secs * 1000;
+        }
+        if let Some(ys) = suffix.strip_suffix('y')
+            && let Ok(n) = ys.parse::<i64>()
+        {
+            return now_ms - n * 365 * 86400 * 1000;
+        }
+    }
+    now_ms - 90 * 86400 * 1000
+}
+
+/// Execute all requested panels of a Grafana dashboard with bounded concurrency and shared-panel dedup.
+pub async fn query_grafana_dashboard(
+    pool: &PgPool,
+    raw_dash: &Value,
+    uid: &str,
+    req: &GrafanaQueryRequest,
+) -> Result<GrafanaQueryResponse> {
+    let t0 = Instant::now();
+    let norm = normalize_dashboard(raw_dash, "", "builtin").map_err(crate::error::DbError::Config)?;
+    let (from_ms, to_ms) = resolve_time_bounds(req, &norm.time_from);
+    let (vars, trusted_raw, _) = resolve_dashboard_vars(pool, raw_dash, req, from_ms, to_ms).await;
+    let tz_mins = req.tz_offset_mins.unwrap_or(0);
+
+    let filter_set: Option<HashSet<i64>> = req
+        .panel_ids
+        .as_ref()
+        .map(|ids| ids.iter().copied().collect());
+
+    // First execute any non-shared panel referenced by another panel (or requested directly)
+    let mut source_panel_ids: HashSet<i64> = HashSet::new();
+    for p in &norm.panels {
+        if let Some(fs) = &filter_set
+            && !fs.contains(&p.id)
+        {
+            continue;
+        }
+        if p.datasource_shared {
+            if let Some(pid) = p.targets.first().and_then(|t| t.shared_panel_id) {
+                source_panel_ids.insert(pid);
+            }
+        } else if !p.targets.is_empty() {
+            source_panel_ids.insert(p.id);
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(3));
+    let mut handles = Vec::new();
+    for p in norm.panels.clone() {
+        if !source_panel_ids.contains(&p.id) || p.datasource_shared {
+            continue;
+        }
+        let pool_c = pool.clone();
+        let sem_c = Arc::clone(&sem);
+        let vars_c = vars.clone();
+        let trusted_c = trusted_raw.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire_owned().await.ok();
+            let mut frames = Vec::new();
+            let mut panel_err: Option<String> = None;
+            for t in &p.targets {
+                let compiled =
+                    compile_grafana_sql(&t.raw_sql, from_ms, to_ms, tz_mins, &vars_c, &trusted_c);
+                match execute_readonly_query(&pool_c, &t.ref_id, &compiled).await {
+                    Ok(df) => frames.push(df),
+                    Err(e) => {
+                        panel_err = Some(e.clone());
+                        frames.push(ColumnarDataFrame {
+                            ref_id: t.ref_id.clone(),
+                            columns: Vec::new(),
+                            cols: Vec::new(),
+                            row_count: 0,
+                            elapsed_ms: 0,
+                            error: Some(e),
+                        });
+                    }
+                }
+            }
+            (
+                p.id,
+                PanelQueryResult {
+                    panel_id: p.id,
+                    frames,
+                    error: panel_err,
+                    shared_from_panel_id: None,
+                },
+            )
+        }));
+    }
+
+    let mut computed: HashMap<i64, PanelQueryResult> = HashMap::new();
+    for h in handles {
+        if let Ok((pid, res)) = h.await {
+            computed.insert(pid, res);
+        }
+    }
+
+    let mut out_panels: HashMap<String, PanelQueryResult> = HashMap::new();
+    for p in &norm.panels {
+        if let Some(fs) = &filter_set
+            && !fs.contains(&p.id)
+        {
+            continue;
+        }
+        if p.datasource_shared {
+            if let Some(src_id) = p.targets.first().and_then(|t| t.shared_panel_id)
+                && let Some(src_res) = computed.get(&src_id)
+            {
+                let mut cloned = src_res.clone();
+                cloned.panel_id = p.id;
+                cloned.shared_from_panel_id = Some(src_id);
+                out_panels.insert(p.id.to_string(), cloned);
+            }
+        } else if let Some(res) = computed.remove(&p.id) {
+            out_panels.insert(p.id.to_string(), res);
+        }
+    }
+
+    Ok(GrafanaQueryResponse {
+        uid: uid.to_owned(),
+        from_ms,
+        to_ms,
+        resolved_vars: vars,
+        panels: out_panels,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        cached: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_all_grafana_macros_and_blocks_writes() {
+        let mut vars = HashMap::new();
+        vars.insert("car_id".to_owned(), "2".to_owned());
+        vars.insert("preferred_range".to_owned(), "ideal".to_owned());
+        vars.insert("length_unit".to_owned(), "km".to_owned());
+        vars.insert("geofence".to_owned(), "-1".to_owned());
+        vars.insert("interval".to_owned(), "5m".to_owned());
+
+        let sql = "SELECT $__timeGroupAlias(date, $interval, NULL), avg(${preferred_range}_battery_range_km) FROM positions WHERE car_id = $car_id AND $__timeFilter(COALESCE(date, NOW())) AND ('$geofence' = '-1')";
+        let out = compile_grafana_sql(
+            sql,
+            1_700_000_000_000,
+            1_700_086_400_000,
+            480,
+            &vars,
+            &HashSet::new(),
+        );
+
+        assert!(out.contains("date_bin('5 minutes'::interval, date, TIMESTAMPTZ '1970-01-01T00:00:00Z') AS time"));
+        assert!(out.contains("avg(ideal_battery_range_km)"));
+        assert!(out.contains("WHERE car_id = 2"));
+        assert!(out.contains("COALESCE(date, NOW()) >="));
+        assert!(validate_read_only_sql(&out).is_ok());
+
+        assert!(validate_read_only_sql("SHOW timezone").is_ok());
+        assert!(validate_read_only_sql("SHOW timezone; DROP TABLE cars").is_err());
+        assert!(validate_read_only_sql("DELETE FROM cars").is_err());
+        assert!(validate_read_only_sql("SELECT 1; DROP TABLE cars").is_err());
+    }
+
+    #[test]
+    fn sanitizes_malicious_var_values() {
+        assert_eq!(sanitize_var_value("car_id", "1; DROP TABLE cars", false), "1");
+        assert_eq!(sanitize_var_value("preferred_range", "ideal; --", false), "ideal");
+        assert_eq!(sanitize_var_value("length_unit", "invalid", false), "km");
+        assert_eq!(sanitize_var_value("cost", "", false), "");
+        assert_eq!(sanitize_var_value("cost", "12.5", false), "12.5");
+        assert_eq!(sanitize_var_value("action_filter", "AC, DC", false), "'AC','DC'");
+        assert_eq!(sanitize_var_value("action_filter", "", false), "''");
+        assert_eq!(sanitize_var_value("min_duration_min", "bad", false), "0");
+    }
+
+    #[test]
+    fn parses_custom_options_and_normalizes_query_vars() {
+        let opts = parse_custom_options("no : 0, yes : 1");
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0].text, "no");
+        assert_eq!(opts[0].value, "0");
+        assert_eq!(opts[1].text, "yes");
+        assert_eq!(opts[1].value, "1");
+
+        let plain = parse_custom_options("day,week,month");
+        assert_eq!(plain.len(), 3);
+        assert_eq!(plain[2].value, "month");
+
+        let raw = serde_json::json!({
+            "uid": "t1",
+            "title": "Test",
+            "templating": {
+                "list": [
+                    {
+                        "name": "period",
+                        "type": "custom",
+                        "query": "day,week,month",
+                        "current": {"value": "month"}
+                    },
+                    {
+                        "name": "charge_type",
+                        "type": "custom",
+                        "multi": true,
+                        "includeAll": true,
+                        "query": "AC, DC"
+                    },
+                    {
+                        "name": "speed_unit",
+                        "type": "query",
+                        "hide": 2,
+                        "query": "SELECT 'km/h'"
+                    }
+                ]
+            },
+            "panels": [
+                {
+                    "id": 1,
+                    "type": "stat",
+                    "targets": [{"refId": "A", "rawSql": "SELECT $__timeFrom(), $__timeTo()"}]
+                }
+            ]
+        });
+
+        let norm = normalize_dashboard(&raw, "", "builtin").unwrap();
+        assert_eq!(norm.templating[0].options.len(), 3);
+        assert_eq!(norm.templating[0].current.as_deref(), Some("month"));
+        assert_eq!(norm.templating[1].current.as_deref(), Some("$__all"));
+        assert_eq!(norm.templating[2].current, None);
+
+        let compiled = compile_grafana_sql(
+            &norm.panels[0].targets[0].raw_sql,
+            1_700_000_000_000,
+            1_700_086_400_000,
+            0,
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        assert!(compiled.starts_with("SELECT '2023-"));
+        assert!(!compiled.contains("TIMESTAMPTZ"));
+    }
+}
