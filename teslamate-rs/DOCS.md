@@ -1,6 +1,6 @@
 # TeslaMate-RS Home Assistant Add-on
 
-Ultra-lean single-binary Rust implementation of TeslaMate (`~7.6 MB` binary, `~9–16 MB` physical footprint) with built-in Web Dashboard (Ingress), optional **embedded ultra-lean PostgreSQL 17**, full Ecto schema compatibility (`public.schema_migrations`), Cloak `AES.GCM.V1` token decryption, automated backup & FastCDC incremental cloud backup, and historical drive/charge merge tools.
+Ultra-lean single-binary Rust implementation of TeslaMate (`~7.6 MB` binary, `~12.5 MB` steady / `16.1 MB` peak physical footprint) with compile-time Brotli-11 embedded Web Cockpit (`~428 KB`), optional **embedded ultra-lean PostgreSQL 17**, full Ecto schema compatibility (`public.schema_migrations`), Cloak `AES.GCM.V1` token decryption, automated backup & FastCDC incremental cloud backup, and historical drive/charge merge tools.
 
 ## Database Modes (`database_mode`)
 
@@ -16,7 +16,25 @@ Ultra-lean single-binary Rust implementation of TeslaMate (`~7.6 MB` binary, `~9
 
 ## Features Included
 
-- **Built-in 24 Official Dashboards + Ingress Cockpit**: Live WebSocket telemetry, interactive Leaflet Canvas maps (`GCJ-02` switch), `uPlot`/`ECharts` synced 1-year drive replay (`127 ms` query engine across 4M+ points), bilingual **简体中文 / English**, **6 Light/Dark palettes**, and high-density mobile layout.
-- **Automated PostgreSQL Backups (`/backup/teslamate-rs`)**: On-demand & optional scheduled `pg_dump` gzip backups, retention pruning, Gzip CRC/schema verification, plus **FastCDC encrypted incremental cloud backup** (Google Cloud Storage / Google Drive / S3 / WebDAV) in **Settings → Advanced**.
-- **Historical Data Merge & Cleanup**: Merge split drives or charging sessions with continuous energy curves, clean orphan shells, and consolidate duplicate car IDs.
+- **Built-in 24 Official Dashboards + Ingress Cockpit**: Live WebSocket telemetry, interactive Leaflet 1.9 Canvas maps (`GCJ-02` switch), ECharts 6 synced 1-year drive replay (`127 ms` query engine across 4.4M+ points), bilingual **简体中文 / English**, **5 curated Light/Dark themes** (Classic Blue, Graphite, Ocean, Forest, Sunset), and zero-overflow mobile layout.
+- **Automated PostgreSQL Backups (`/backup/teslamate-rs`)**: On-demand & optional scheduled `pg_dump` gzip backups (`backup_schedule_hours: 0` disables auto-schedule by default), retention pruning, Gzip CRC verification, plus **FastCDC encrypted incremental cloud backup** (Google Cloud Storage / Google Drive / S3 / WebDAV) in **Settings → Advanced**.
+- **Historical Data Merge & Cleanup**: Merge split drives or charging sessions with continuous energy curves, clean micro-drive fragments, and consolidate duplicate car IDs.
 - **Home Assistant MQTT Auto-Discovery**: Auto-discovers Supervisor's Mosquitto broker (`services: [mqtt:want]`) and publishes 60+ TeslaMate MQTT sensors & discovery configs.
+
+## Add-on Configuration Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `database_mode` | `embedded` | `embedded` (built-in low-RAM PG17) or `external` (existing DB) |
+| `postgres_shared_buffers_mb` | `32` | Shared buffers for `embedded` PG17 (`16–512` MB) |
+| `database_host` / `database_port` | `core-postgres` / `5432` | External PostgreSQL host and port |
+| `database_name` / `database_user` / `database_pass` | `teslamate` / `teslamate` / `""` | Database name, role, and password (auto-generated if blank in `embedded`) |
+| `database_ssl` | `false` | External DB TLS mode (`false` or `noverify`) |
+| `encryption_key` | `""` | Vault encryption key (`AES.GCM.V1`; keep original key when migrating) |
+| `mqtt_enabled` | `true` | Enable MQTT telemetry publishing |
+| `mqtt_host` / `mqtt_port` / `mqtt_username` / `mqtt_password` / `mqtt_namespace` | auto / `1883` / `""` | Auto-discovered from Supervisor `mqtt` service when `mqtt_host` is blank |
+| `mqtt_home_assistant_discovery` / `mqtt_home_assistant_discovery_prefix` | `true` / `homeassistant` | Publish Home Assistant MQTT Discovery entities |
+| `backup_schedule_hours` | `0` | Periodic local backup interval in hours (`0` disables auto-schedule) |
+| `backup_retention_count` | `14` | Maximum local `.sql.gz` backups kept (`0` keeps all) |
+| `disable_terrain` | `false` | Disable SRTM elevation lookups |
+| `tz` | `Asia/Shanghai` | Container timezone |
