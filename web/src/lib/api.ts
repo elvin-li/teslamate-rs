@@ -516,6 +516,40 @@ export const api = {
   patchChargeCost: (chargeId: number, body: { cost?: number; cost_per_kwh?: number }) =>
     req<{ cost: number }>(`/api/charges/${chargeId}`, { method: 'PATCH', body: JSON.stringify(body) }),
   batteryHealth: (carId: number) => req<BatteryHealthReport>(`/api/battery-health?car_id=${carId}`),
+  homeSummary: (carId: number) =>
+    req<{
+      incomplete: IncompleteResponse;
+      kpi_30d: {
+        drive_count: number;
+        total_distance: number;
+        total_duration_min: number;
+        total_consumption_kwh: number;
+        total_added_kwh: number;
+        total_cost: number;
+      };
+      recent_drives: {
+        drive_id: number;
+        start_date: string;
+        start_date_ts: number;
+        duration_min: number | null;
+        distance: number;
+        consumption_kwh: number | null;
+        start_address: string | null;
+        end_address: string | null;
+      }[];
+      recent_charges: {
+        id: number;
+        start_date: string;
+        duration_min: number | null;
+        charge_energy_added: number | null;
+        cost: number | null;
+        start_battery_level: number | null;
+        end_battery_level: number | null;
+        location: string | null;
+        charger_type: string;
+      }[];
+      battery: BatteryHealthReport;
+    }>(`/api/home-summary?car_id=${carId}`),
   createGeofence: (g: Omit<Geofence, 'id'>) =>
     req<Geofence>('/api/geofences', { method: 'POST', body: JSON.stringify(g) }),
   updateGeofence: (id: number, g: Omit<Geofence, 'id'>) =>

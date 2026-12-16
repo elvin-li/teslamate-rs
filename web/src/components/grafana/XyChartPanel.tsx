@@ -6,7 +6,7 @@ import {
   resolveFieldConfig,
 } from '../../lib/grafanaTransforms';
 import { t, translateGrafanaLabel } from '../../lib/i18n';
-import { EChart } from '../EChart';
+import { LazyEChart } from '../LazyEChart';
 import {
   GrafanaPanelBaseContext,
   interpolateRdYlGr,
@@ -403,7 +403,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         onToggleInfo={onToggleInfo}
       />
       {chartOption ? (
-        <EChart height={chartHeight} option={chartOption} />
+        <LazyEChart height={chartHeight} option={chartOption} />
       ) : (
         <div class="is-size-7 has-text-grey has-text-centered py-5">{t(lang, 'common.no_data')}</div>
       )}

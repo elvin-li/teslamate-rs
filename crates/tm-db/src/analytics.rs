@@ -1953,6 +1953,240 @@ pub struct IncompleteItem {
     pub count: i64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HomeIncomplete {
+    pub drives: Vec<IncompleteItem>,
+    pub charges: Vec<IncompleteItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HomeRecentDrive {
+    pub drive_id: i32,
+    pub start_date: NaiveDateTime,
+    pub start_date_ts: i64,
+    pub duration_min: Option<i16>,
+    pub distance: f64,
+    pub consumption_kwh: Option<f64>,
+    pub start_address: Option<String>,
+    pub end_address: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct HomeRecentCharge {
+    pub id: i32,
+    pub start_date: NaiveDateTime,
+    pub duration_min: Option<i16>,
+    pub charge_energy_added: Option<f64>,
+    pub cost: Option<f64>,
+    pub start_battery_level: Option<i16>,
+    pub end_battery_level: Option<i16>,
+    pub location: Option<String>,
+    pub charger_type: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HomeKpi30d {
+    pub drive_count: i64,
+    pub total_distance: f64,
+    pub total_duration_min: i64,
+    pub total_consumption_kwh: f64,
+    pub total_added_kwh: f64,
+    pub total_cost: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HomeSummaryResponse {
+    pub incomplete: HomeIncomplete,
+    pub kpi_30d: HomeKpi30d,
+    pub recent_drives: Vec<HomeRecentDrive>,
+    pub recent_charges: Vec<HomeRecentCharge>,
+    pub battery: BatteryHealthReport,
+}
+
+pub async fn get_home_summary(
+    pool: &PgPool,
+    car_id: i16,
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+    length_unit: LengthUnit,
+    preferred_range: PreferredRange,
+) -> Result<HomeSummaryResponse> {
+    #[derive(sqlx::FromRow)]
+    struct DriveAgg {
+        drive_count: i64,
+        total_distance: f64,
+        total_duration_min: i64,
+        total_consumption_kwh: f64,
+    }
+    #[derive(sqlx::FromRow)]
+    struct ChargeAgg {
+        total_added_kwh: f64,
+        total_cost: f64,
+    }
+    #[derive(sqlx::FromRow)]
+    struct RecentDriveRow {
+        drive_id: i32,
+        start_date: NaiveDateTime,
+        duration_min: Option<i16>,
+        distance: f64,
+        consumption_kwh: Option<f64>,
+        start_address: Option<String>,
+        end_address: Option<String>,
+    }
+
+    let drive_agg_fut = async {
+        sqlx::query_as::<_, DriveAgg>(
+            "SELECT
+                count(*)::bigint AS drive_count,
+                COALESCE(sum(public.convert_km(d.distance::numeric, $4::unit_of_length::text))::float8, 0.0) AS total_distance,
+                COALESCE(sum(d.duration_min)::bigint, 0) AS total_duration_min,
+                COALESCE(sum(
+                    (CASE $5::preferred_range
+                        WHEN 'ideal' THEN d.start_ideal_range_km - d.end_ideal_range_km
+                        WHEN 'rated' THEN d.start_rated_range_km - d.end_rated_range_km
+                     END) * c.efficiency
+                )::float8, 0.0) AS total_consumption_kwh
+             FROM public.drives d
+             JOIN public.cars c ON c.id = d.car_id
+             WHERE d.car_id = $1 AND d.start_date BETWEEN $2 AND $3 AND d.end_date IS NOT NULL AND d.distance IS NOT NULL",
+        )
+        .bind(car_id)
+        .bind(from)
+        .bind(to)
+        .bind(length_unit)
+        .bind(preferred_range)
+        .fetch_one(pool)
+        .await
+        .map_err(DbError::from)
+    };
+
+    let charge_agg_fut = async {
+        sqlx::query_as::<_, ChargeAgg>(
+            "SELECT
+                COALESCE(sum(cp.charge_energy_added)::float8, 0.0) AS total_added_kwh,
+                COALESCE(sum(cp.cost)::float8, 0.0) AS total_cost
+             FROM public.charging_processes cp
+             WHERE cp.car_id = $1 AND cp.start_date BETWEEN $2 AND $3",
+        )
+        .bind(car_id)
+        .bind(from)
+        .bind(to)
+        .fetch_one(pool)
+        .await
+        .map_err(DbError::from)
+    };
+
+    let recent_drives_fut = async {
+        sqlx::query_as::<_, RecentDriveRow>(
+            "SELECT
+                d.id AS drive_id,
+                d.start_date,
+                d.duration_min,
+                COALESCE(public.convert_km(d.distance::numeric, $4::unit_of_length::text)::float8, 0.0) AS distance,
+                ((CASE $5::preferred_range
+                    WHEN 'ideal' THEN d.start_ideal_range_km - d.end_ideal_range_km
+                    WHEN 'rated' THEN d.start_rated_range_km - d.end_rated_range_km
+                  END) * c.efficiency)::float8 AS consumption_kwh,
+                COALESCE(sg.name, CONCAT_WS(', ', COALESCE(sa.name, nullif(CONCAT_WS(' ', sa.road, sa.house_number), '')), COALESCE(sa.city, sa.neighbourhood))) AS start_address,
+                COALESCE(eg.name, CONCAT_WS(', ', COALESCE(ea.name, nullif(CONCAT_WS(' ', ea.road, ea.house_number), '')), COALESCE(ea.city, ea.neighbourhood))) AS end_address
+             FROM public.drives d
+             JOIN public.cars c ON c.id = d.car_id
+             LEFT JOIN public.addresses sa ON d.start_address_id = sa.id
+             LEFT JOIN public.addresses ea ON d.end_address_id = ea.id
+             LEFT JOIN public.geofences sg ON d.start_geofence_id = sg.id
+             LEFT JOIN public.geofences eg ON d.end_geofence_id = eg.id
+             WHERE d.car_id = $1 AND d.start_date BETWEEN $2 AND $3 AND d.end_date IS NOT NULL AND d.distance IS NOT NULL
+             ORDER BY d.start_date DESC
+             LIMIT 5",
+        )
+        .bind(car_id)
+        .bind(from)
+        .bind(to)
+        .bind(length_unit)
+        .bind(preferred_range)
+        .fetch_all(pool)
+        .await
+        .map_err(DbError::from)
+    };
+
+    let recent_charges_fut = async {
+        sqlx::query_as::<_, HomeRecentCharge>(
+            "SELECT
+                cp.id,
+                cp.start_date,
+                cp.duration_min,
+                cp.charge_energy_added::float8 AS charge_energy_added,
+                cp.cost::float8 AS cost,
+                cp.start_battery_level,
+                cp.end_battery_level,
+                COALESCE(g.name, CONCAT_WS(', ', COALESCE(a.name, nullif(CONCAT_WS(' ', a.road, a.house_number), '')), COALESCE(a.city, a.neighbourhood))) AS location,
+                COALESCE((
+                    SELECT CASE WHEN bool_or(c.fast_charger_present) THEN
+                        CASE WHEN mode() WITHIN GROUP (ORDER BY c.fast_charger_brand) = 'Tesla'
+                             THEN 'Supercharger' ELSE 'DC' END
+                        ELSE 'AC' END
+                    FROM public.charges c WHERE c.charging_process_id = cp.id
+                ), 'AC') AS charger_type
+             FROM public.charging_processes cp
+             LEFT JOIN public.geofences g ON g.id = cp.geofence_id
+             LEFT JOIN public.addresses a ON a.id = cp.address_id
+             WHERE cp.car_id = $1 AND cp.start_date BETWEEN $2 AND $3
+             ORDER BY cp.start_date DESC
+             LIMIT 5",
+        )
+        .bind(car_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(pool)
+        .await
+        .map_err(DbError::from)
+    };
+
+    let inc_fut = list_incomplete_records(pool, car_id);
+    let bat_fut = get_battery_health_with_range(pool, car_id, preferred_range);
+
+    let (d_agg, c_agg, r_drives, r_charges, (inc_drives, inc_charges), battery) = tokio::try_join!(
+        drive_agg_fut,
+        charge_agg_fut,
+        recent_drives_fut,
+        recent_charges_fut,
+        inc_fut,
+        bat_fut,
+    )?;
+
+    let recent_drives = r_drives
+        .into_iter()
+        .map(|r| HomeRecentDrive {
+            drive_id: r.drive_id,
+            start_date_ts: r.start_date.and_utc().timestamp_millis(),
+            start_date: r.start_date,
+            duration_min: r.duration_min,
+            distance: r.distance,
+            consumption_kwh: r.consumption_kwh,
+            start_address: r.start_address,
+            end_address: r.end_address,
+        })
+        .collect();
+
+    Ok(HomeSummaryResponse {
+        incomplete: HomeIncomplete {
+            drives: inc_drives,
+            charges: inc_charges,
+        },
+        kpi_30d: HomeKpi30d {
+            drive_count: d_agg.drive_count,
+            total_distance: d_agg.total_distance,
+            total_duration_min: d_agg.total_duration_min,
+            total_consumption_kwh: d_agg.total_consumption_kwh,
+            total_added_kwh: c_agg.total_added_kwh,
+            total_cost: c_agg.total_cost,
+        },
+        recent_drives,
+        recent_charges: r_charges,
+        battery,
+    })
+}
+
 pub async fn list_incomplete_records(
     pool: &PgPool,
     car_id: i16,

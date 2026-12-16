@@ -1667,6 +1667,41 @@ fn optimize_panel_raw_sql<'a>(
     span_ms: i64,
     raw_sql: &'a str,
 ) -> std::borrow::Cow<'a, str> {
+    if uid == "_7WkNSyWk" && panel_id == 36 && ref_id == "A" {
+        return std::borrow::Cow::Borrowed(
+            "WITH drivedata AS ( \
+                SELECT \
+                    (ROUND(CASE WHEN '$length_unit' = 'mi' THEN p.speed::double precision * 0.0621371192 ELSE p.speed::double precision * 0.1 END) * 10)::double precision AS speed_section_${length_unit}, \
+                    EXTRACT(EPOCH FROM (LEAD(p.\"date\") OVER (PARTITION BY p.drive_id ORDER BY p.\"date\") - p.\"date\")) AS seconds_elapsed \
+                FROM positions p \
+                WHERE p.car_id = $car_id AND $__timeFilter(p.date) AND p.ideal_battery_range_km IS NOT NULL AND p.drive_id IS NOT NULL \
+            ) \
+            SELECT \
+                speed_section_${length_unit} AS \"Speed\", \
+                SUM(seconds_elapsed) * 100.0 / NULLIF(SUM(SUM(seconds_elapsed)) OVER (), 0) AS \"Elapsed\", \
+                TO_CHAR((SUM(seconds_elapsed) || ' second')::interval, 'HH24:MI:SS') AS \"Time\" \
+            FROM drivedata \
+            WHERE speed_section_${length_unit} > 0 \
+            GROUP BY speed_section_${length_unit} \
+            ORDER BY speed_section_${length_unit}",
+        );
+    }
+    if uid == "WopVO_mgz" && panel_id == 2 {
+        if ref_id == "A" && span_ms >= 14 * 86_400_000 {
+            return std::borrow::Cow::Owned(
+                raw_sql
+                    .replace("timezone('UTC', date)", "date")
+                    .replace("to_timestamp(${__from:date:seconds})", "TIMESTAMP '1970-01-01 00:00:00'"),
+            );
+        }
+        if ref_id == "C" && span_ms >= 90 * 86_400_000 {
+            return std::borrow::Cow::Owned(
+                raw_sql
+                    .replace("concat($bucket_width, ' seconds')::INTERVAL", "make_interval(secs => GREATEST($bucket_width::int, 14400))")
+                    .replace("86400 / $bucket_width", "86400 / GREATEST($bucket_width::int, 14400)"),
+            );
+        }
+    }
     if uid == "teslamate-temperatures" {
         if panel_id == 5 {
             return std::borrow::Cow::Owned(raw_sql.replace(
@@ -1885,7 +1920,7 @@ async fn execute_drive_details_all_fast(
         tpms_pressure_rr: Option<f64>,
     }
     let span_secs = ((to_ms - from_ms).abs() / 1000).max(1);
-    let step_secs: i64 = (span_secs / 1400).max(15);
+    let step_secs: i64 = (span_secs / 900).max(15);
 
     let need_summary = want(38) || want(14) || want(34) || want(10) || want(20) || want(12) || want(18) || want(37) || want(35) || want(40);
     let need_rest = want(39) || want(6) || want(32);
@@ -1986,19 +2021,29 @@ async fn execute_drive_details_all_fast(
         let t0 = Instant::now();
         let mut conn = p_geo.acquire().await.map_err(|e| format!("pool error: {e}"))?;
         begin_readonly_tx(&mut conn).await?;
+        let (min_probes, probe_budget, max_per_drive): (i32, f64, i32) = if span_secs >= 30 * 86400 {
+            (0, 1800.0, 35)
+        } else {
+            (1, 3600.0, 59)
+        };
         let q = "WITH d_win AS ( \
                 SELECT id, start_position_id, end_position_id, \
                        GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0) AS dur, \
-                       SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur \
+                       SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur, \
+                       COUNT(*) OVER () AS total_cnt \
                 FROM drives \
                 WHERE car_id = $1 AND end_date IS NOT NULL \
                   AND start_position_id IS NOT NULL AND end_position_id IS NOT NULL \
                   AND start_date >= $2 AND start_date <= $3 \
             ), pts AS ( \
                 SELECT d.id AS d_id, d.end_position_id, \
-                       d.start_position_id + ((d.end_position_id - d.start_position_id)::bigint * gs.i / GREATEST(1, LEAST(59, CEIL(3600.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::int AS tid \
+                       CASE WHEN n_max = 0 THEN (d.start_position_id + d.end_position_id) / 2 \
+                            ELSE d.start_position_id + ((d.end_position_id - d.start_position_id)::bigint * gs.i / n_max)::int END AS tid \
                 FROM d_win d \
-                CROSS JOIN LATERAL generate_series(0, GREATEST(1, LEAST(59, CEIL(3600.0 * d.dur / NULLIF(d.total_dur, 0))::int))) AS gs(i) \
+                CROSS JOIN LATERAL ( \
+                    SELECT GREATEST(CASE WHEN d.total_cnt > 400 THEN $4 ELSE 1 END, LEAST($5, CEIL($6 * d.dur / NULLIF(d.total_dur, 0))::int)) AS n_max \
+                ) cnt \
+                CROSS JOIN LATERAL generate_series(0, cnt.n_max) AS gs(i) \
             ) \
             SELECT DISTINCT ON (p.id) \
                 (extract(epoch FROM (p.date AT TIME ZONE 'UTC')) * 1000)::bigint, \
@@ -2014,6 +2059,9 @@ async fn execute_drive_details_all_fast(
             .bind(cid)
             .bind(from_dt)
             .bind(to_dt)
+            .bind(min_probes)
+            .bind(max_per_drive)
+            .bind(probe_budget)
             .persistent(false)
             .fetch_all(&mut *conn)
             .await
@@ -2460,6 +2508,242 @@ fn drive_details_all_sql(panel_id: i64) -> Option<&'static str> {
     }
 }
 
+fn parse_interval_secs(raw: &str, from_ms: i64, to_ms: i64) -> i64 {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "auto" || s == "$__interval" {
+        return match auto_interval_for_span(from_ms, to_ms).as_str() {
+            "1 minute" => 60,
+            "5 minutes" => 300,
+            "30 minutes" => 1800,
+            "2 hours" => 7200,
+            "12 hours" => 43200,
+            _ => 86400,
+        };
+    }
+    if let Some(v) = s.strip_suffix('s').and_then(|n| n.trim().parse::<i64>().ok()) {
+        v.max(1)
+    } else if let Some(v) = s.strip_suffix('m').and_then(|n| n.trim().parse::<i64>().ok()) {
+        (v * 60).max(60)
+    } else if let Some(v) = s.strip_suffix('h').and_then(|n| n.trim().parse::<i64>().ok()) {
+        (v * 3600).max(60)
+    } else if let Some(v) = s.strip_suffix('d').and_then(|n| n.trim().parse::<i64>().ok()) {
+        (v * 86400).max(60)
+    } else {
+        21600
+    }
+}
+
+/// Execute all three Projected Range (`riqUfXgRz`) panels via a single-pass bucketed scan
+/// over `positions` and `charges`, eliminating 6x redundant table scans.
+async fn execute_projected_range_fast(
+    pool: &PgPool,
+    from_ms: i64,
+    to_ms: i64,
+    vars: &HashMap<String, String>,
+    filter_set: &Option<HashSet<i64>>,
+) -> HashMap<String, PanelQueryResult> {
+    let cid: i16 = vars.get("car_id").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let pref_range = if vars.get("preferred_range").is_some_and(|s| s == "rated") {
+        "rated"
+    } else {
+        "ideal"
+    };
+    let len_u = if vars.get("length_unit").is_some_and(|s| s == "mi") {
+        "mi"
+    } else {
+        "km"
+    };
+    let len_factor = if len_u == "mi" { 0.621_371_192 } else { 1.0 };
+    let temp_u = if vars.get("temp_unit").is_some_and(|s| s.eq_ignore_ascii_case("F")) {
+        "F"
+    } else {
+        "C"
+    };
+    let (lo_ms, hi_ms) = if from_ms <= to_ms { (from_ms, to_ms) } else { (to_ms, from_ms) };
+    let from_dt = DateTime::<Utc>::from_timestamp_millis(lo_ms)
+        .unwrap_or_else(Utc::now)
+        .naive_utc();
+    let to_dt = DateTime::<Utc>::from_timestamp_millis(hi_ms)
+        .unwrap_or_else(Utc::now)
+        .naive_utc();
+    let bucket_secs = parse_interval_secs(
+        vars.get("interval").map(String::as_str).unwrap_or("6h"),
+        lo_ms,
+        hi_ms,
+    ) as f64;
+    let rng_col = if pref_range == "rated" {
+        "rated_battery_range_km"
+    } else {
+        "ideal_battery_range_km"
+    };
+
+    let want = |id: i64| filter_set.as_ref().is_none_or(|s| s.contains(&id));
+    let t0 = Instant::now();
+    let sql = format!(
+        "WITH pos AS ( \
+            SELECT date_bin(make_interval(secs => $4), date, TIMESTAMP '1970-01-01 00:00:00') AS b, \
+                sum({rng_col})::float8 AS sum_rng, max({rng_col})::float8 AS max_rng, \
+                sum(battery_level)::float8 AS sum_batt, count(battery_level)::bigint AS cnt_batt, \
+                max(battery_level)::float8 AS max_batt, \
+                sum(coalesce(usable_battery_level, battery_level))::float8 AS sum_u_a, \
+                count(coalesce(usable_battery_level, battery_level))::bigint AS cnt_u_a, \
+                sum(coalesce(usable_battery_level, battery_level))::float8 AS sum_u_b, \
+                count(coalesce(usable_battery_level, battery_level))::bigint AS cnt_u_b, \
+                sum(odometer)::float8 AS sum_odo, count(odometer)::bigint AS cnt_odo, \
+                sum(outside_temp)::float8 AS sum_temp, count(outside_temp)::bigint AS cnt_temp \
+            FROM positions \
+            WHERE car_id = $1 AND date >= $2 AND date <= $3 AND ideal_battery_range_km IS NOT NULL \
+            GROUP BY 1 \
+        ), chg AS ( \
+            SELECT date_bin(make_interval(secs => $4), c.date, TIMESTAMP '1970-01-01 00:00:00') AS b, \
+                sum(c.{rng_col})::float8 AS sum_rng, max(c.{rng_col})::float8 AS max_rng, \
+                sum(c.battery_level)::float8 AS sum_batt, count(c.battery_level)::bigint AS cnt_batt, \
+                max(c.battery_level)::float8 AS max_batt, \
+                sum(coalesce(c.usable_battery_level, c.battery_level))::float8 AS sum_u_a, \
+                count(coalesce(c.usable_battery_level, c.battery_level))::bigint AS cnt_u_a, \
+                sum(c.battery_level)::float8 AS sum_u_b, \
+                count(c.battery_level)::bigint AS cnt_u_b \
+            FROM charges c \
+            JOIN charging_processes p ON p.id = c.charging_process_id \
+            WHERE p.car_id = $1 AND c.date >= $2 AND c.date <= $3 \
+            GROUP BY 1 \
+        ) \
+        SELECT b, sum(sum_rng)::float8, max(max_rng)::float8, sum(sum_batt)::float8, \
+            sum(cnt_batt)::bigint, max(max_batt)::float8, sum(sum_u_a)::float8, sum(cnt_u_a)::bigint, \
+            sum(sum_u_b)::float8, sum(cnt_u_b)::bigint, sum(sum_odo)::float8, sum(cnt_odo)::bigint, \
+            sum(sum_temp)::float8, sum(cnt_temp)::bigint \
+        FROM ( \
+            SELECT b, sum_rng, max_rng, sum_batt, cnt_batt, max_batt, sum_u_a, cnt_u_a, sum_u_b, cnt_u_b, sum_odo, cnt_odo, sum_temp, cnt_temp FROM pos \
+            UNION ALL \
+            SELECT b, sum_rng, max_rng, sum_batt, cnt_batt, max_batt, sum_u_a, cnt_u_a, sum_u_b, cnt_u_b, NULL::float8, 0::bigint, NULL::float8, 0::bigint FROM chg \
+        ) u GROUP BY b ORDER BY b ASC"
+    );
+
+    type BucketRow = (
+        NaiveDateTime,
+        Option<f64>,
+        Option<f64>,
+        Option<f64>,
+        Option<i64>,
+        Option<f64>,
+        Option<f64>,
+        Option<i64>,
+        Option<f64>,
+        Option<i64>,
+        Option<f64>,
+        Option<i64>,
+        Option<f64>,
+        Option<i64>,
+    );
+
+    let res = async {
+        let mut conn = pool.acquire().await.map_err(|e| format!("pool error: {e}"))?;
+        begin_readonly_tx(&mut conn).await?;
+        let r = sqlx::query_as::<_, BucketRow>(&sql)
+            .bind(cid)
+            .bind(from_dt)
+            .bind(to_dt)
+            .bind(bucket_secs)
+            .persistent(false)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| format!("{e}"));
+        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        r
+    }
+    .await;
+
+    let ms = t0.elapsed().as_millis() as u64;
+    let mut out: HashMap<String, PanelQueryResult> = HashMap::new();
+    match res {
+        Ok(rows) => {
+            let p2a_col = format!("Projected {pref_range} range [{len_u}]");
+            let p2b_col = format!("Mileage [{len_u}]");
+            let pa1_col = format!("Projected Range (using usable_battery_level) [{len_u}]");
+            let pa2_col = format!("Projected Range (using battery_level)[{len_u}]");
+            let p5b_col = format!("Outdoor Temperature [°{temp_u}]");
+
+            let mut df_2a = want(2).then(|| empty_df("A", &[("time", "time"), (&p2a_col, "number")], ms));
+            let mut df_2b = want(2).then(|| empty_df("B", &[("time", "time"), (&p2b_col, "number")], ms));
+            let mut df_pa = (want(6) || want(5))
+                .then(|| empty_df("A", &[("time", "time"), (&pa1_col, "number"), (&pa2_col, "number")], ms));
+            let mut df_6b = want(6).then(|| empty_df("B", &[("time", "time"), ("Battery Level [%]", "number"), ("Usable Battery Level [%]", "number")], ms));
+            let mut df_5b = want(5).then(|| empty_df("B", &[("time", "time"), (&p5b_col, "number")], ms));
+
+            for (b, sum_rng, max_rng, sum_batt, cnt_batt, max_batt, sum_u_a, cnt_u_a, sum_u_b, cnt_u_b, sum_odo, cnt_odo, sum_temp, cnt_temp) in rows {
+                let ts = Value::from(b.and_utc().timestamp_millis());
+                if let (Some(d2a), Some(d2b)) = (df_2a.as_mut(), df_2b.as_mut()) {
+                    if let (Some(sr), Some(su)) = (sum_rng, sum_u_a)
+                        && su != 0.0
+                    {
+                        push_df_row(d2a, vec![ts.clone(), fnum(Some((sr / su) * 100.0 * len_factor))]);
+                    }
+                    if let (Some(so), Some(co)) = (sum_odo, cnt_odo)
+                        && co > 0
+                    {
+                        push_df_row(d2b, vec![ts.clone(), fnum(Some((so / co as f64) * len_factor))]);
+                    }
+                }
+                if let Some(dpa) = df_pa.as_mut() {
+                    let v1 = match (sum_rng, sum_batt, cnt_batt, sum_u_a, cnt_u_a) {
+                        (Some(sr), Some(sb), Some(cb), Some(su), Some(cu))
+                            if sb != 0.0 && cb > 0 && cu > 0 =>
+                        {
+                            let base = (sr / sb) * 100.0;
+                            let avg_b = sb / cb as f64;
+                            let avg_u = su / cu as f64;
+                            Some((base - base * (avg_b - avg_u) / 100.0) * len_factor)
+                        }
+                        _ => None,
+                    };
+                    let v2 = match (max_rng, max_batt) {
+                        (Some(mr), Some(mb)) if mb != 0.0 => Some((mr / mb) * 100.0 * len_factor),
+                        _ => None,
+                    };
+                    push_df_row(dpa, vec![ts.clone(), fnum(v1), fnum(v2)]);
+                }
+                if let Some(d6b) = df_6b.as_mut() {
+                    let avg_b = match (sum_batt, cnt_batt) {
+                        (Some(s), Some(c)) if c > 0 => Some(s / c as f64),
+                        _ => None,
+                    };
+                    let avg_u = match (sum_u_b, cnt_u_b) {
+                        (Some(s), Some(c)) if c > 0 => Some(s / c as f64),
+                        _ => None,
+                    };
+                    push_df_row(d6b, vec![ts.clone(), fnum(avg_b), fnum(avg_u)]);
+                }
+                if let Some(d5b) = df_5b.as_mut()
+                    && let (Some(st), Some(ct)) = (sum_temp, cnt_temp)
+                    && ct > 0
+                {
+                    let avg_c = st / ct as f64;
+                    let tv = if temp_u == "F" { avg_c * 1.8 + 32.0 } else { avg_c };
+                    push_df_row(d5b, vec![ts, fnum(Some(tv))]);
+                }
+            }
+
+            if let (Some(a), Some(b)) = (df_2a, df_2b) {
+                out.insert("2".to_owned(), PanelQueryResult { panel_id: 2, frames: vec![a, b], error: None, shared_from_panel_id: None });
+            }
+            if want(6) && let (Some(a), Some(b)) = (df_pa.as_ref(), df_6b) {
+                out.insert("6".to_owned(), PanelQueryResult { panel_id: 6, frames: vec![a.clone(), b], error: None, shared_from_panel_id: None });
+            }
+            if want(5) && let (Some(a), Some(b)) = (df_pa, df_5b) {
+                out.insert("5".to_owned(), PanelQueryResult { panel_id: 5, frames: vec![a, b], error: None, shared_from_panel_id: None });
+            }
+        }
+        Err(e) => {
+            for pid in [2i64, 6, 5] {
+                if want(pid) {
+                    out.insert(pid.to_string(), err_panel(pid, "A", e.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Execute all requested panels of a normalized Grafana dashboard with bounded concurrency,
 /// per-panel timeFrom, shared-target dedup, and batched read-only transactions.
 pub async fn query_grafana_dashboard(
@@ -2638,6 +2922,20 @@ pub async fn query_grafana_dashboard(
 
     if is_all_drives {
         let out_panels = execute_drive_details_all_fast(pool, from_ms, to_ms, &vars, &filter_set).await;
+        return Ok(GrafanaQueryResponse {
+            uid: uid.to_owned(),
+            from_ms,
+            to_ms,
+            resolved_vars: vars,
+            resolved_var_texts: var_texts,
+            panels: out_panels,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            cached: false,
+        });
+    }
+
+    if uid == "riqUfXgRz" && norm.source == "builtin" {
+        let out_panels = execute_projected_range_fast(pool, from_ms, to_ms, &vars, &filter_set).await;
         return Ok(GrafanaQueryResponse {
             uid: uid.to_owned(),
             from_ms,
@@ -3081,5 +3379,41 @@ mod tests {
         );
         assert!(agg_dist.contains("sum(distance)"));
         assert!(validate_read_only_sql(&agg_dist).is_ok());
+    }
+
+    #[test]
+    fn optimizes_drive_stats_p36_and_charge_level_p2_long_span_sql() {
+        let drive_stats_p36 = optimize_panel_raw_sql(
+            "_7WkNSyWk",
+            36,
+            "A",
+            365 * 86_400_000,
+            "SELECT mode, time FROM original_p36",
+        );
+        assert!(drive_stats_p36.contains("p.drive_id IS NOT NULL"));
+        assert!(drive_stats_p36.contains("p.speed::double precision"));
+
+        let charge_lvl_p2a = optimize_panel_raw_sql(
+            "WopVO_mgz",
+            2,
+            "A",
+            365 * 86_400_000,
+            "SELECT date_bin('1h', timezone('UTC', date), to_timestamp(${__from:date:seconds})), battery_level FROM positions",
+        );
+        assert!(charge_lvl_p2a.contains("date_bin('1h', date, TIMESTAMP '1970-01-01 00:00:00')"));
+        assert!(!charge_lvl_p2a.contains("timezone('UTC', date)"));
+
+        let charge_lvl_p2c = optimize_panel_raw_sql(
+            "WopVO_mgz",
+            2,
+            "C",
+            365 * 86_400_000,
+            "SELECT concat($bucket_width, ' seconds')::INTERVAL, 86400 / $bucket_width FROM charges",
+        );
+        assert!(charge_lvl_p2c.contains("make_interval(secs => GREATEST($bucket_width::int, 14400))"));
+        assert!(charge_lvl_p2c.contains("86400 / GREATEST($bucket_width::int, 14400)"));
+
+        assert_eq!(parse_interval_secs("6h", 0, 365 * 86_400_000), 21600);
+        assert_eq!(parse_interval_secs("auto", 0, 365 * 86_400_000), 43200);
     }
 }

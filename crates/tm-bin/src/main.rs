@@ -199,8 +199,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_secs(60)) => {
-                    hk_state.grafana.cache.evict_expired().await;
-                    crate::grafana_store::trim_allocator_memory();
+                    hk_state.grafana.evict_expired().await;
                 }
             }
         }

@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,8 +16,8 @@ use sqlx::PgPool;
 use tokio::sync::RwLock;
 
 use tm_db::grafana_engine::{
-    GrafanaQueryRequest, GrafanaQueryResponse, NormalizedDashboard, normalize_dashboard,
-    query_grafana_dashboard, resolve_dashboard_vars, resolve_time_bounds, validate_read_only_sql,
+    GrafanaQueryRequest, NormalizedDashboard, normalize_dashboard, query_grafana_dashboard,
+    resolve_dashboard_vars, resolve_time_bounds, validate_read_only_sql,
 };
 
 include!(concat!(env!("OUT_DIR"), "/embedded_dashboards.rs"));
@@ -28,9 +32,12 @@ pub struct DashboardListItem {
     pub panel_count: usize,
 }
 
-const MAX_CACHE_ENTRIES: usize = 16;
-const MAX_CACHE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SINGLE_ENTRY_BYTES: usize = 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 12;
+const MAX_CACHE_TOTAL_BYTES: usize = 1536 * 1024;
+const MAX_SINGLE_ENTRY_BYTES: usize = 512 * 1024;
+
+const MAX_NORM_ENTRIES: usize = 4;
+const NORM_TTL: Duration = Duration::from_secs(180);
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -54,29 +61,41 @@ pub fn trim_allocator_memory() {
     }
 }
 
-fn estimate_response_bytes(resp: &GrafanaQueryResponse) -> usize {
-    resp.panels
-        .values()
-        .map(|p| {
-            if p.shared_from_panel_id.is_some() {
-                256
-            } else {
-                p.frames
-                    .iter()
-                    .map(|f| 64 + f.columns.len() * 24 + f.row_count * f.columns.len() * 24)
-                    .sum::<usize>()
-            }
-        })
-        .sum::<usize>()
-        + 512
+pub fn gzip_bytes_fast(raw: &[u8]) -> std::io::Result<Bytes> {
+    let mut enc = GzEncoder::new(Vec::with_capacity((raw.len() / 5).max(128)), Compression::fast());
+    enc.write_all(raw)?;
+    Ok(Bytes::from(enc.finish()?))
+}
+
+pub fn gunzip_bytes(gz: &[u8]) -> std::io::Result<Bytes> {
+    let mut dec = GzDecoder::new(gz);
+    let mut raw = Vec::with_capacity(gz.len().saturating_mul(4));
+    dec.read_to_end(&mut raw)?;
+    Ok(Bytes::from(raw))
+}
+
+fn mark_cached_true_and_gzip(raw: &[u8]) -> Option<Bytes> {
+    // GrafanaQueryResponse places `cached: false` as the trailing field; patch in place without cloning the response AST.
+    const NEEDLE: &[u8] = b"\"cached\":false}";
+    if raw.ends_with(NEEDLE) {
+        let mut patched = Vec::with_capacity(raw.len());
+        patched.extend_from_slice(&raw[..raw.len() - NEEDLE.len()]);
+        patched.extend_from_slice(b"\"cached\":true}");
+        return gzip_bytes_fast(&patched).ok();
+    }
+    let mut v: Value = serde_json::from_slice(raw).ok()?;
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("cached".to_owned(), Value::Bool(true));
+    }
+    let serialized = serde_json::to_vec(&v).ok()?;
+    gzip_bytes_fast(&serialized).ok()
 }
 
 #[derive(Clone, Debug)]
 struct CachedEntry {
     inserted_at: Instant,
     ttl: Duration,
-    approx_bytes: usize,
-    resp: Arc<GrafanaQueryResponse>,
+    gzip_bytes: Bytes,
 }
 
 pub struct DashCache {
@@ -97,19 +116,13 @@ impl DashCache {
 
     pub async fn evict_expired(&self) -> usize {
         let now = Instant::now();
-        let evicted = {
-            let mut map = self.entries.write().await;
-            let before = map.len();
-            map.retain(|_, v| now.duration_since(v.inserted_at) < v.ttl);
-            before.saturating_sub(map.len())
-        };
-        if evicted > 0 {
-            trim_allocator_memory();
-        }
-        evicted
+        let mut map = self.entries.write().await;
+        let before = map.len();
+        map.retain(|_, v| now.duration_since(v.inserted_at) < v.ttl);
+        before.saturating_sub(map.len())
     }
 
-    async fn get(&self, key: &str) -> Option<Arc<GrafanaQueryResponse>> {
+    async fn get(&self, key: &str) -> Option<Bytes> {
         let entry = {
             let map = self.entries.read().await;
             map.get(key).cloned()
@@ -117,22 +130,16 @@ impl DashCache {
         if let Some(entry) = entry
             && entry.inserted_at.elapsed() < entry.ttl
         {
-            return Some(Arc::clone(&entry.resp));
+            return Some(entry.gzip_bytes);
         }
         None
     }
 
-    async fn put(&self, key: String, resp: Arc<GrafanaQueryResponse>, approx_bytes: usize, is_historical: bool) {
-        if approx_bytes > MAX_SINGLE_ENTRY_BYTES {
+    async fn put_gzip(&self, key: String, gzip_bytes: Bytes, is_historical: bool) {
+        let gz_len = gzip_bytes.len();
+        if gz_len > MAX_SINGLE_ENTRY_BYTES {
             return;
         }
-        let cached_resp = if resp.cached {
-            resp
-        } else {
-            let mut copy = (*resp).clone();
-            copy.cached = true;
-            Arc::new(copy)
-        };
         let mut evicted_any = false;
         {
             let mut map = self.entries.write().await;
@@ -142,8 +149,8 @@ impl DashCache {
             if map.len() < before {
                 evicted_any = true;
             }
-            let mut total_bytes: usize = map.values().map(|e| e.approx_bytes).sum();
-            while (map.len() >= MAX_CACHE_ENTRIES || total_bytes + approx_bytes > MAX_CACHE_TOTAL_BYTES)
+            let mut total_bytes: usize = map.values().map(|e| e.gzip_bytes.len()).sum();
+            while (map.len() >= MAX_CACHE_ENTRIES || total_bytes + gz_len > MAX_CACHE_TOTAL_BYTES)
                 && !map.is_empty()
             {
                 if let Some(oldest_k) = map
@@ -152,7 +159,7 @@ impl DashCache {
                     .map(|(k, _)| k.clone())
                     && let Some(removed) = map.remove(&oldest_k)
                 {
-                    total_bytes = total_bytes.saturating_sub(removed.approx_bytes);
+                    total_bytes = total_bytes.saturating_sub(removed.gzip_bytes.len());
                     evicted_any = true;
                 } else {
                     break;
@@ -167,8 +174,7 @@ impl DashCache {
                     } else {
                         Duration::from_secs(45)
                     },
-                    approx_bytes,
-                    resp: cached_resp,
+                    gzip_bytes,
                 },
             );
         }
@@ -178,12 +184,22 @@ impl DashCache {
     }
 }
 
-pub struct StoredDashboard {
-    pub uid: String,
-    pub title: String,
-    pub folder: String,
-    pub source: String, // "builtin" | "synced" | "custom"
-    pub norm: Arc<NormalizedDashboard>,
+#[derive(Clone)]
+enum DashboardSource {
+    Builtin(&'static [u8]),
+    Disk(PathBuf),
+}
+
+#[derive(Clone)]
+struct CatalogEntry {
+    meta: DashboardListItem,
+    source_ref: DashboardSource,
+}
+
+#[derive(Clone)]
+struct CachedNorm {
+    last_used: Instant,
+    norm: Arc<NormalizedDashboard>,
 }
 
 fn decode_builtin_json(br: &[u8]) -> Option<Value> {
@@ -193,82 +209,135 @@ fn decode_builtin_json(br: &[u8]) -> Option<Value> {
     serde_json::from_slice::<Value>(&raw).ok()
 }
 
-fn load_builtin_dashboards(map: &mut HashMap<String, StoredDashboard>) {
-    for (rel_path, br_bytes) in BUILTIN_DASHBOARDS {
-        let Some(raw) = decode_builtin_json(br_bytes) else {
-            continue;
-        };
-        let folder = folder_from_rel(rel_path);
-        if let Ok(norm) = normalize_dashboard(&raw, &folder, "builtin") {
-            map.insert(
-                norm.uid.clone(),
-                StoredDashboard {
-                    uid: norm.uid.clone(),
-                    title: norm.title.clone(),
-                    folder,
+fn register_builtin_catalog(map: &mut HashMap<String, CatalogEntry>) {
+    for meta in BUILTIN_DASHBOARDS {
+        map.insert(
+            meta.uid.to_owned(),
+            CatalogEntry {
+                meta: DashboardListItem {
+                    uid: meta.uid.to_owned(),
+                    title: meta.title.to_owned(),
+                    folder: meta.folder.to_owned(),
                     source: "builtin".to_owned(),
-                    norm: Arc::new(norm),
+                    tags: meta.tags.iter().map(|s| (*s).to_owned()).collect(),
+                    panel_count: meta.panel_count,
                 },
-            );
-        }
+                source_ref: DashboardSource::Builtin(meta.br),
+            },
+        );
     }
 }
 
 pub struct GrafanaStore {
     override_dir: Option<PathBuf>,
-    map: RwLock<HashMap<String, StoredDashboard>>,
+    catalog: RwLock<HashMap<String, CatalogEntry>>,
+    norm_cache: RwLock<HashMap<String, CachedNorm>>,
     pub cache: DashCache,
 }
 
 impl GrafanaStore {
     pub fn load(override_dir: Option<PathBuf>) -> Self {
-        let mut map = HashMap::new();
-        load_builtin_dashboards(&mut map);
+        let mut catalog = HashMap::new();
+        register_builtin_catalog(&mut catalog);
         if let Some(dir) = &override_dir {
-            load_dir_overrides(dir, dir, &mut map);
+            load_dir_overrides(dir, dir, &mut catalog);
         }
         Self {
             override_dir,
-            map: RwLock::new(map),
+            catalog: RwLock::new(catalog),
+            norm_cache: RwLock::new(HashMap::new()),
             cache: DashCache::new(),
         }
     }
 
     pub async fn reload_overrides(&self) {
         let mut fresh = HashMap::new();
-        load_builtin_dashboards(&mut fresh);
+        register_builtin_catalog(&mut fresh);
         if let Some(dir) = &self.override_dir {
             load_dir_overrides(dir, dir, &mut fresh);
         }
-        *self.map.write().await = fresh;
+        *self.catalog.write().await = fresh;
+        self.norm_cache.write().await.clear();
         self.cache.clear().await;
     }
 
+    pub async fn evict_expired(&self) -> usize {
+        let now = Instant::now();
+        let evicted_norm = {
+            let mut ncache = self.norm_cache.write().await;
+            let before = ncache.len();
+            ncache.retain(|_, v| now.duration_since(v.last_used) < NORM_TTL);
+            before.saturating_sub(ncache.len())
+        };
+        let evicted_resp = self.cache.evict_expired().await;
+        trim_allocator_memory();
+        evicted_norm + evicted_resp
+    }
+
     pub async fn list(&self) -> Vec<DashboardListItem> {
-        let map = self.map.read().await;
-        let mut out: Vec<DashboardListItem> = map
-            .values()
-            .map(|d| DashboardListItem {
-                uid: d.uid.clone(),
-                title: d.title.clone(),
-                folder: d.folder.clone(),
-                source: d.source.clone(),
-                tags: d.norm.tags.clone(),
-                panel_count: d.norm.panels.len(),
-            })
-            .collect();
+        let map = self.catalog.read().await;
+        let mut out: Vec<DashboardListItem> = map.values().map(|e| e.meta.clone()).collect();
         out.sort_by(|a, b| a.title.cmp(&b.title));
         out
     }
 
-    pub async fn get_normalized(&self, pool: &PgPool, uid: &str) -> Result<NormalizedDashboard, String> {
-        let mut norm = {
-            let map = self.map.read().await;
-            let d = map
-                .get(uid)
-                .ok_or_else(|| format!("dashboard uid '{uid}' not found"))?;
-            (*d.norm).clone()
+    async fn load_norm(&self, uid: &str) -> Result<Arc<NormalizedDashboard>, String> {
+        let now = Instant::now();
+        {
+            let mut ncache = self.norm_cache.write().await;
+            if let Some(hit) = ncache.get_mut(uid) {
+                hit.last_used = now;
+                return Ok(Arc::clone(&hit.norm));
+            }
+        }
+
+        let entry = {
+            let map = self.catalog.read().await;
+            map.get(uid)
+                .cloned()
+                .ok_or_else(|| format!("dashboard uid '{uid}' not found"))?
         };
+
+        let raw: Value = match &entry.source_ref {
+            DashboardSource::Builtin(br) => decode_builtin_json(br)
+                .ok_or_else(|| format!("failed to decode builtin dashboard '{uid}'"))?,
+            DashboardSource::Disk(path) => {
+                let bytes = fs::read(path)
+                    .map_err(|e| format!("failed to read dashboard {path:?}: {e}"))?;
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("invalid dashboard JSON in {path:?}: {e}"))?
+            }
+        };
+        let norm = Arc::new(normalize_dashboard(&raw, &entry.meta.folder, &entry.meta.source)?);
+
+        {
+            let mut ncache = self.norm_cache.write().await;
+            ncache.retain(|_, v| now.duration_since(v.last_used) < NORM_TTL);
+            while ncache.len() >= MAX_NORM_ENTRIES {
+                if let Some(oldest_k) = ncache
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+                {
+                    ncache.remove(&oldest_k);
+                } else {
+                    break;
+                }
+            }
+            ncache.insert(
+                uid.to_owned(),
+                CachedNorm {
+                    last_used: now,
+                    norm: Arc::clone(&norm),
+                },
+            );
+        }
+
+        Ok(norm)
+    }
+
+    pub async fn get_normalized(&self, pool: &PgPool, uid: &str) -> Result<NormalizedDashboard, String> {
+        let mut norm = (*self.load_norm(uid).await?).clone();
         let req = GrafanaQueryRequest::default();
         let (from_ms, to_ms) = resolve_time_bounds(&req, &norm.time_from);
         let (_, _, resolved_vars) = resolve_dashboard_vars(pool, &norm, &req, from_ms, to_ms).await;
@@ -289,36 +358,47 @@ impl GrafanaStore {
         Ok(norm)
     }
 
-    pub async fn query(
+    pub async fn query_encoded(
         &self,
         pool: &PgPool,
         uid: &str,
         req: &GrafanaQueryRequest,
-    ) -> Result<Arc<GrafanaQueryResponse>, String> {
-        let norm = {
-            let map = self.map.read().await;
-            map.get(uid)
-                .map(|d| Arc::clone(&d.norm))
-                .ok_or_else(|| format!("dashboard uid '{uid}' not found"))?
-        };
+        accept_gzip: bool,
+    ) -> Result<(Bytes, bool), String> {
+        let norm = self.load_norm(uid).await?;
         let cache_key = build_cache_key(uid, req);
-        if let Some(hit) = self.cache.get(&cache_key).await {
-            return Ok(hit);
+        if let Some(gz_bytes) = self.cache.get(&cache_key).await {
+            if accept_gzip {
+                return Ok((gz_bytes, true));
+            }
+            let raw = gunzip_bytes(&gz_bytes).map_err(|e| format!("cache gunzip error: {e}"))?;
+            return Ok((raw, false));
         }
+
         let resp = query_grafana_dashboard(pool, &norm, uid, req)
             .await
             .map_err(|e| e.to_string())?;
-        let approx_bytes = estimate_response_bytes(&resp);
-        let arc_resp = Arc::new(resp);
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let is_historical = req.to_ms.is_some_and(|t| t < now_ms - 300_000);
-        self.cache
-            .put(cache_key, Arc::clone(&arc_resp), approx_bytes, is_historical)
-            .await;
-        if approx_bytes > 100 * 1024 {
+        let raw_vec = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+        drop(resp);
+
+        let raw_len = raw_vec.len();
+        if let Some(gz_cached) = mark_cached_true_and_gzip(&raw_vec) {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let is_historical = req.to_ms.is_some_and(|t| t < now_ms - 300_000);
+            self.cache.put_gzip(cache_key, gz_cached, is_historical).await;
+        }
+
+        let out = if accept_gzip && raw_len >= 1024 {
+            let gz = gzip_bytes_fast(&raw_vec).map_err(|e| e.to_string())?;
+            (gz, true)
+        } else {
+            (Bytes::from(raw_vec), false)
+        };
+
+        if raw_len > 64 * 1024 {
             trim_allocator_memory();
         }
-        Ok(arc_resp)
+        Ok(out)
     }
 
     pub async fn import_json(&self, raw: Value) -> Result<DashboardListItem, String> {
@@ -335,37 +415,47 @@ impl GrafanaStore {
                 validate_read_only_sql(&t.raw_sql)?;
             }
         }
-        if let Some(dir) = &self.override_dir {
-            let custom_dir = dir.join("custom");
-            fs::create_dir_all(&custom_dir)
-                .map_err(|e| format!("failed to create custom dashboards dir: {e}"))?;
-            let path = custom_dir.join(format!("{uid}.json"));
-            let pretty = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
-            fs::write(&path, &pretty).map_err(|e| format!("failed to save dashboard: {e}"))?;
-        }
+        let dir = self
+            .override_dir
+            .as_ref()
+            .ok_or_else(|| "GRAFANA_DASHBOARDS_DIR or BACKUP_DIR must be set for custom dashboards".to_owned())?;
+        let custom_dir = dir.join("custom");
+        fs::create_dir_all(&custom_dir)
+            .map_err(|e| format!("failed to create custom dashboards dir: {e}"))?;
+        let path = custom_dir.join(format!("{uid}.json"));
+        let pretty = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
+        fs::write(&path, &pretty).map_err(|e| format!("failed to save dashboard: {e}"))?;
+
+        let meta = DashboardListItem {
+            uid: uid.clone(),
+            title: norm.title.clone(),
+            folder: "custom".to_owned(),
+            source: "custom".to_owned(),
+            tags: norm.tags.clone(),
+            panel_count: norm.panels.len(),
+        };
         {
-            let mut map = self.map.write().await;
-            let title = norm.title.clone();
+            let mut map = self.catalog.write().await;
             map.insert(
                 uid.clone(),
-                StoredDashboard {
-                    uid: uid.clone(),
-                    title,
-                    folder: "custom".to_owned(),
-                    source: "custom".to_owned(),
-                    norm: Arc::new(norm.clone()),
+                CatalogEntry {
+                    meta: meta.clone(),
+                    source_ref: DashboardSource::Disk(path),
+                },
+            );
+        }
+        {
+            let mut ncache = self.norm_cache.write().await;
+            ncache.insert(
+                uid,
+                CachedNorm {
+                    last_used: Instant::now(),
+                    norm: Arc::new(norm),
                 },
             );
         }
         self.cache.clear().await;
-        Ok(DashboardListItem {
-            uid,
-            title: norm.title,
-            folder: "custom".to_owned(),
-            source: "custom".to_owned(),
-            tags: norm.tags,
-            panel_count: norm.panels.len(),
-        })
+        Ok(meta)
     }
 
     pub async fn delete_custom(&self, uid: &str) -> Result<(), String> {
@@ -465,7 +555,22 @@ fn folder_from_rel(rel: &str) -> String {
     }
 }
 
-fn load_dir_overrides(root: &Path, cur: &Path, map: &mut HashMap<String, StoredDashboard>) {
+fn count_raw_panels(raw: &Value) -> usize {
+    let mut count = 0usize;
+    if let Some(panels) = raw.get("panels").and_then(|v| v.as_array()) {
+        for p in panels {
+            count += 1;
+            if p.get("type").and_then(|v| v.as_str()) == Some("row")
+                && let Some(children) = p.get("panels").and_then(|v| v.as_array())
+            {
+                count += children.len();
+            }
+        }
+    }
+    count
+}
+
+fn load_dir_overrides(root: &Path, cur: &Path, map: &mut HashMap<String, CatalogEntry>) {
     let Ok(rd) = fs::read_dir(cur) else {
         return;
     };
@@ -477,7 +582,7 @@ fn load_dir_overrides(root: &Path, cur: &Path, map: &mut HashMap<String, StoredD
             && p.extension().is_some_and(|e| e == "json")
             && let Ok(bytes) = fs::read(&p)
             && let Ok(raw) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(_uid) = raw.get("uid").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            && let Some(uid) = raw.get("uid").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
         {
             let rel = p
                 .strip_prefix(root)
@@ -486,18 +591,34 @@ fn load_dir_overrides(root: &Path, cur: &Path, map: &mut HashMap<String, StoredD
                 .replace('\\', "/");
             let source = if rel.starts_with("custom/") { "custom" } else { "synced" };
             let folder = folder_from_rel(&rel);
-            if let Ok(norm) = normalize_dashboard(&raw, &folder, source) {
-                map.insert(
-                    norm.uid.clone(),
-                    StoredDashboard {
-                        uid: norm.uid.clone(),
-                        title: norm.title.clone(),
+            let title = raw
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or(uid)
+                .to_owned();
+            let tags = raw
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            map.insert(
+                uid.to_owned(),
+                CatalogEntry {
+                    meta: DashboardListItem {
+                        uid: uid.to_owned(),
+                        title,
                         folder,
                         source: source.to_owned(),
-                        norm: Arc::new(norm),
+                        tags,
+                        panel_count: count_raw_panels(&raw),
                     },
-                );
-            }
+                    source_ref: DashboardSource::Disk(p),
+                },
+            );
         }
     }
 }
@@ -528,9 +649,9 @@ fn build_cache_key(uid: &str, req: &GrafanaQueryRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tm_db::grafana_engine::{ColumnDef, ColumnarDataFrame, PanelQueryResult};
+    use tm_db::grafana_engine::{ColumnDef, ColumnarDataFrame, GrafanaQueryResponse, PanelQueryResult};
 
-    fn dummy_resp(rows: usize) -> Arc<GrafanaQueryResponse> {
+    fn dummy_raw(rows: usize) -> Vec<u8> {
         let mut panels = HashMap::new();
         panels.insert(
             "1".to_owned(),
@@ -554,7 +675,7 @@ mod tests {
                 shared_from_panel_id: None,
             },
         );
-        Arc::new(GrafanaQueryResponse {
+        let resp = GrafanaQueryResponse {
             uid: "test".to_owned(),
             from_ms: 0,
             to_ms: 1000,
@@ -563,27 +684,29 @@ mod tests {
             panels,
             elapsed_ms: 1,
             cached: false,
-        })
+        };
+        serde_json::to_vec(&resp).unwrap()
     }
 
     #[tokio::test]
     async fn dash_cache_enforces_entry_and_byte_budget() {
         let cache = DashCache::new();
-        // Oversized single entry (>1MB) must not be cached
-        let huge = dummy_resp(30_000);
-        let huge_bytes = estimate_response_bytes(&huge);
-        assert!(huge_bytes > MAX_SINGLE_ENTRY_BYTES);
-        cache.put("huge".to_owned(), huge, huge_bytes, false).await;
+        // Oversized single entry (>512KB compressed) must not be cached
+        let huge = Bytes::from(vec![b'x'; MAX_SINGLE_ENTRY_BYTES + 1024]);
+        cache.put_gzip("huge".to_owned(), huge, false).await;
         assert!(cache.get("huge").await.is_none());
 
-        // Inserting more than MAX_CACHE_ENTRIES evicts oldest entries cleanly
-        for i in 0..24 {
-            let small = dummy_resp(10);
-            let b = estimate_response_bytes(&small);
-            cache.put(format!("k{i}"), small, b, false).await;
+        // Inserting more than MAX_CACHE_ENTRIES evicts oldest entries cleanly and sets cached=true
+        for i in 0..20 {
+            let raw = dummy_raw(10);
+            let gz = mark_cached_true_and_gzip(&raw).unwrap();
+            cache.put_gzip(format!("k{i}"), gz, false).await;
         }
         let len = cache.entries.read().await.len();
         assert!(len <= MAX_CACHE_ENTRIES);
-        assert!(cache.get("k23").await.is_some());
+        let hit = cache.get("k19").await.expect("latest entry cached");
+        let dec = gunzip_bytes(&hit).unwrap();
+        let parsed: Value = serde_json::from_slice(&dec).unwrap();
+        assert_eq!(parsed.get("cached").and_then(|v| v.as_bool()), Some(true));
     }
 }

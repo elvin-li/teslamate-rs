@@ -147,10 +147,57 @@ fn main() {
         "dashboards_builtin/ must contain built-in Grafana JSON files (ensure Dockerfile copies dashboards_builtin/)"
     );
 
-    let mut dash_rs = String::from("pub static BUILTIN_DASHBOARDS: &[(&str, &[u8])] = &[\n");
+    let mut dash_rs = String::from(
+        "pub struct BuiltinDashboardMeta {\n\
+         \x20   pub rel_path: &'static str,\n\
+         \x20   pub uid: &'static str,\n\
+         \x20   pub title: &'static str,\n\
+         \x20   pub folder: &'static str,\n\
+         \x20   pub tags: &'static [&'static str],\n\
+         \x20   pub panel_count: usize,\n\
+         \x20   pub br: &'static [u8],\n\
+         }\n\n\
+         pub static BUILTIN_DASHBOARDS: &[BuiltinDashboardMeta] = &[\n",
+    );
     for (idx, (rel, disk_path)) in dash_files.into_iter().enumerate() {
         println!("cargo:rerun-if-changed={}", disk_path.display());
         let raw = fs::read(&disk_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&raw)
+            .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", disk_path.display()));
+        let rel_trimmed = rel.trim_start_matches('/');
+        let folder = if rel_trimmed.starts_with("internal/") {
+            "Internal"
+        } else if rel_trimmed.starts_with("reports/") {
+            "Reports"
+        } else {
+            "General"
+        };
+        let uid = parsed
+            .get("uid")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| panic!("missing uid in {}", disk_path.display()));
+        let title = parsed
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(uid);
+        let tags: Vec<&str> = parsed
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let mut panel_count = 0usize;
+        if let Some(panels) = parsed.get("panels").and_then(|v| v.as_array()) {
+            for p in panels {
+                panel_count += 1;
+                if p.get("type").and_then(|v| v.as_str()) == Some("row")
+                    && let Some(children) = p.get("panels").and_then(|v| v.as_array())
+                {
+                    panel_count += children.len();
+                }
+            }
+        }
+
         let mut br_buf = Vec::new();
         {
             let mut comp = brotli::CompressorWriter::new(&mut br_buf, 4096, 9, 22);
@@ -158,10 +205,14 @@ fn main() {
         }
         let br_path = dash_br_dir.join(format!("{idx}.json.br"));
         fs::write(&br_path, &br_buf).unwrap();
-        let rel_trimmed = rel.trim_start_matches('/');
         dash_rs.push_str(&format!(
-            "    ({:?}, include_bytes!({:?})),\n",
+            "    BuiltinDashboardMeta {{ rel_path: {:?}, uid: {:?}, title: {:?}, folder: {:?}, tags: &{:?}, panel_count: {}, br: include_bytes!({:?}) }},\n",
             rel_trimmed,
+            uid,
+            title,
+            folder,
+            tags,
+            panel_count,
             br_path.to_string_lossy()
         ));
     }

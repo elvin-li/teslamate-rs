@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
+import { LazyEChart } from '../../components/LazyEChart';
 import {
   api,
   ColumnarChargeTelemetry,
@@ -27,34 +28,6 @@ const toLen = (km: number | null | undefined, u: 'km' | 'mi') =>
 const toTemp = (c: number | null | undefined, u: 'C' | 'F') =>
   c == null ? null : Number((u === 'F' ? (c * 9) / 5 + 32 : c).toFixed(1));
 
-function LazyEChartBlock({
-  option,
-  height,
-  onHoverTimeMs,
-}: {
-  option: any;
-  height: number;
-  onHoverTimeMs?: (tsMs: number | null) => void;
-}) {
-  const [Mod, setMod] = useState<any>(null);
-  useEffect(() => {
-    let alive = true;
-    import('../../components/EChart').then((m) => {
-      if (alive) setMod(() => m.EChart);
-    });
-    return () => {
-      alive = false;
-    };
-  }, []);
-  if (!Mod) {
-    return (
-      <div style={{ height: `${height}px` }} class="is-size-7 has-text-grey has-text-centered py-5">
-        …
-      </div>
-    );
-  }
-  return <Mod option={option} height={height} onHoverTimeMs={onHoverTimeMs} />;
-}
 
 export function DriveDetailPanel({
   driveId,
@@ -203,7 +176,7 @@ export function DriveDetailPanel({
         <div class="column is-7">
           <div class="gf-panel" style={{ height: '100%' }}>
             <div class="gf-panel-title">{t(lang, 'detail.chart_title')}</div>
-            <LazyEChartBlock option={mainChartOption} height={280} onHoverTimeMs={setCursorTsMs} />
+            <LazyEChart option={mainChartOption} height={280} onHoverTimeMs={setCursorTsMs} />
           </div>
         </div>
       </div>
@@ -214,7 +187,7 @@ export function DriveDetailPanel({
             <div class="gf-panel-title">
               {lang === 'zh' ? `车内外温度 (°${uTemp})` : `Outside & Inside Temp (°${uTemp})`}
             </div>
-            <LazyEChartBlock
+            <LazyEChart
               height={200}
               option={{
                 tooltip: { trigger: 'axis' },
@@ -236,7 +209,7 @@ export function DriveDetailPanel({
             <div class="gf-panel-title">
               {lang === 'zh' ? `四轮胎压 (${uPress})` : `TPMS Tire Pressure (${uPress})`}
             </div>
-            <LazyEChartBlock
+            <LazyEChart
               height={200}
               option={{
                 tooltip: { trigger: 'axis' },
@@ -464,7 +437,7 @@ export function ChargeDetailPanel({
         <div class="column is-7">
           <div class="gf-panel" style={{ height: '100%' }}>
             <div class="gf-panel-title">{t(lang, 'detail.charge_curve_title')}</div>
-            <LazyEChartBlock
+            <LazyEChart
               height={280}
               option={{
                 tooltip: { trigger: 'axis' },
@@ -537,7 +510,7 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
                 <div class="gf-panel-title">
                   {lang === 'zh' ? `每日里程与充入电量 (${month})` : `Daily Distance & Charging (${month})`}
                 </div>
-                <LazyEChartBlock
+                <LazyEChart
                   height={230}
                   option={{
                     tooltip: { trigger: 'axis' },
@@ -559,7 +532,7 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
             <div class="column is-6" style={{ minWidth: 0 }}>
               <div class="gf-panel" style={{ height: '100%' }}>
                 <div class="gf-panel-title">{lang === 'zh' ? '近 12 个月趋势' : '12-Month Trend'}</div>
-                <LazyEChartBlock
+                <LazyEChart
                   height={230}
                   option={{
                     tooltip: { trigger: 'axis' },

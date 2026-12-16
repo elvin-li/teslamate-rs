@@ -12,7 +12,7 @@ import {
   translatePanelDescription,
 } from '../lib/i18n';
 import { useThemeColors } from '../lib/themeStore';
-import { EChart } from './EChart';
+import { LazyEChart } from './LazyEChart';
 import { StateTimelinePanel } from './GrafanaWidgets';
 import { GeomapPanel } from './grafana/GeomapPanel';
 import { BarGaugePanel, GaugePanel, StatPanel } from './grafana/StatPanel';
@@ -317,7 +317,7 @@ export function GrafanaPanelRenderer({
           onToggleInfo={toggleInfo}
         />
         <div class="gf-pie-wrap">
-          <EChart
+          <LazyEChart
             height={pieChartH}
             option={{
               color: chartPalette,
@@ -451,7 +451,7 @@ export function GrafanaPanelRenderer({
           alignLeft={popoverAlignLeft}
           onToggleInfo={toggleInfo}
         />
-        <EChart
+        <LazyEChart
           height={chartHeight}
           option={{
             tooltip: {
@@ -543,7 +543,7 @@ export function GrafanaPanelRenderer({
           alignLeft={popoverAlignLeft}
           onToggleInfo={toggleInfo}
         />
-        <EChart
+        <LazyEChart
           height={chartHeight}
           option={{
             tooltip: {

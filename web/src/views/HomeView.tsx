@@ -1,13 +1,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import {
   api,
-  BatteryHealthReport,
   BootstrapData,
   CarInfo,
-  ChargeListRow,
-  ChargesSummary,
   dashboardsApi,
-  DriveRow,
   fmtLen,
   fmtPress,
   fmtTemp,
@@ -391,56 +387,38 @@ export function HomeView({
   const [busyCar, setBusyCar] = useState<number | null>(null);
   const [incompleteMap, setIncompleteMap] = useState<Record<number, IncompleteResponse>>({});
   const [err, setErr] = useState<string | null>(null);
-  const [drives30d, setDrives30d] = useState<DriveRow[]>([]);
-  const [drivesLoading, setDrivesLoading] = useState(true);
-  const [charges30d, setCharges30d] = useState<{ items: ChargeListRow[]; summary: ChargesSummary | null }>({
-    items: [],
-    summary: null,
-  });
-  const [battery, setBattery] = useState<BatteryHealthReport | null>(null);
+  const [homeData, setHomeData] = useState<Awaited<ReturnType<typeof api.homeSummary>> | null>(null);
+  const [homeLoading, setHomeLoading] = useState(true);
 
   const activeCars = cars.filter((c) => c.settings.enabled);
   const primaryCarId = activeCars[0]?.car.id ?? null;
 
   useEffect(() => {
-    activeCars.forEach((c) => {
-      dashboardsApi
-        .incomplete(c.car.id)
-        .then((res) => setIncompleteMap((prev) => ({ ...prev, [c.car.id]: res })))
-        .catch(() => {});
-    });
-  }, [activeCars.map((c) => c.car.id).join(',')]);
+    activeCars
+      .filter((c) => c.car.id !== primaryCarId)
+      .forEach((c) => {
+        dashboardsApi
+          .incomplete(c.car.id)
+          .then((res) => setIncompleteMap((prev) => ({ ...prev, [c.car.id]: res })))
+          .catch(() => {});
+      });
+  }, [primaryCarId, activeCars.map((c) => c.car.id).join(',')]);
 
   useEffect(() => {
     if (primaryCarId == null) return;
     let cancelled = false;
-    setDrivesLoading(true);
+    setHomeLoading(true);
     api
-      .drives(primaryCarId, { range: '30d', include_reduced_range: false })
-      .then((rows) => {
-        if (!cancelled) setDrives30d(Array.isArray(rows) ? rows : []);
+      .homeSummary(primaryCarId)
+      .then((res) => {
+        if (cancelled) return;
+        setHomeData(res);
+        setIncompleteMap((prev) => ({ ...prev, [primaryCarId]: res.incomplete }));
       })
       .catch(() => {})
       .finally(() => {
-        if (!cancelled) setDrivesLoading(false);
+        if (!cancelled) setHomeLoading(false);
       });
-    api
-      .charges(primaryCarId, undefined, undefined, '30d')
-      .then((res) => {
-        if (!cancelled) {
-          setCharges30d({
-            items: Array.isArray(res?.items) ? res.items : [],
-            summary: res?.summary ?? null,
-          });
-        }
-      })
-      .catch(() => {});
-    api
-      .batteryHealth(primaryCarId)
-      .then((rep) => {
-        if (!cancelled) setBattery(rep ?? null);
-      })
-      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -542,18 +520,18 @@ export function HomeView({
         const isMi = settings.unit_of_length === 'mi';
         const distUnit = isMi ? 'mi' : 'km';
 
-        // `/api/drives` already returns distance in `settings.unit_of_length`.
-        const totalDist = drives30d.reduce((acc, d) => acc + (Number(d.distance) || 0), 0);
-        const totalMin = drives30d.reduce((acc, d) => acc + (Number(d.duration_min) || 0), 0);
-        const totalKwhUsed = drives30d.reduce((acc, d) => acc + (Number(d.consumption_kwh) || 0), 0);
+        const kpi = homeData?.kpi_30d;
+        const totalDist = Number(kpi?.total_distance) || 0;
+        const totalMin = Number(kpi?.total_duration_min) || 0;
+        const driveCount = Number(kpi?.drive_count) || 0;
+        const totalKwhUsed = Number(kpi?.total_consumption_kwh) || 0;
         const avgKwhPer100 =
           totalDist > 0.1 ? (totalKwhUsed / totalDist) * 100 : 0;
 
-        const addedKwh = Number(charges30d.summary?.total_added_kwh) ||
-          charges30d.items.reduce((acc, c) => acc + (Number(c.charge_energy_added) || 0), 0);
-        const totalCost = Number(charges30d.summary?.total_cost) ||
-          charges30d.items.reduce((acc, c) => acc + (Number(c.cost) || 0), 0);
+        const addedKwh = Number(kpi?.total_added_kwh) || 0;
+        const totalCost = Number(kpi?.total_cost) || 0;
 
+        const battery = homeData?.battery ?? null;
         const usableNow =
           battery?.current_capacity_kwh ??
           battery?.latest_usable_kwh ??
@@ -568,10 +546,8 @@ export function HomeView({
             ? (usableNow / usableNew) * 100
             : null);
 
-        const recentDrives = [...drives30d]
-          .sort((a, b) => (b.start_date_ts || 0) - (a.start_date_ts || 0))
-          .slice(0, 5);
-        const recentCharges = charges30d.items.slice(0, 5);
+        const recentDrives = homeData?.recent_drives ?? [];
+        const recentCharges = homeData?.recent_charges ?? [];
         const fmtShortDate = (raw: string | number) => {
           let input: string | number = raw;
           if (typeof raw === 'string') {
@@ -596,14 +572,14 @@ export function HomeView({
               <div class="tm-bento-card" onClick={() => onOpenDashboard('Y8upc6ZRk', primaryCarId)}>
                 <div class="tm-bento-label">{t(lang, 'home.kpi_30d_distance')}</div>
                 <div class="tm-bento-value is-tabular">
-                  {drivesLoading ? '…' : Math.round(totalDist).toLocaleString('en-US')}{' '}
+                  {homeLoading ? '…' : Math.round(totalDist).toLocaleString('en-US')}{' '}
                   <span class="tm-bento-unit">{distUnit}</span>
                 </div>
                 <div class="tm-bento-sub is-tabular">
-                  {drivesLoading
+                  {homeLoading
                     ? t(lang, 'common.loading')
                     : t(lang, 'home.kpi_30d_drives_sub', {
-                        n: drives30d.length,
+                        n: driveCount,
                         h: (totalMin / 60).toFixed(1),
                       })}
                 </div>
@@ -612,11 +588,11 @@ export function HomeView({
               <div class="tm-bento-card" onClick={() => onOpenDashboard('fu4SiQgWz', primaryCarId)}>
                 <div class="tm-bento-label">{t(lang, 'home.kpi_efficiency')}</div>
                 <div class="tm-bento-value is-tabular">
-                  {drivesLoading ? '…' : avgKwhPer100 > 0 ? avgKwhPer100.toFixed(1) : '—'}{' '}
+                  {homeLoading ? '…' : avgKwhPer100 > 0 ? avgKwhPer100.toFixed(1) : '—'}{' '}
                   <span class="tm-bento-unit">kWh/100{distUnit}</span>
                 </div>
                 <div class="tm-bento-sub is-tabular">
-                  {drivesLoading ? t(lang, 'common.loading') : t(lang, 'home.kpi_eff_sub', { kwh: totalKwhUsed.toFixed(1) })}
+                  {homeLoading ? t(lang, 'common.loading') : t(lang, 'home.kpi_eff_sub', { kwh: totalKwhUsed.toFixed(1) })}
                 </div>
               </div>
 
@@ -658,7 +634,7 @@ export function HomeView({
                     {t(lang, 'home.view_all')}
                   </button>
                 </div>
-                {drivesLoading ? (
+                {homeLoading ? (
                   <p class="is-size-7 has-text-grey py-3">{t(lang, 'common.loading')}</p>
                 ) : recentDrives.length === 0 ? (
                   <p class="is-size-7 has-text-grey py-3">{t(lang, 'home.no_recent')}</p>

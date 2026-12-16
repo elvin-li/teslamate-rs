@@ -6,7 +6,7 @@ import {
   resolveFieldConfig,
 } from '../../lib/grafanaTransforms';
 import { t, translateGrafanaLabel } from '../../lib/i18n';
-import { EChart } from '../EChart';
+import { LazyEChart } from '../LazyEChart';
 import { GrafanaPanelBaseContext, PanelHeader, resolveColLabel, trimTrailingComma } from './utils';
 
 interface SeriesCandidate {
@@ -472,7 +472,7 @@ export function TimeSeriesPanel({
         onToggleInfo={onToggleInfo}
       />
       {option ? (
-        <EChart
+        <LazyEChart
           height={chartHeight}
           onHoverTimeMs={hasTimeX ? onHoverTimeMs : undefined}
           option={option}

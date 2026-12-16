@@ -42,8 +42,11 @@
 @forward "bulma/sass/elements/tag";
 @forward "bulma/sass/elements/title";
 @forward "bulma/sass/form";
-@forward "bulma/sass/grid";
-@forward "bulma/sass/helpers";
+@forward "bulma/sass/grid/columns";
+@forward "bulma/sass/helpers/flexbox";
+@forward "bulma/sass/helpers/spacing";
+@forward "bulma/sass/helpers/typography";
+@forward "bulma/sass/helpers/visibility";
 @forward "bulma/sass/layout/container";
 @forward "bulma/sass/layout/section";
 @use "./tokens";

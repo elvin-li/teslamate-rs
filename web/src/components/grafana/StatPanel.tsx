@@ -8,7 +8,7 @@ import {
   resolveSemanticThresholdColor,
 } from '../../lib/grafanaTransforms';
 import { t, translateGrafanaLabel, translatePanelDescription } from '../../lib/i18n';
-import { EChart } from '../EChart';
+import { LazyEChart } from '../LazyEChart';
 import {
   GrafanaPanelBaseContext,
   interpolateCellName,
@@ -292,7 +292,7 @@ export function GaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         alignLeft={popoverAlignLeft}
         onToggleInfo={onToggleInfo}
       />
-      <EChart
+      <LazyEChart
         height={chartHeight}
         option={{
           tooltip: { show: false },

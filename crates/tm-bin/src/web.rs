@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
-use axum::http::{StatusCode, header};
+use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
@@ -24,10 +25,10 @@ use tm_db::accounts::{
     set_car_account_override, update_account,
 };
 use tm_db::analytics::{
-    DrivesFilter, get_battery_health_v2, get_charge_telemetry, get_drive_speed_bands,
-    get_drive_telemetry, get_footprint, get_frequent_places, get_monthly_report, list_charges,
-    list_drives, list_drives_picker, list_incomplete_records, summarize_charge_rows,
-    update_charge_cost,
+    DrivesFilter, HomeSummaryResponse, get_battery_health_v2, get_charge_telemetry,
+    get_drive_speed_bands, get_drive_telemetry, get_footprint, get_frequent_places,
+    get_home_summary, get_monthly_report, list_charges, list_drives, list_drives_picker,
+    list_incomplete_records, summarize_charge_rows, update_charge_cost,
 };
 use tm_db::maintenance::{
     MaintenanceReport, MergeCarsResult, MergeChargesResult, MergeDrivesResult, delete_charges,
@@ -56,14 +57,13 @@ use crate::cloud_backup::{
     save_config as save_cloud_config,
 };
 use crate::grafana_store::DashboardListItem;
-use tm_db::grafana_engine::{
-    GrafanaQueryRequest, GrafanaQueryResponse, NormalizedDashboard,
-};
+use tm_db::grafana_engine::{GrafanaQueryRequest, NormalizedDashboard};
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/bootstrap", get(bootstrap))
+        .route("/api/home-summary", get(home_summary))
         .route("/api/cars/{id}/live", get(car_live))
         .route("/api/cars/{id}/sleep", post(car_sleep))
         .route("/api/cars/{id}/resume", post(car_resume))
@@ -121,7 +121,58 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/cloud-backup/prune", post(cloud_prune))
         .route("/ws/live", get(ws_live))
         .fallback(assets::serve_static)
+        .layer(middleware::from_fn(compress_api_json))
         .with_state(state)
+}
+
+async fn compress_api_json(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let accepts_gzip = req
+        .headers()
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| enc.split(',').any(|p| p.trim().starts_with("gzip")));
+    let eligible = accepts_gzip && path.starts_with("/api/") && !path.ends_with("/download");
+
+    let mut res = next.run(req).await;
+    if !eligible
+        || res.status() != StatusCode::OK
+        || res.headers().contains_key(header::CONTENT_ENCODING)
+    {
+        return res;
+    }
+
+    let is_json = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json"));
+    if !is_json {
+        return res;
+    }
+
+    let body = std::mem::replace(res.body_mut(), Body::empty());
+    let Ok(raw) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+        return res;
+    };
+    if raw.len() < 1024 {
+        *res.body_mut() = Body::from(raw);
+        return res;
+    }
+    if let Ok(gz) = crate::grafana_store::gzip_bytes_fast(&raw)
+        && gz.len() < raw.len()
+    {
+        let headers = res.headers_mut();
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        if let Ok(len_val) = HeaderValue::from_str(&gz.len().to_string()) {
+            headers.insert(header::CONTENT_LENGTH, len_val);
+        }
+        *res.body_mut() = Body::from(gz);
+    } else {
+        *res.body_mut() = Body::from(raw);
+    }
+    res
 }
 
 type ApiRes<T> = Result<Json<T>, (StatusCode, String)>;
@@ -493,6 +544,25 @@ async fn battery_health(
         .await
         .map_err(db_err)?;
     Ok(Json(report))
+}
+
+async fn home_summary(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CarIdQuery>,
+) -> ApiRes<HomeSummaryResponse> {
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let (from, to) = parse_list_bounds(None, None, Some("30d"));
+    let summary = get_home_summary(
+        &state.pool,
+        q.car_id,
+        from,
+        to,
+        settings.unit_of_length,
+        settings.preferred_range,
+    )
+    .await
+    .map_err(db_err)?;
+    Ok(Json(summary))
 }
 
 #[derive(Deserialize)]
@@ -1484,15 +1554,28 @@ async fn grafana_dashboard_get(
 
 async fn grafana_dashboard_query(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(uid): Path<String>,
     Json(req): Json<GrafanaQueryRequest>,
-) -> ApiRes<Arc<GrafanaQueryResponse>> {
-    let res = state
+) -> Result<Response, (StatusCode, String)> {
+    let accepts_gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| enc.split(',').any(|p| p.trim().starts_with("gzip")));
+    let (body, is_gzip) = state
         .grafana
-        .query(&state.pool, &uid, &req)
+        .query_encoded(&state.pool, &uid, &req, accepts_gzip)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(res))
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .header(header::VARY, HeaderValue::from_static("Accept-Encoding"))
+        .header(header::CONTENT_LENGTH, body.len().to_string());
+    if is_gzip {
+        builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    Ok(builder.body(Body::from(body)).unwrap())
 }
 
 async fn grafana_sync_upstream(
