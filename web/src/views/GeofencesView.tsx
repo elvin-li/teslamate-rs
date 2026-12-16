@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'preact/hooks';
-import { api, Geofence, VehicleSummary } from '../lib/api';
+import { api, Geofence } from '../lib/api';
+import { useLiveSummaries } from '../lib/liveStore';
 import { OsmMap } from '../components/GrafanaWidgets';
 import { Lang, t } from '../lib/i18n';
 
 interface Props {
   geofences: Geofence[];
-  summaries: Record<string, VehicleSummary>;
   lang: Lang;
   initialRoute?: { editId?: number; lat?: number; lon?: number; nonce: number } | null;
   onNavigateHome: () => void;
@@ -22,7 +22,8 @@ const EMPTY_FORM: Omit<Geofence, 'id'> = {
   billing_type: 'per_kwh',
 };
 
-export function GeofencesView({ geofences, summaries, lang, initialRoute, onNavigateHome, onUpdated }: Props) {
+export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, onUpdated }: Props) {
+  const summaries = useLiveSummaries();
   const firstSummary = Object.values(summaries)[0];
   const [editId, setEditId] = useState<number | null>(null);
   const [form, setForm] = useState<Omit<Geofence, 'id'>>(() => ({

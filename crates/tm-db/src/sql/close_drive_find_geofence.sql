@@ -1,4 +1,3 @@
--- Aligned with upstream PR #5881 (close_drive/find_geofence.sql).
 SELECT g.id
 FROM public.geofences g
 JOIN public.positions p ON p.id = $1

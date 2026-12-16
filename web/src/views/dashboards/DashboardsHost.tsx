@@ -22,20 +22,27 @@ interface Props {
   settings: GlobalSettings;
   lang: Lang;
   showDashboardSelect?: boolean;
+  initialVars?: Record<string, string>;
+  initialTimeRange?: TimeRangeQuery;
+  initNonce?: number;
   onNavigateHome: () => void;
-  onSelectDashboard: (uid: string) => void;
+  onSelectDashboard: (
+    uid: string,
+    opts?: { vars?: Record<string, string>; timeRange?: TimeRangeQuery }
+  ) => void;
   onSelectCarId: (carId: number) => void;
   onOpenGeofenceLink?: (href: string) => void;
 }
 
+const STATIC_LIFETIME_UIDS = new Set(['monthly-report', 'jchmRiqUfXgTM', 'jchmDbInfo']);
+
 function mapTimeFromToPresetKey(timeFrom?: string): string | undefined {
   if (!timeFrom) return undefined;
   const r = timeFrom.replace(/^now-/, '').trim();
-  if (r === '6h' || r === '24h' || r === '7d' || r === '30d' || r === '90d' || r === '1y' || r === 'all') {
+  if (r === '6h' || r === '24h' || r === '7d' || r === '30d' || r === '90d' || r === '6M' || r === '1y' || r === 'all') {
     return r;
   }
   if (r === '3M') return '90d';
-  if (r === '6M') return '1y';
   if (/^\d+y$/.test(r)) {
     const yrs = parseInt(r, 10);
     return yrs <= 1 ? '1y' : 'all';
@@ -51,12 +58,15 @@ export function DashboardsHost({
   settings,
   lang,
   showDashboardSelect = false,
+  initialVars,
+  initialTimeRange,
+  initNonce = 0,
   onNavigateHome,
   onSelectDashboard,
   onSelectCarId,
   onOpenGeofenceLink,
 }: Props) {
-  const [timeRange, setTimeRange] = useState<TimeRangeQuery>({});
+  const [timeRange, setTimeRange] = useState<TimeRangeQuery>(() => initialTimeRange || {});
   const [defaultRangeKey, setDefaultRangeKey] = useState<string | undefined>(undefined);
   const [driveDetailId, setDriveDetailId] = useState<number | null>(null);
   const [chargeDetailId, setChargeDetailId] = useState<number | null>(null);
@@ -64,9 +74,9 @@ export function DashboardsHost({
   useEffect(() => {
     setDriveDetailId(null);
     setChargeDetailId(null);
-    setTimeRange({});
+    setTimeRange(initialTimeRange || {});
     setDefaultRangeKey(undefined);
-  }, [uid]);
+  }, [uid, initNonce]);
 
   const currentItem = dashboards.find((d) => d.uid === uid);
   const currentCar = cars.find((c) => c.car.id === carId);
@@ -132,7 +142,7 @@ export function DashboardsHost({
             )}
           </div>
 
-          {uid !== 'monthly-report' && (
+          {!STATIC_LIFETIME_UIDS.has(uid) && (
             <TimeRangeBar
               value={timeRange}
               defaultRangeKey={defaultRangeKey}
@@ -161,16 +171,18 @@ export function DashboardsHost({
         <MonthlyReportDashboardView carId={carId} settings={settings} lang={lang} />
       ) : (
         <GrafanaDashboardView
+          key={uid}
           uid={uid}
           carId={carId}
           carName={carName}
           settings={settings}
           timeRange={timeRange}
+          initialVars={initialVars}
           lang={lang}
           onDashLoaded={(tf) => setDefaultRangeKey(mapTimeFromToPresetKey(tf))}
           onOpenDrive={(id) => setDriveDetailId(id)}
           onOpenCharge={(id) => setChargeDetailId(id)}
-          onOpenDashboard={(u) => onSelectDashboard(u)}
+          onOpenDashboard={(u, opts) => onSelectDashboard(u, opts)}
           onOpenGeofenceLink={onOpenGeofenceLink}
         />
       )}

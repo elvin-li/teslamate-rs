@@ -1,7 +1,7 @@
+pub mod accounts;
 pub mod analytics;
 pub mod batcher;
 pub mod close_drive;
-pub mod dashboards;
 pub mod error;
 pub mod grafana_engine;
 pub mod maintenance;

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tm-core = { path = "../tm-core" }
 sqlx.workspace = true
 tokio.workspace = true
 futures-util.workspace = true

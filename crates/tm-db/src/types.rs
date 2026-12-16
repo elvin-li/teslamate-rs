@@ -243,3 +243,27 @@ pub struct AddressRow {
     pub osm_id: Option<i64>,
     pub osm_type: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct AccountRow {
+    pub id: i32,
+    pub label: String,
+    pub region: String,
+    pub access: Option<Vec<u8>>,
+    pub refresh: Option<Vec<u8>>,
+    pub enabled: bool,
+    pub is_primary: bool,
+    pub last_synced_at: Option<NaiveDateTime>,
+    pub last_error: Option<String>,
+    pub inserted_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CarAccountRow {
+    pub car_id: i16,
+    pub account_id: i32,
+    pub remote_eid: i64,
+    pub manual_override: bool,
+    pub last_seen_at: NaiveDateTime,
+}

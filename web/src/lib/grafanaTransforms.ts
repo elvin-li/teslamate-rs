@@ -34,7 +34,18 @@ export interface ResolvedFieldConfig {
   cellGaugeMode?: 'basic' | 'gradient' | 'lcd';
   axisPlacement?: 'auto' | 'left' | 'right' | 'hidden';
   axisLabel?: string;
+  axisSoftMin?: number;
+  axisSoftMax?: number;
+  axisCenteredZero?: boolean;
   drawStyle?: 'line' | 'bars' | 'points';
+  xyShow?: 'points' | 'lines' | 'points+lines';
+  pointSize?: number;
+  colorMode?: string;
+  lineInterpolation?: 'linear' | 'smooth' | 'stepBefore' | 'stepAfter';
+  fillBelowTo?: string;
+  gradientMode?: string;
+  spanNulls?: boolean | number;
+  thresholdsStyleMode?: string;
   fillOpacity?: number;
   lineWidth?: number;
   showPoints?: 'auto' | 'always' | 'never';
@@ -268,6 +279,9 @@ function extractDynamicConfig(
 
   if (thresholdSteps.length > 0) {
     thresholdSteps.sort((a, b) => (a.value ?? -Infinity) - (b.value ?? -Infinity));
+    if (!thresholdSteps.some((s) => s.value == null)) {
+      thresholdSteps.unshift({ color: 'red', value: null });
+    }
     dynamicConfig.thresholds = { mode: 'absolute', steps: thresholdSteps };
   }
 
@@ -557,14 +571,14 @@ export function applyGrafanaTransformations(
   return { table, dynamicConfig, dataFrames };
 }
 
-function overrideMatchesColumn(matcher: any, col: TableColumn): boolean {
+function overrideMatchesColumn(matcher: any, col: TableColumn, currentDisplayName?: string): boolean {
   if (!matcher) return false;
   if (matcher.id === 'byName') {
-    return matcher.options === col.name;
+    return matcher.options === col.name || (currentDisplayName !== undefined && matcher.options === currentDisplayName);
   }
   if (matcher.id === 'byRegexp') {
     const re = compileGrafanaPattern(matcher.options);
-    return re ? re.test(col.name) : false;
+    return re ? re.test(col.name) || (currentDisplayName !== undefined && re.test(currentDisplayName)) : false;
   }
   if (matcher.id === 'byFrameRefID') {
     return Boolean(col.refId && col.refId === matcher.options);
@@ -576,22 +590,25 @@ export function resolveFieldConfig(
   panel: any,
   col: TableColumn,
   vars: Record<string, string> = {},
-  dynamicConfig?: DynamicPanelConfig
+  dynamicConfig?: DynamicPanelConfig,
+  varTexts: Record<string, string> = {}
 ): ResolvedFieldConfig {
   const defs = panel.field_config?.defaults || {};
-  const defDisplayName = defs.displayName ? interpolateVarString(defs.displayName, vars) : undefined;
+  const defDisplayName = defs.displayName ? interpolateVarString(defs.displayName, vars, varTexts) : undefined;
+  const defColorMode = defs.color?.mode;
   const out: ResolvedFieldConfig = {
     displayName:
       defDisplayName && !defDisplayName.includes('__cell_') ? defDisplayName : undefined,
-    unit: defs.unit ? interpolateVarString(defs.unit, vars) : undefined,
+    unit: defs.unit ? interpolateVarString(defs.unit, vars, varTexts) : undefined,
     decimals: defs.decimals != null ? Number(defs.decimals) : undefined,
     color: defs.color?.fixedColor ? mapGrafanaColorName(defs.color.fixedColor) : undefined,
+    colorMode: defColorMode,
     thresholds: dynamicConfig?.thresholds || defs.thresholds,
     min: dynamicConfig?.min ?? (defs.min != null ? Number(defs.min) : undefined),
     max: dynamicConfig?.max ?? (defs.max != null ? Number(defs.max) : undefined),
     noValue: defs.noValue || undefined,
     mappings: Array.isArray(defs.mappings) ? defs.mappings : undefined,
-    hidden: false,
+    hidden: Boolean(defs.custom?.hideFrom?.viz || defs.custom?.hidden),
     align: defs.custom?.align,
     minWidth: defs.custom?.minWidth != null ? Number(defs.custom.minWidth) : undefined,
     cellColorText: defs.custom?.cellOptions?.type === 'color-text',
@@ -601,24 +618,39 @@ export function resolveFieldConfig(
         : undefined,
     axisPlacement: defs.custom?.axisPlacement,
     axisLabel: defs.custom?.axisLabel,
+    axisSoftMin: defs.custom?.axisSoftMin != null ? Number(defs.custom.axisSoftMin) : undefined,
+    axisSoftMax: defs.custom?.axisSoftMax != null ? Number(defs.custom.axisSoftMax) : undefined,
+    axisCenteredZero: defs.custom?.axisCenteredZero != null ? Boolean(defs.custom.axisCenteredZero) : undefined,
     drawStyle: defs.custom?.drawStyle,
+    xyShow: defs.custom?.show,
+    pointSize:
+      defs.custom?.pointSize?.fixed != null
+        ? Number(defs.custom.pointSize.fixed)
+        : defs.custom?.pointSize != null && typeof defs.custom.pointSize === 'number'
+        ? Number(defs.custom.pointSize)
+        : undefined,
+    lineInterpolation: defs.custom?.lineInterpolation,
+    fillBelowTo: defs.custom?.fillBelowTo,
+    gradientMode: defs.custom?.gradientMode,
+    spanNulls: defs.custom?.spanNulls,
+    thresholdsStyleMode: defs.custom?.thresholdsStyle?.mode,
     fillOpacity: defs.custom?.fillOpacity != null ? Number(defs.custom.fillOpacity) : undefined,
     lineWidth: defs.custom?.lineWidth != null ? Number(defs.custom.lineWidth) : undefined,
     showPoints: defs.custom?.showPoints,
-    lineStyle: defs.custom?.lineStyle?.fill,
+    lineStyle: defs.custom?.lineStyle?.fill || (typeof defs.custom?.lineStyle === 'string' ? defs.custom.lineStyle : undefined),
     links: Array.isArray(defs.links) ? defs.links : undefined,
   };
 
   for (const ov of panel.field_config?.overrides || []) {
-    if (!overrideMatchesColumn(ov.matcher, col)) continue;
+    if (!overrideMatchesColumn(ov.matcher, col, out.displayName)) continue;
     for (const prop of ov.properties || []) {
       const val = prop.value;
       switch (prop.id) {
         case 'displayName':
-          out.displayName = typeof val === 'string' ? interpolateVarString(val, vars) : val;
+          out.displayName = typeof val === 'string' ? interpolateVarString(val, vars, varTexts) : val;
           break;
         case 'unit':
-          out.unit = typeof val === 'string' ? interpolateVarString(val, vars) : val;
+          out.unit = typeof val === 'string' ? interpolateVarString(val, vars, varTexts) : val;
           break;
         case 'decimals':
           out.decimals = val != null ? Number(val) : undefined;
@@ -642,6 +674,7 @@ export function resolveFieldConfig(
           out.links = Array.isArray(val) ? val : out.links;
           break;
         case 'color':
+          if (val?.mode) out.colorMode = val.mode;
           if (val?.fixedColor) out.color = mapGrafanaColorName(val.fixedColor);
           break;
         case 'custom.hideFrom.viz':
@@ -665,8 +698,41 @@ export function resolveFieldConfig(
         case 'custom.axisLabel':
           out.axisLabel = val;
           break;
+        case 'custom.axisSoftMin':
+          out.axisSoftMin = val != null ? Number(val) : undefined;
+          break;
+        case 'custom.axisSoftMax':
+          out.axisSoftMax = val != null ? Number(val) : undefined;
+          break;
+        case 'custom.axisCenteredZero':
+          out.axisCenteredZero = val != null ? Boolean(val) : undefined;
+          break;
         case 'custom.drawStyle':
           out.drawStyle = val;
+          break;
+        case 'custom.show':
+          out.xyShow = val;
+          break;
+        case 'custom.pointSize':
+        case 'custom.pointSize.fixed':
+          if (typeof val === 'number') out.pointSize = val;
+          else if (val?.fixed != null) out.pointSize = Number(val.fixed);
+          break;
+        case 'custom.lineInterpolation':
+          out.lineInterpolation = val;
+          break;
+        case 'custom.fillBelowTo':
+          out.fillBelowTo = val;
+          break;
+        case 'custom.gradientMode':
+          out.gradientMode = val;
+          break;
+        case 'custom.spanNulls':
+          out.spanNulls = val;
+          break;
+        case 'custom.thresholdsStyle':
+        case 'custom.thresholdsStyle.mode':
+          out.thresholdsStyleMode = typeof val === 'string' ? val : val?.mode;
           break;
         case 'custom.fillOpacity':
           out.fillOpacity = val != null ? Number(val) : undefined;
@@ -678,7 +744,7 @@ export function resolveFieldConfig(
           out.showPoints = val;
           break;
         case 'custom.lineStyle':
-          out.lineStyle = val?.fill || val;
+          out.lineStyle = val?.fill || (typeof val === 'string' ? val : undefined);
           break;
       }
     }
@@ -687,9 +753,11 @@ export function resolveFieldConfig(
   return out;
 }
 
-function interpolateVarString(s: string, vars: Record<string, string>): string {
+function interpolateVarString(s: string, vars: Record<string, string>, varTexts?: Record<string, string>): string {
   return s
-    .replace(/\$\{([a-zA-Z0-9_]+)(?::[^}]+)?\}/g, (_, k) => vars[k] ?? `$${k}`)
+    .replace(/\$\{([a-zA-Z0-9_]+)(?::([^}]+))?\}/g, (_, k, fmt) =>
+      fmt === 'text' ? (varTexts?.[k] ?? vars[k] ?? `$${k}`) : (vars[k] ?? `$${k}`)
+    )
     .replace(/\$([a-zA-Z0-9_]+)/g, (_, k) => vars[k] ?? `$${k}`);
 }
 
@@ -743,7 +811,8 @@ export function formatGrafanaValue(
   unit?: string,
   decimals?: number,
   settings?: GlobalSettings,
-  mappings?: any[]
+  mappings?: any[],
+  lang?: 'en' | 'zh'
 ): string {
   const mapped = applyValueMappings(val, mappings);
   if (mapped) return mapped.text;
@@ -751,8 +820,12 @@ export function formatGrafanaValue(
   if (val == null || val === '') return '—';
 
   if (unit === 'bool_on_off') {
-    const b = val === true || val === 1 || val === 'true' || val === '1' || val === 'on';
-    return b ? 'On' : 'Off';
+    const b =
+      val === true ||
+      val === 'true' ||
+      val === 'on' ||
+      (typeof val === 'number' ? val !== 0 : Number(val) > 0);
+    return lang === 'zh' ? (b ? '开' : '关') : b ? 'On' : 'Off';
   }
 
   if (typeof val === 'string') {
@@ -761,6 +834,13 @@ export function formatGrafanaValue(
     }
     if (unit?.startsWith('time:') && /^\d+$/.test(val)) {
       return fmtDatePattern(Number(val), unit.slice(5).trim());
+    }
+    const strUnitMatch =
+      /^(-?\d{4,})(\.\d+)?(\s+(?:km|mi|kWh|MWh|Wh\/km|Wh\/mi|m|ft|km\/h|mph|kW|W|V|A))$/.exec(
+        val.trim()
+      );
+    if (strUnitMatch) {
+      return `${Number(strUnitMatch[1]).toLocaleString('en-US')}${strUnitMatch[2] || ''}${strUnitMatch[3]}`;
     }
     return val;
   }
@@ -773,6 +853,8 @@ export function formatGrafanaValue(
   }
 
   const dec = decimals ?? (Math.abs(num) >= 100 ? 0 : Math.abs(num) >= 10 ? 1 : 2);
+  const fmtNum = (n: number, d: number) =>
+    n.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
   switch (unit) {
     case 'percent':
     case '%':
@@ -780,39 +862,39 @@ export function formatGrafanaValue(
     case 'percentunit':
       return `${(num * 100).toFixed(decimals ?? 1)}%`;
     case 'kwatth':
-      return `${num.toFixed(decimals ?? 2)} kWh`;
+      return `${fmtNum(num, decimals ?? 2)} kWh`;
     case 'kwatt':
-      return `${num.toFixed(decimals ?? 1)} kW`;
+      return `${fmtNum(num, decimals ?? 1)} kW`;
     case 'watt':
-      return `${num.toFixed(decimals ?? 0)} W`;
+      return `${fmtNum(num, decimals ?? 0)} W`;
     case 'volt':
-      return `${num.toFixed(decimals ?? 0)} V`;
+      return `${fmtNum(num, decimals ?? 0)} V`;
     case 'amp':
-      return `${num.toFixed(decimals ?? 0)} A`;
+      return `${fmtNum(num, decimals ?? 0)} A`;
     case 'Wh/km':
     case 'Wh/mi':
-      return `${num.toFixed(decimals ?? 0)} ${unit}`;
+      return `${fmtNum(num, decimals ?? 0)} ${unit}`;
     case 'lengthkm':
     case 'km':
-      return `${num.toFixed(decimals ?? 1)} km`;
+      return `${fmtNum(num, decimals ?? 1)} km`;
     case 'lengthmi':
     case 'mi':
-      return `${num.toFixed(decimals ?? 1)} mi`;
+      return `${fmtNum(num, decimals ?? 1)} mi`;
     case 'lengthm':
     case 'm': {
       // Grafana uses 'm' for minutes in stat panels & duration overrides, vs 'lengthm' for meters
-      if (unit === 'lengthm') return `${num.toFixed(decimals ?? 0)} m`;
+      if (unit === 'lengthm') return `${fmtNum(num, decimals ?? 0)} m`;
       const mins = Math.round(num);
       if (mins >= 60) return `${Math.floor(mins / 60)}h ${mins % 60}m`;
       return `${mins} min`;
     }
     case 'lengthft':
     case 'feet':
-      return `${num.toFixed(decimals ?? 0)} ft`;
+      return `${fmtNum(num, decimals ?? 0)} ft`;
     case 'velocitykmh':
-      return `${num.toFixed(decimals ?? 0)} km/h`;
+      return `${fmtNum(num, decimals ?? 0)} km/h`;
     case 'velocitymph':
-      return `${num.toFixed(decimals ?? 0)} mph`;
+      return `${fmtNum(num, decimals ?? 0)} mph`;
     case 'celsius':
       return `${num.toFixed(decimals ?? 1)} °C`;
     case 'fahrenheit':
@@ -831,12 +913,22 @@ export function formatGrafanaValue(
       const d = Math.floor(secs / 86400);
       const h = Math.floor((secs % 86400) / 3600);
       const m = Math.floor((secs % 3600) / 60);
+      if (lang === 'zh') {
+        if (d > 0) return `${d}天 ${h}时`;
+        if (h > 0) return `${h}时 ${m}分`;
+        return `${m}分`;
+      }
       if (d > 0) return `${d}d ${h}h`;
       if (h > 0) return `${h}h ${m}m`;
       return `${m}m`;
     }
-    case 'clocks':
-      return `${num.toFixed(decimals ?? 0)} h`;
+    case 'clocks': {
+      const totalSec = Math.max(0, Math.round(num));
+      const h = Math.floor(totalSec / 3600);
+      const m = Math.floor((totalSec % 3600) / 60);
+      const s = totalSec % 60;
+      return `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+    }
     case 'bytes': {
       if (num >= 1024 * 1024 * 1024) return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
       if (num >= 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MiB`;
@@ -851,8 +943,25 @@ export function formatGrafanaValue(
     case 'none':
     case 'string':
     default:
-      return Number.isInteger(num) && decimals == null ? num.toLocaleString() : num.toFixed(dec);
+      return Number.isInteger(num) && decimals == null ? num.toLocaleString('en-US') : fmtNum(num, dec);
   }
+}
+
+export function resolveSemanticThresholdColor(val: any, fieldConfigOrObj: any): string | undefined {
+  const num = Number(val);
+  if (val == null || Number.isNaN(num)) return undefined;
+  const steps = fieldConfigOrObj?.steps || fieldConfigOrObj?.defaults?.thresholds?.steps;
+  if (!Array.isArray(steps) || steps.length <= 1) return undefined;
+  let matchedRawColor: string | undefined;
+  for (const st of steps) {
+    if (st.value == null || num >= Number(st.value)) {
+      matchedRawColor = st.color;
+    }
+  }
+  if (!matchedRawColor || /^(text|white|(?:(?:super|semi|dark|light)-)*blue)$/i.test(String(matchedRawColor))) {
+    return undefined;
+  }
+  return mapGrafanaColorName(matchedRawColor);
 }
 
 export function resolveGrafanaThresholdColor(val: any, fieldConfigOrObj: any): string | undefined {
@@ -880,39 +989,42 @@ export function mapGrafanaColorName(name?: string): string | undefined {
     case '#c7d0d9':
     case '#d8d9da':
     case '#ccccdc':
-      return 'var(--bulma-text-strong)';
+      return isLight ? '#1e293b' : '#e2e8f0';
     case 'green':
     case 'semi-dark-green':
     case 'light-green':
     case 'dark-green':
-      return isLight ? '#2e8b57' : '#73bf69';
+      return isLight ? '#0d9488' : '#34d399';
     case 'super-light-green':
-      return isLight ? '#2e8b57' : '#96d98d';
+      return isLight ? '#10b981' : '#6ee7b7';
     case 'red':
     case 'semi-dark-red':
     case 'light-red':
     case 'dark-red':
-      return isLight ? '#d93648' : '#f2495c';
+      return isLight ? '#dc2626' : '#f87171';
+    case 'super-light-red':
+      return isLight ? '#e11d48' : '#fca5a5';
     case 'yellow':
     case 'semi-dark-yellow':
     case 'light-yellow':
-      return isLight ? '#b87a00' : '#fade2a';
+      return isLight ? '#ca8a04' : '#eab308';
     case 'orange':
     case 'semi-dark-orange':
     case 'light-orange':
     case 'super-light-orange':
-      return isLight ? '#cc5c00' : '#ff9830';
+      return isLight ? '#d97706' : '#f59e0b';
     case 'blue':
     case 'semi-dark-blue':
     case 'light-blue':
     case 'dark-blue':
     case 'super-light-blue':
-      return isLight ? '#2463eb' : '#6e9fff';
+      return isLight ? '#2563eb' : '#60a5fa';
     case 'purple':
     case 'light-purple':
     case 'semi-dark-purple':
     case 'dark-purple':
-      return '#b877d9';
+    case 'super-light-purple':
+      return isLight ? '#6366f1' : '#818cf8';
     default:
       return name;
   }

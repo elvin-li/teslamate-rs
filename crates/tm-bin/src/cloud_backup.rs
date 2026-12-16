@@ -21,9 +21,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tm_crypto_api::Vault;
-use tm_db::{DbConfig, SslConfig};
+use tm_db::DbConfig;
 
-use crate::backup::resolve_pg_dump_bin;
+use crate::backup::{apply_pg_env, resolve_pg_dump_bin};
 
 const CONFIG_FILENAME: &str = ".cloud_backup_config.enc";
 const MAGIC_PLAIN_GZ: u8 = 0x00;
@@ -458,9 +458,19 @@ pub fn decode_chunk(blob: &[u8], encryption_key: Option<&str>) -> Result<Vec<u8>
     Ok(raw)
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
-    hex::encode(digest)
+    hex_encode(&digest)
 }
 
 fn chunk_rel_path(prefix: &str, hash: &str) -> String {
@@ -658,7 +668,7 @@ pub fn sign_s3_v4_headers(
     let k_region = hmac_sha256(&k_date, region.as_bytes());
     let k_service = hmac_sha256(&k_region, b"s3");
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let sig = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let sig = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
 
     let auth = format!(
         "AWS4-HMAC-SHA256 Credential={access_key}/{cred_scope}, SignedHeaders={signed_headers}, Signature={sig}"
@@ -1577,32 +1587,9 @@ pub async fn run_incremental_cloud_backup(
     cmd.arg("--no-owner")
         .arg("--no-privileges")
         .arg("--format=plain")
-        .arg("-h")
-        .arg(&db.host)
-        .arg("-p")
-        .arg(db.port.to_string())
-        .arg("-U")
-        .arg(&db.user)
-        .arg("-d")
-        .arg(&db.name)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    if !db.pass.is_empty() {
-        cmd.env("PGPASSWORD", &db.pass);
-    }
-    match &db.ssl {
-        SslConfig::Disable => {
-            cmd.env("PGSSLMODE", "disable");
-        }
-        SslConfig::NoVerify => {
-            cmd.env("PGSSLMODE", "require");
-        }
-        SslConfig::VerifyPeer { ca_cert_file } => {
-            cmd.env("PGSSLMODE", "verify-full");
-            cmd.env("PGSSLROOTCERT", ca_cert_file);
-        }
-    }
+    apply_pg_env(&mut cmd, &db);
 
     let mut child = cmd
         .spawn()

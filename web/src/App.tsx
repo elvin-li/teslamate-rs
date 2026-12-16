@@ -4,25 +4,81 @@ import {
   BootstrapData,
   grafanaApi,
   GrafanaDashboardListItem,
-  VehicleSummary,
+  TimeRangeQuery,
 } from './lib/api';
+import { initLiveSummaries, patchLiveSummary, useLiveCarSummary } from './lib/liveStore';
 import { TmLogoSvg } from './components/GrafanaWidgets';
 import { NavIcon, NavIconName, TeslaBrandEmblem, TeslaVehicleSvg } from './components/TeslaIcons';
 import { Lang, normalizeLang, t, translateDashboardTitle, translateVehicleState } from './lib/i18n';
 import { HomeView } from './views/HomeView';
 import { GeofencesView } from './views/GeofencesView';
 import { SettingsView } from './views/SettingsView';
-import { DashboardsHost } from './views/dashboards/DashboardsHost';
+
+type DashboardsHostComp = typeof import('./views/dashboards/DashboardsHost').DashboardsHost;
+
+function LazyDashboardsHost(props: Parameters<DashboardsHostComp>[0]) {
+  const [Mod, setMod] = useState<DashboardsHostComp | null>(null);
+  useEffect(() => {
+    let alive = true;
+    import('./views/dashboards/DashboardsHost').then((m) => {
+      if (alive) setMod(() => m.DashboardsHost);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  if (!Mod) {
+    return (
+      <div class="box has-text-centered py-6 is-size-7 has-text-grey">
+        …
+      </div>
+    );
+  }
+  return <Mod {...props} />;
+}
+
+function SidebarCarHead({
+  car,
+  lang,
+  collapsed,
+}: {
+  car: BootstrapData['cars'][number]['car'];
+  lang: Lang;
+  collapsed: boolean;
+}) {
+  const summary = useLiveCarSummary(car.id);
+  const st = summary ? translateVehicleState(lang, summary.state) : null;
+  return (
+    <div class="tm-car-head">
+      <TeslaVehicleSvg
+        model={car.model}
+        exteriorColor={car.exterior_color}
+        vin={car.vin}
+        marketingName={car.marketing_name}
+        wheelType={car.wheel_type}
+        state={summary?.state}
+        width={collapsed ? 44 : 58}
+      />
+      <div class="tm-car-meta">
+        <div class="tm-car-name">{car.name || car.vin}</div>
+        <div class="tm-car-sub is-tabular">
+          {st ? st.label : '—'}
+          {summary?.battery_level != null ? ` · ${summary.battery_level}%` : ''}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 type Section = 'home' | 'dashboards' | 'geofences' | 'settings';
 
 export const THEME_SWATCHES = [
-  { id: 'default', color: '#3b82f6', bgDark: '#0b0e14', surfaceDark: '#131720', bgLight: '#f2f5f9', labelKey: 'set.style_default' },
-  { id: 'midnight', color: '#38bdf8', bgDark: '#060913', surfaceDark: '#0d1323', bgLight: '#eef4fb', labelKey: 'set.style_midnight' },
-  { id: 'emerald', color: '#10b981', bgDark: '#0a110f', surfaceDark: '#111c19', bgLight: '#f2f8f5', labelKey: 'set.style_emerald' },
-  { id: 'crimson', color: '#f43f5e', bgDark: '#0f0c0e', surfaceDark: '#191417', bgLight: '#f9f5f6', labelKey: 'set.style_crimson' },
-  { id: 'nord', color: '#88c0d0', bgDark: '#1b202b', surfaceDark: '#232936', bgLight: '#eceff4', labelKey: 'set.style_nord' },
-  { id: 'amber', color: '#f59e0b', bgDark: '#12100e', surfaceDark: '#1c1915', bgLight: '#faf7f2', labelKey: 'set.style_amber' },
+  { id: 'default', color: '#3b82f6', bgDark: '#0a0d12', surfaceDark: '#141922', bgLight: '#f7f8fa', labelKey: 'set.style_default' },
+  { id: 'midnight', color: '#60a5fa', bgDark: '#080c15', surfaceDark: '#101726', bgLight: '#f3f5f9', labelKey: 'set.style_midnight' },
+  { id: 'emerald', color: '#2dd4bf', bgDark: '#09110e', surfaceDark: '#111c18', bgLight: '#f4f7f5', labelKey: 'set.style_emerald' },
+  { id: 'crimson', color: '#f87171', bgDark: '#100c0d', surfaceDark: '#1a1315', bgLight: '#f8f6f6', labelKey: 'set.style_crimson' },
+  { id: 'nord', color: '#88c0d0', bgDark: '#171c24', surfaceDark: '#202733', bgLight: '#eff2f6', labelKey: 'set.style_nord' },
+  { id: 'amber', color: '#f59e0b', bgDark: '#110f0c', surfaceDark: '#1b1814', bgLight: '#f8f6f2', labelKey: 'set.style_amber' },
 ] as const;
 
 interface SidebarDashSpec {
@@ -108,6 +164,12 @@ export function App() {
   const initialRoute = parseHashRoute();
   const [section, setSection] = useState<Section>(initialRoute.section);
   const [dashUid, setDashUid] = useState<string>(initialRoute.dashUid || 'kOuP_Fggz');
+  const [dashInit, setDashInit] = useState<{
+    uid: string;
+    vars?: Record<string, string>;
+    timeRange?: TimeRangeQuery;
+    nonce: number;
+  } | null>(null);
   const [geoInit, setGeoInit] = useState<{
     editId?: number;
     lat?: number;
@@ -127,7 +189,6 @@ export function App() {
   const [dashList, setDashList] = useState<GrafanaDashboardListItem[]>([]);
   const [boot, setBoot] = useState<BootstrapData | null>(null);
   const [carId, setCarId] = useState<number | null>(null);
-  const [summaries, setSummaries] = useState<Record<string, VehicleSummary>>({});
   const [wsConnected, setWsConnected] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [navLayout, setNavLayout] = useState<'sidebar' | 'classic'>(() =>
@@ -241,7 +302,7 @@ export function App() {
     ]);
     setBoot(data);
     setDashList(list);
-    setSummaries((prev) => ({ ...prev, ...data.summaries }));
+    initLiveSummaries(data.summaries);
     if (data.cars.length > 0) {
       const preferred =
         data.cars.find((c) => c.settings.enabled)?.car.id ?? data.cars[0].car.id;
@@ -346,7 +407,7 @@ export function App() {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.car_id && msg.summary) {
-            setSummaries((prev) => ({ ...prev, [String(msg.car_id)]: msg.summary }));
+            patchLiveSummary(String(msg.car_id), msg.summary);
           }
         } catch {
           // ignore
@@ -374,8 +435,17 @@ export function App() {
     }
   }
 
-  function openDashboard(uid: string, cid?: number) {
+  function openDashboard(
+    uid: string,
+    cid?: number,
+    opts?: { vars?: Record<string, string>; timeRange?: TimeRangeQuery }
+  ) {
     if (cid != null) setCarId(cid);
+    if (opts && (opts.vars || opts.timeRange)) {
+      setDashInit({ uid, vars: opts.vars, timeRange: opts.timeRange, nonce: Date.now() });
+    } else {
+      setDashInit(null);
+    }
     setDashUid(uid);
     navigateSection('dashboards', `#/dashboards/${encodeURIComponent(uid)}`);
   }
@@ -430,8 +500,6 @@ export function App() {
     boot.cars[0]?.car.id ??
     1;
   const activeCarObj = boot.cars.find((c) => c.car.id === activeCarId) || boot.cars[0];
-  const activeSummary = summaries[String(activeCarId)];
-  const activeState = activeSummary ? translateVehicleState(lang, activeSummary.state) : null;
 
   const mobilePageTitle =
     section === 'home'
@@ -449,7 +517,6 @@ export function App() {
       {section === 'home' && (
         <HomeView
           bootstrap={boot}
-          summaries={summaries}
           lang={lang}
           onRefreshBootstrap={refreshBootstrap}
           onOpenDashboard={openDashboard}
@@ -457,7 +524,7 @@ export function App() {
       )}
 
       {section === 'dashboards' && (
-        <DashboardsHost
+        <LazyDashboardsHost
           uid={dashUid}
           dashboards={sidebarDashboards}
           carId={activeCarId}
@@ -465,8 +532,11 @@ export function App() {
           settings={boot.settings}
           lang={lang}
           showDashboardSelect={navLayout === 'classic'}
+          initialVars={dashInit?.uid === dashUid ? dashInit.vars : undefined}
+          initialTimeRange={dashInit?.uid === dashUid ? dashInit.timeRange : undefined}
+          initNonce={dashInit?.uid === dashUid ? dashInit.nonce : 0}
           onNavigateHome={() => navigateSection('home', '#/')}
-          onSelectDashboard={(u) => openDashboard(u)}
+          onSelectDashboard={(u, opts) => openDashboard(u, undefined, opts)}
           onSelectCarId={(cid) => setCarId(cid)}
           onOpenGeofenceLink={handleGeofenceLink}
         />
@@ -475,7 +545,6 @@ export function App() {
       {section === 'geofences' && (
         <GeofencesView
           geofences={boot.geofences}
-          summaries={summaries}
           lang={lang}
           initialRoute={geoInit}
           onNavigateHome={() => navigateSection('home', '#/')}
@@ -553,26 +622,28 @@ export function App() {
                   >
                     {t(lang, 'nav.dashboards')}
                   </a>
-                  <div class="navbar-dropdown tm-dash-dropdown">
-                    <a
-                      class={`navbar-item ${
-                        section === 'dashboards' && dashUid === 'monthly-report' ? 'is-active' : ''
-                      }`}
-                      onClick={() => openDashboard('monthly-report')}
-                    >
-                      {t(lang, 'nav.monthly_report')}
-                    </a>
-                    <hr class="navbar-divider" />
-                    {sidebarDashboards.map((d) => (
+                  {dashOpen && (
+                    <div class="navbar-dropdown tm-dash-dropdown">
                       <a
-                        key={d.uid}
-                        class={`navbar-item ${section === 'dashboards' && dashUid === d.uid ? 'is-active' : ''}`}
-                        onClick={() => openDashboard(d.uid)}
+                        class={`navbar-item ${
+                          section === 'dashboards' && dashUid === 'monthly-report' ? 'is-active' : ''
+                        }`}
+                        onClick={() => openDashboard('monthly-report')}
                       >
-                        {translateDashboardTitle(lang, d.title)}
+                        {t(lang, 'nav.monthly_report')}
                       </a>
-                    ))}
-                  </div>
+                      <hr class="navbar-divider" />
+                      {sidebarDashboards.map((d) => (
+                        <a
+                          key={d.uid}
+                          class={`navbar-item ${section === 'dashboards' && dashUid === d.uid ? 'is-active' : ''}`}
+                          onClick={() => openDashboard(d.uid)}
+                        >
+                          {translateDashboardTitle(lang, d.title)}
+                        </a>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <a
@@ -678,23 +749,7 @@ export function App() {
 
         {activeCarObj && (
           <div class="tm-car-switcher">
-            <div class="tm-car-head">
-              <TeslaVehicleSvg
-                model={activeCarObj.car.model}
-                exteriorColor={activeCarObj.car.exterior_color}
-                state={activeSummary?.state}
-                width={sidebarCollapsed ? 40 : 56}
-              />
-              <div class="tm-car-meta">
-                <div class="tm-car-name">
-                  {activeCarObj.car.name || activeCarObj.car.vin}
-                </div>
-                <div class="tm-car-sub is-tabular">
-                  {activeState ? activeState.label : '—'}
-                  {activeSummary?.battery_level != null ? ` · ${activeSummary.battery_level}%` : ''}
-                </div>
-              </div>
-            </div>
+            <SidebarCarHead car={activeCarObj.car} lang={lang} collapsed={sidebarCollapsed} />
 
             {!sidebarCollapsed && boot.cars.length > 1 && (
               <div class="tm-car-pills" role="group" aria-label="Select vehicle">

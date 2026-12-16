@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use tm_core::{
-    CarSettings, ChargeSnapshot, DriveSnapshot, Effect, InputEvent, StreamSnapshot,
+    CarSettings, ChargeSnapshot, DriveSnapshot, Effect, InputEvent, PreOnlineCheck, StreamSnapshot,
     VehicleDataSnapshot, VehiclePhase, VehicleState, transition,
 };
 
@@ -76,6 +76,7 @@ fn effect_name(e: &Effect) -> &'static str {
         Effect::RecordDbState { .. } => "RecordDbState",
         Effect::StartDrive { .. } => "StartDrive",
         Effect::RecordPosition { .. } => "RecordPosition",
+        Effect::RecordStreamPosition { .. } => "RecordStreamPosition",
         Effect::CloseDrive { .. } => "CloseDrive",
         Effect::RecordOfflineCharge { .. } => "RecordOfflineCharge",
         Effect::StartCharging { .. } => "StartCharging",
@@ -389,4 +390,522 @@ fn driving_offline_15_min_without_range_gain_closes_drive_without_offline_charge
     assert_eq!(state.active_drive_id, None);
     assert!(effects.contains(&Effect::CloseDrive { drive_id: 92 }));
     assert!(!effects.iter().any(|e| matches!(e, Effect::RecordOfflineCharge { .. })));
+}
+
+#[test]
+fn stream_timestamp_does_not_invalidate_vehicle_data_poll() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let mut now_ms = 1_000_000u64;
+    let mut state = VehicleState::new(now_ms);
+    state.phase = VehiclePhase::Driving;
+    state.active_drive_id = Some(55);
+    state.stream_connected = true;
+
+    // Stream frame is ahead of the HTTP poll timestamp by 500ms
+    let frame = StreamSnapshot {
+        timestamp_ms: 2_000_500,
+        latitude: Some(31.2305),
+        longitude: Some(121.4738),
+        speed_kmh: Some(60),
+        shift_state: Some("D".to_owned()),
+        ..Default::default()
+    };
+    let (next, effects) = transition(state, InputEvent::StreamFrame(frame), now_ms, &settings);
+    state = next;
+    assert_eq!(state.last_stream_ts_ms, Some(2_000_500));
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::RecordStreamPosition { drive_id: Some(55), .. })));
+
+    // Subsequent vehicle_data poll at 2_000_000 must still be accepted
+    now_ms += 15_000;
+    let poll = make_driving_snapshot(2_000_000, 290.0, Some("D"));
+    let (next, effects) = transition(state, InputEvent::VehicleData(Box::new(poll)), now_ms, &settings);
+    assert_eq!(next.phase, VehiclePhase::Driving);
+    assert_eq!(next.last_poll_ts_ms, Some(2_000_000));
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::RecordPosition { drive_id: Some(55) })));
+}
+
+#[test]
+fn driving_stream_frame_records_position_and_park_triggers_fetch() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let now_ms = 1_000_000u64;
+    let mut state = VehicleState::new(now_ms);
+    state.phase = VehiclePhase::Driving;
+    state.active_drive_id = Some(77);
+    state.stream_connected = true;
+
+    let moving = StreamSnapshot {
+        timestamp_ms: 1_001_000,
+        latitude: Some(31.2304),
+        longitude: Some(121.4737),
+        speed_kmh: Some(45),
+        shift_state: Some("D".to_owned()),
+        ..Default::default()
+    };
+    let (state, effects) = transition(state, InputEvent::StreamFrame(moving), now_ms, &settings);
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::RecordStreamPosition { drive_id: Some(77), .. })));
+    assert!(!effects.contains(&Effect::FetchVehicleData));
+
+    let parked = StreamSnapshot {
+        timestamp_ms: 1_002_000,
+        latitude: Some(31.2309),
+        longitude: Some(121.4740),
+        speed_kmh: Some(0),
+        shift_state: Some("P".to_owned()),
+        ..Default::default()
+    };
+    let (_state, effects) = transition(state, InputEvent::StreamFrame(parked), now_ms + 1000, &settings);
+    assert!(effects.contains(&Effect::FetchVehicleData));
+    assert!(effects.contains(&Effect::BroadcastSummary));
+}
+
+#[test]
+fn suspended_stream_frame_wakes_on_drive_or_power() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let now_ms = 2_000_000u64;
+    let mut state = VehicleState::new(now_ms);
+    state.phase = VehiclePhase::Suspended;
+    state.stream_connected = true;
+    state.last_poll_ts_ms = Some(1_900_000);
+
+    // Non-zero power while suspended in P wakes immediately to Online and fetches vehicle_data
+    let awake_power = StreamSnapshot {
+        timestamp_ms: 2_000_000,
+        shift_state: Some("P".to_owned()),
+        power_kw: Some(2),
+        ..Default::default()
+    };
+    let (state2, effects2) = transition(
+        state.clone(),
+        InputEvent::StreamFrame(awake_power),
+        now_ms,
+        &settings,
+    );
+    assert_eq!(state2.phase, VehiclePhase::Online);
+    assert!(effects2.contains(&Effect::FetchVehicleData));
+
+    // Shifting to D while suspended starts Driving immediately with initial_frame and polls vehicle_data
+    let shift_d = StreamSnapshot {
+        timestamp_ms: 2_000_500,
+        shift_state: Some("D".to_owned()),
+        latitude: Some(31.2304),
+        longitude: Some(121.4737),
+        ..Default::default()
+    };
+    let (state3, effects3) = transition(state, InputEvent::StreamFrame(shift_d), now_ms, &settings);
+    assert_eq!(state3.phase, VehiclePhase::Driving);
+    assert!(effects3.iter().any(|e| matches!(
+        e,
+        Effect::StartDrive {
+            ts_ms: Some(2_000_500),
+            initial_frame: Some(_)
+        }
+    )));
+    assert!(effects3.contains(&Effect::FetchVehicleData));
+}
+
+#[test]
+fn start_to_online_parked_records_initial_position() {
+    let settings = CarSettings::default();
+    let now_ms = 500_000u64;
+    let state = VehicleState::new(now_ms);
+    let snap = make_driving_snapshot(now_ms as i64, 300.0, None);
+
+    let (next, effects) = transition(state, InputEvent::VehicleData(Box::new(snap)), now_ms, &settings);
+    assert_eq!(next.phase, VehiclePhase::Online);
+    assert!(effects.contains(&Effect::RecordPosition { drive_id: None }));
+    assert!(effects.contains(&Effect::FlushPositions));
+    assert!(effects.contains(&Effect::ConnectStream));
+}
+
+#[test]
+fn online_stream_shift_starts_drive_and_moving_none_shift_does_not_park() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let now_ms = 3_000_000u64;
+    let mut state = VehicleState::new(now_ms);
+    state.phase = VehiclePhase::Online;
+
+    let d_frame = StreamSnapshot {
+        timestamp_ms: 3_000_100,
+        shift_state: Some("D".to_owned()),
+        latitude: Some(31.23),
+        longitude: Some(121.47),
+        speed_kmh: Some(15),
+        ..Default::default()
+    };
+    let (mut state, effects) = transition(state, InputEvent::StreamFrame(d_frame), now_ms, &settings);
+    assert_eq!(state.phase, VehiclePhase::Driving);
+    assert_eq!(state.newest_drive_pos_ts_ms, Some(3_000_100));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::StartDrive {
+            ts_ms: Some(3_000_100),
+            initial_frame: Some(_)
+        }
+    )));
+    state.active_drive_id = Some(88);
+
+    // Moving frame with shift_state: None still records position without triggering park poll
+    let moving_none = StreamSnapshot {
+        timestamp_ms: 3_001_000,
+        shift_state: None,
+        speed_kmh: Some(40),
+        latitude: Some(31.235),
+        longitude: Some(121.475),
+        ..Default::default()
+    };
+    let (state2, effects2) = transition(
+        state,
+        InputEvent::StreamFrame(moving_none),
+        now_ms + 900,
+        &settings,
+    );
+    assert_eq!(state2.newest_drive_pos_ts_ms, Some(3_001_000));
+    assert!(effects2
+        .iter()
+        .any(|e| matches!(e, Effect::RecordStreamPosition { drive_id: Some(88), .. })));
+    assert!(!effects2.contains(&Effect::FetchVehicleData));
+}
+
+#[test]
+fn stale_park_poll_does_not_close_drive_before_newest_stream_frame() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let now_ms = 4_000_000u64;
+    let mut state = VehicleState::new(now_ms);
+    state.phase = VehiclePhase::Driving;
+    state.active_drive_id = Some(99);
+    state.newest_drive_pos_ts_ms = Some(4_005_000);
+
+    let stale_park = make_driving_snapshot(4_002_000, 300.0, None);
+    let (state2, effects2) = transition(
+        state,
+        InputEvent::VehicleData(Box::new(stale_park)),
+        now_ms,
+        &settings,
+    );
+    assert_eq!(state2.phase, VehiclePhase::Driving);
+    assert_eq!(state2.active_drive_id, Some(99));
+    assert!(!effects2.iter().any(|e| matches!(e, Effect::CloseDrive { .. })));
+
+    let fresh_park = make_driving_snapshot(4_006_000, 300.0, Some("P"));
+    let (state3, effects3) = transition(
+        state2,
+        InputEvent::VehicleData(Box::new(fresh_park)),
+        now_ms + 6_000,
+        &settings,
+    );
+    assert_eq!(state3.phase, VehiclePhase::Online);
+    assert_eq!(state3.newest_drive_pos_ts_ms, None);
+    assert!(effects3
+        .iter()
+        .any(|e| matches!(e, Effect::CloseDrive { drive_id: 99 })));
+}
+
+#[test]
+fn retry_after_suppresses_fetch_tick_until_deadline() {
+    let settings = CarSettings::default();
+    let now_ms = 10_000_000u64;
+    let mut state = VehicleState::new(now_ms);
+    state.phase = VehiclePhase::Online;
+
+    let (state, effects) = transition(
+        state,
+        InputEvent::ApiError {
+            retry_after_sec: Some(120),
+            in_service: false,
+            unauthorized: false,
+        },
+        now_ms,
+        &settings,
+    );
+    assert_eq!(state.retry_after_until_ms, Some(now_ms + 120_000));
+    assert!(effects.contains(&Effect::ScheduleFetch { after_ms: 120_000 }));
+
+    let (state2, effects2) = transition(state, InputEvent::FetchTick, now_ms + 30_000, &settings);
+    assert!(!effects2.contains(&Effect::FetchVehicleData));
+    assert!(!effects2.contains(&Effect::PollVehicleSummary));
+    assert!(effects2.contains(&Effect::ScheduleFetch { after_ms: 90_000 }));
+
+    let (state3, effects3) = transition(state2, InputEvent::FetchTick, now_ms + 120_001, &settings);
+    assert_eq!(state3.retry_after_until_ms, None);
+    assert!(effects3.contains(&Effect::FetchVehicleData));
+}
+
+#[test]
+fn stream_connected_and_stopped_events_update_flag_cleanly() {
+    let settings = CarSettings::default();
+    let now_ms = 1_000u64;
+    let mut state = VehicleState::new(now_ms);
+    state.phase = VehiclePhase::Asleep;
+    state.pre_online_check = PreOnlineCheck::Probing;
+
+    let (state, _) = transition(state, InputEvent::StreamConnected, now_ms, &settings);
+    assert!(state.stream_connected);
+
+    let (state, _) = transition(state, InputEvent::StreamStopped, now_ms + 500, &settings);
+    assert!(!state.stream_connected);
+    assert_eq!(state.pre_online_check, PreOnlineCheck::Idle);
+}
+
+#[test]
+fn suppress_stream_charge_detect_prevents_parked_negative_power_loop() {
+    let settings = CarSettings::default();
+    let now_ms = 5_000_000u64;
+    let mut state = VehicleState::new(now_ms);
+    state.phase = VehiclePhase::Online;
+
+    // Non-charging negative power (e.g. battery conditioning / measurement noise) sets suppress flag
+    let mut snap = make_driving_snapshot(now_ms as i64, 300.0, None);
+    snap.drive.power_kw = Some(-1);
+    let (state, _) = transition(state, InputEvent::VehicleData(Box::new(snap)), now_ms, &settings);
+    assert!(state.suppress_stream_charge_detect);
+
+    let neg_stream = StreamSnapshot {
+        timestamp_ms: now_ms as i64 + 2_000,
+        shift_state: None,
+        power_kw: Some(-1),
+        ..Default::default()
+    };
+    let (state2, effects2) = transition(
+        state,
+        InputEvent::StreamFrame(neg_stream),
+        now_ms + 2_000,
+        &settings,
+    );
+    assert!(!effects2.contains(&Effect::FetchVehicleData));
+
+    let zero_stream = StreamSnapshot {
+        timestamp_ms: now_ms as i64 + 4_000,
+        shift_state: None,
+        power_kw: Some(0),
+        ..Default::default()
+    };
+    let (state3, _) = transition(
+        state2,
+        InputEvent::StreamFrame(zero_stream),
+        now_ms + 4_000,
+        &settings,
+    );
+    assert!(!state3.suppress_stream_charge_detect);
+}
+
+#[test]
+fn haversine_and_unit_helpers_are_accurate() {
+    use tm_core::units::{haversine_meters, miles_to_km, mph_to_kmh, round_1, round_2};
+    let dist = haversine_meters(31.2304, 121.4737, 31.2304, 121.4842);
+    assert!((dist - 999.0).abs() < 20.0);
+    assert!((miles_to_km(100.0) - 160.9344).abs() < 1e-6);
+    assert!((mph_to_kmh(60.0) - 96.56064).abs() < 1e-6);
+    assert_eq!(round_1(12.34), 12.3);
+    assert_eq!(round_2(12.345), 12.35);
+}
+
+#[test]
+fn anti_wakeup_online_stale_summary_never_loops_fetch_vehicle_data() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let mut state = VehicleState::new(1_000);
+    state.phase = VehiclePhase::Online;
+    let (_next, effects) = transition(
+        state,
+        InputEvent::VehicleSummary {
+            api_state: "online".to_owned(),
+            display_name: None,
+        },
+        2_000,
+        &settings,
+    );
+    assert!(!effects.contains(&Effect::FetchVehicleData));
+    assert!(effects.contains(&Effect::ScheduleFetch { after_ms: 30_000 }));
+}
+
+#[test]
+fn anti_wakeup_unconditional_disconnect_stream_on_sleep_or_charge() {
+    let settings = CarSettings::default();
+    let mut state = VehicleState::new(1_000);
+    state.phase = VehiclePhase::Suspended;
+    state.stream_connected = false;
+    let (next, effects) = transition(
+        state,
+        InputEvent::VehicleSummary {
+            api_state: "asleep".to_owned(),
+            display_name: None,
+        },
+        2_000,
+        &settings,
+    );
+    assert_eq!(next.phase, VehiclePhase::Asleep);
+    assert!(effects.contains(&Effect::DisconnectStream));
+}
+
+#[test]
+fn anti_wakeup_start_online_probes_stream_first_when_streaming_enabled() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let state = VehicleState::new(1_000);
+    let (next, effects) = transition(
+        state,
+        InputEvent::VehicleSummary {
+            api_state: "online".to_owned(),
+            display_name: None,
+        },
+        2_000,
+        &settings,
+    );
+    assert_eq!(next.phase, VehiclePhase::Offline);
+    assert_eq!(next.pre_online_check, PreOnlineCheck::Probing);
+    assert!(effects.contains(&Effect::ConnectStream));
+    assert!(!effects.contains(&Effect::FetchVehicleData));
+    assert!(!effects
+        .iter()
+        .any(|e| matches!(e, Effect::RecordDbState { .. })));
+}
+
+#[test]
+fn anti_wakeup_startup_adopted_drive_closes_on_asleep_and_resumes_when_driving() {
+    let settings = CarSettings {
+        use_streaming_api: false,
+        ..Default::default()
+    };
+    let mut asleep_boot = VehicleState::new(1_000);
+    asleep_boot.phase = VehiclePhase::Start;
+    asleep_boot.active_drive_id = Some(404);
+    let (s_asleep, eff_asleep) = transition(
+        asleep_boot,
+        InputEvent::VehicleSummary {
+            api_state: "asleep".to_owned(),
+            display_name: None,
+        },
+        2_000,
+        &settings,
+    );
+    assert_eq!(s_asleep.phase, VehiclePhase::Asleep);
+    assert_eq!(s_asleep.active_drive_id, None);
+    assert!(eff_asleep.contains(&Effect::CloseDrive { drive_id: 404 }));
+    assert!(!eff_asleep.contains(&Effect::FetchVehicleData));
+
+    let mut driving_boot = VehicleState::new(1_000);
+    driving_boot.phase = VehiclePhase::Start;
+    driving_boot.active_drive_id = Some(405);
+    let snap = make_driving_snapshot(2_000, 300.0, Some("D"));
+    let (s_drive, eff_drive) = transition(
+        driving_boot,
+        InputEvent::VehicleData(Box::new(snap)),
+        2_000,
+        &settings,
+    );
+    assert_eq!(s_drive.phase, VehiclePhase::Driving);
+    assert_eq!(s_drive.active_drive_id, Some(405));
+    assert!(eff_drive.contains(&Effect::RecordPosition {
+        drive_id: Some(405)
+    }));
+    assert!(!eff_drive
+        .iter()
+        .any(|e| matches!(e, Effect::StartDrive { .. })));
+}
+
+#[test]
+fn anti_wakeup_incomplete_vehicle_data_and_updating_asleep_and_charge_reconnect() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let mut state = VehicleState::new(1_000);
+    state.phase = VehiclePhase::Offline;
+    state.pre_online_check = PreOnlineCheck::ConfirmedReal;
+    let (s1, e1) = transition(state, InputEvent::IncompleteVehicleData, 2_000, &settings);
+    assert_eq!(s1.pre_online_check, PreOnlineCheck::Idle);
+    assert!(e1.contains(&Effect::DisconnectStream));
+    assert!(e1.contains(&Effect::ScheduleFetch { after_ms: 30_000 }));
+
+    let mut upd = VehicleState::new(1_000);
+    upd.phase = VehiclePhase::Updating;
+    let (s_upd, e_upd) = transition(
+        upd,
+        InputEvent::VehicleSummary {
+            api_state: "asleep".to_owned(),
+            display_name: None,
+        },
+        2_000,
+        &settings,
+    );
+    assert_eq!(s_upd.phase, VehiclePhase::Asleep);
+    assert!(e_upd.contains(&Effect::DisconnectStream));
+
+    let mut chg = VehicleState::new(1_000);
+    chg.phase = VehiclePhase::Charging;
+    chg.active_charging_id = Some(7);
+    let done = make_driving_snapshot(5_000, 320.0, None);
+    let (s_online, e_online) = transition(
+        chg,
+        InputEvent::VehicleData(Box::new(done)),
+        5_000,
+        &settings,
+    );
+    assert_eq!(s_online.phase, VehiclePhase::Online);
+    assert!(e_online.contains(&Effect::ConnectStream));
+}
+
+#[test]
+fn anti_wakeup_suspended_ignores_suppressed_negative_power_and_honors_retry_after() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let mut state = VehicleState::new(10_000);
+    state.phase = VehiclePhase::Suspended;
+    state.suppress_stream_charge_detect = true;
+    state.retry_after_until_ms = Some(60_000);
+
+    let (s1, e1) = transition(
+        state,
+        InputEvent::StreamFrame(StreamSnapshot {
+            timestamp_ms: 20_000,
+            power_kw: Some(-1),
+            ..Default::default()
+        }),
+        20_000,
+        &settings,
+    );
+    assert_eq!(s1.phase, VehiclePhase::Suspended);
+    assert!(!e1.contains(&Effect::FetchVehicleData));
+
+    // Even a positive usage power frame while Retry-After is active defers FetchVehicleData
+    let (s2, e2) = transition(
+        s1,
+        InputEvent::StreamFrame(StreamSnapshot {
+            timestamp_ms: 25_000,
+            power_kw: Some(3),
+            ..Default::default()
+        }),
+        25_000,
+        &settings,
+    );
+    assert_eq!(s2.phase, VehiclePhase::Online);
+    assert!(!e2.contains(&Effect::FetchVehicleData));
+    assert!(e2.contains(&Effect::ScheduleFetch { after_ms: 35_000 }));
 }

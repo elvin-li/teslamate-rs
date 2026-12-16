@@ -314,7 +314,7 @@
       },
       {
         "current": {
-          "text": "7200",
+          "text": "2h",
           "value": "7200"
         },
         "description": "Data used to calculate Moving Average / Percentiles is unevenly sampled in TeslaMate. To avoid biases towards more frequently sampled values, the data is bucketed. For buckets without sampled values, the last observed value is carried forward. Bucketing is not time-weighted but is a simple average. Increasing the bucket width results in a loss of accuracy.",
@@ -328,7 +328,7 @@
       },
       {
         "current": {
-          "text": "1",
+          "text": "yes",
           "value": "1"
         },
         "includeAll": false,
@@ -341,7 +341,7 @@
       },
       {
         "current": {
-          "text": "6",
+          "text": "1/6 of interval",
           "value": "6"
         },
         "description": "",

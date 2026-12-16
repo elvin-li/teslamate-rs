@@ -3,14 +3,15 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Utc};
 use futures_util::TryStreamExt;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
+use tm_core::units::{haversine_meters, round_1 as round1, round_2 as round2};
 
 use crate::error::{DbError, Result};
 use crate::types::{LengthUnit, PreferredRange, TemperatureUnit};
 
 const DRIVES_SQL: &str = include_str!("sql/drives.sql");
-const VAMPIRE_DRAIN_SQL: &str = include_str!("sql/vampire_drain.sql");
 
 /// Compact Struct-of-Arrays columnar JSON payload for a drive's telemetry points.
 /// Bound directly by `uPlot` and Canvas map track layers with zero row-to-column reshaping.
@@ -77,7 +78,7 @@ pub struct ColumnarChargeTelemetry {
 pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<ColumnarDriveTelemetry> {
     let meta = sqlx::query(
         "SELECT
-            start_km, end_km, distance, duration_min, ascent, descent,
+            car_id, start_date, start_km, end_km, distance, duration_min, ascent, descent,
             speed_max, power_max, power_min
          FROM public.drives
          WHERE id = $1",
@@ -88,22 +89,26 @@ pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<Columna
 
     let rows = sqlx::query(
         "SELECT
-            (extract(epoch FROM date) * 1000)::bigint AS ts_ms,
-            speed,
-            power,
-            battery_level,
-            elevation,
-            latitude::float8 AS lat,
-            longitude::float8 AS lon,
-            outside_temp::float8 AS outside_temp,
-            inside_temp::float8 AS inside_temp,
-            tpms_pressure_fl::float8 AS tpms_fl,
-            tpms_pressure_fr::float8 AS tpms_fr,
-            tpms_pressure_rl::float8 AS tpms_rl,
-            tpms_pressure_rr::float8 AS tpms_rr
-         FROM public.positions
-         WHERE drive_id = $1
-         ORDER BY date ASC
+            (extract(epoch FROM p.date) * 1000)::bigint AS ts_ms,
+            p.speed,
+            p.power,
+            p.battery_level,
+            p.elevation,
+            p.latitude::float8 AS lat,
+            p.longitude::float8 AS lon,
+            p.outside_temp::float8 AS outside_temp,
+            p.inside_temp::float8 AS inside_temp,
+            p.tpms_pressure_fl::float8 AS tpms_fl,
+            p.tpms_pressure_fr::float8 AS tpms_fr,
+            p.tpms_pressure_rl::float8 AS tpms_rl,
+            p.tpms_pressure_rr::float8 AS tpms_rr
+         FROM public.positions p
+         JOIN public.drives d ON d.id = p.drive_id
+         WHERE d.id = $1
+           AND p.car_id = d.car_id
+           AND p.date >= d.start_date - INTERVAL '1 day'
+           AND p.drive_id = $1
+         ORDER BY p.date ASC
          LIMIT 25000",
     )
     .bind(drive_id)
@@ -313,6 +318,7 @@ pub struct DrivesFilter {
     pub efficiency_mode: String,
     pub sort_by: Option<String>,
     pub sort_dir: Option<String>,
+    pub include_reduced_range: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
@@ -341,6 +347,58 @@ pub struct DriveListRow {
     pub consumption_wh_per_distance: Option<f64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct DrivePickerRow {
+    pub drive_id: i32,
+    pub start_date: NaiveDateTime,
+    pub distance: Option<Decimal>,
+    pub start_address: Option<String>,
+    pub end_address: Option<String>,
+}
+
+const DRIVE_PICKER_SQL: &str = r#"
+SELECT
+  d.id AS drive_id,
+  d.start_date,
+  public.convert_km(d.distance::numeric, $4::unit_of_length::text) AS distance,
+  COALESCE(sg.name, CONCAT_WS(', ', COALESCE(sa.name, nullif(CONCAT_WS(' ', sa.road, sa.house_number), '')), COALESCE(sa.city, sa.neighbourhood))) AS start_address,
+  COALESCE(eg.name, CONCAT_WS(', ', COALESCE(ea.name, nullif(CONCAT_WS(' ', ea.road, ea.house_number), '')), COALESCE(ea.city, ea.neighbourhood))) AS end_address
+FROM public.drives d
+LEFT JOIN public.addresses sa ON d.start_address_id = sa.id
+LEFT JOIN public.addresses ea ON d.end_address_id = ea.id
+LEFT JOIN public.geofences sg ON d.start_geofence_id = sg.id
+LEFT JOIN public.geofences eg ON d.end_geofence_id = eg.id
+WHERE d.car_id = $1
+  AND d.start_date BETWEEN $2 AND $3
+  AND (
+    d.end_date IS NOT NULL
+    OR EXISTS (
+      SELECT 1 FROM public.positions p
+      WHERE p.car_id = d.car_id
+        AND p.date >= d.start_date - INTERVAL '1 day'
+        AND p.drive_id = d.id
+    )
+  )
+ORDER BY d.id DESC
+"#;
+
+pub async fn list_drives_picker(
+    pool: &PgPool,
+    car_id: i16,
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+    length_unit: LengthUnit,
+) -> Result<Vec<DrivePickerRow>> {
+    let rows: Vec<DrivePickerRow> = sqlx::query_as(DRIVE_PICKER_SQL)
+        .bind(car_id)
+        .bind(from)
+        .bind(to)
+        .bind(length_unit)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
 pub async fn list_drives(pool: &PgPool, params: &DrivesFilter) -> Result<Vec<DriveListRow>> {
     let rows: Vec<DriveListRow> = sqlx::query_as(DRIVES_SQL)
         .bind(params.car_id)
@@ -356,43 +414,7 @@ pub async fn list_drives(pool: &PgPool, params: &DrivesFilter) -> Result<Vec<Dri
         .bind(&params.efficiency_mode)
         .bind(params.sort_by.as_deref())
         .bind(params.sort_dir.as_deref())
-        .fetch_all(pool)
-        .await?;
-    Ok(rows)
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
-pub struct VampireDrainRow {
-    pub start_date_ts: Option<Decimal>,
-    pub end_date_ts: Option<Decimal>,
-    pub start_date: Option<NaiveDateTime>,
-    pub end_date: Option<NaiveDateTime>,
-    pub duration: Option<Decimal>,
-    pub standby: Option<Decimal>,
-    pub soc_diff: Option<i32>,
-    pub has_reduced_range: Option<i32>,
-    pub range_diff: Option<Decimal>,
-    pub consumption: Option<f64>,
-    pub avg_power: Option<f64>,
-    pub range_lost_per_hour: Option<Decimal>,
-}
-
-pub async fn list_vampire_drain(
-    pool: &PgPool,
-    car_id: i16,
-    from: NaiveDateTime,
-    to: NaiveDateTime,
-    min_duration_hours: f64,
-    preferred_range: PreferredRange,
-    length_unit: LengthUnit,
-) -> Result<Vec<VampireDrainRow>> {
-    let rows: Vec<VampireDrainRow> = sqlx::query_as(VAMPIRE_DRAIN_SQL)
-        .bind(car_id)
-        .bind(from)
-        .bind(to)
-        .bind(min_duration_hours)
-        .bind(preferred_range)
-        .bind(length_unit)
+        .bind(params.include_reduced_range)
         .fetch_all(pool)
         .await?;
     Ok(rows)
@@ -484,6 +506,10 @@ pub async fn get_charges_summary(
     to: NaiveDateTime,
 ) -> Result<ChargesSummary> {
     let rows = list_charges(pool, car_id, from, to).await?;
+    Ok(summarize_charge_rows(&rows))
+}
+
+pub fn summarize_charge_rows(rows: &[ChargeListRow]) -> ChargesSummary {
     let mut summary = ChargesSummary {
         total_added_kwh: 0.0,
         total_used_kwh: 0.0,
@@ -494,20 +520,15 @@ pub async fn get_charges_summary(
         ac_other_kwh: 0.0,
         monthly: Vec::new(),
     };
+    let mut monthly_map: BTreeMap<String, (f64, f64)> = BTreeMap::new();
 
-    for r in &rows {
-        let added = r
-            .charge_energy_added
-            .and_then(|d| d.to_string().parse::<f64>().ok())
-            .unwrap_or(0.0);
+    for r in rows {
+        let added = r.charge_energy_added.and_then(|d| d.to_f64()).unwrap_or(0.0);
         let used = r
             .charge_energy_used
-            .and_then(|d| d.to_string().parse::<f64>().ok())
+            .and_then(|d| d.to_f64())
             .unwrap_or(added);
-        let cost = r
-            .cost
-            .and_then(|d| d.to_string().parse::<f64>().ok())
-            .unwrap_or(0.0);
+        let cost = r.cost.and_then(|d| d.to_f64()).unwrap_or(0.0);
         summary.total_added_kwh += added;
         summary.total_used_kwh += used;
         summary.total_cost += cost;
@@ -518,25 +539,22 @@ pub async fn get_charges_summary(
             _ if r.geofence_id.is_some() => summary.home_kwh += added,
             _ => summary.ac_other_kwh += added,
         }
+
+        let month_key = r.start_date.format("%Y-%m").to_string();
+        let entry = monthly_map.entry(month_key).or_insert((0.0, 0.0));
+        entry.0 += added;
+        entry.1 += cost;
     }
 
-    let monthly: Vec<MonthlyChargePoint> = sqlx::query_as(
-        "SELECT to_char(date_trunc('month', start_date), 'YYYY-MM') AS month,
-                COALESCE(sum(charge_energy_added)::float8, 0.0) AS energy_kwh,
-                COALESCE(sum(cost)::float8, 0.0) AS cost
-         FROM public.charging_processes
-         WHERE car_id = $1 AND start_date BETWEEN $2 AND $3
-         GROUP BY 1
-         ORDER BY 1 ASC",
-    )
-    .bind(car_id)
-    .bind(from)
-    .bind(to)
-    .fetch_all(pool)
-    .await?;
-
-    summary.monthly = monthly;
-    Ok(summary)
+    summary.monthly = monthly_map
+        .into_iter()
+        .map(|(month, (energy_kwh, cost))| MonthlyChargePoint {
+            month,
+            energy_kwh,
+            cost,
+        })
+        .collect();
+    summary
 }
 
 pub async fn update_charge_cost(
@@ -822,14 +840,6 @@ fn median_sorted(vals: &mut [f64]) -> f64 {
     }
 }
 
-fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
-}
-
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
-}
-
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
@@ -903,9 +913,23 @@ pub async fn get_efficiency_by_temp(
     car_id: i16,
     preferred_range: PreferredRange,
 ) -> Result<Vec<EfficiencyTempBin>> {
+    get_efficiency_by_temp_range(pool, car_id, preferred_range, None).await
+}
+
+pub async fn get_efficiency_by_temp_range(
+    pool: &PgPool,
+    car_id: i16,
+    preferred_range: PreferredRange,
+    range: Option<(NaiveDateTime, NaiveDateTime)>,
+) -> Result<Vec<EfficiencyTempBin>> {
     let range_diff_expr = match preferred_range {
         PreferredRange::Ideal => "d.start_ideal_range_km - d.end_ideal_range_km",
         PreferredRange::Rated => "d.start_rated_range_km - d.end_rated_range_km",
+    };
+    let time_clause = if range.is_some() {
+        " AND d.start_date BETWEEN $2 AND $3"
+    } else {
+        ""
     };
 
     let sql = format!(
@@ -919,13 +943,17 @@ pub async fn get_efficiency_by_temp(
          WHERE d.car_id = $1
            AND d.outside_temp_avg IS NOT NULL
            AND d.distance >= 5.0
-           AND ({range_diff_expr}) > 0
+           AND ({range_diff_expr}) > 0{time_clause}
          GROUP BY 1
          HAVING sum(d.distance) >= 5.0
          ORDER BY 1 ASC"
     );
 
-    let rows: Vec<EfficiencyTempBin> = sqlx::query_as(&sql).bind(car_id).fetch_all(pool).await?;
+    let mut q = sqlx::query_as::<_, EfficiencyTempBin>(&sql).bind(car_id);
+    if let Some((from, to)) = range {
+        q = q.bind(from).bind(to);
+    }
+    let rows = q.fetch_all(pool).await?;
     Ok(rows)
 }
 
@@ -1495,41 +1523,130 @@ pub async fn get_monthly_report(
         PreferredRange::Rated => "d.start_rated_range_km - d.end_rated_range_km",
     };
 
-    let overview =
-        fetch_month_overview(pool, car_id, utc_start, utc_end, range_diff_sql).await?;
-    let prev_overview =
-        fetch_month_overview(pool, car_id, prev_utc_start, utc_start, range_diff_sql).await?;
+    let trend_drives_sql = format!(
+        "SELECT
+            to_char(d.start_date + make_interval(mins => $4), 'YYYY-MM') AS ym,
+            COALESCE(sum(d.distance), 0.0)::float8 AS distance_km,
+            COALESCE(sum(
+                CASE
+                    WHEN ({range_diff_sql}) > 0 THEN ({range_diff_sql})::float8 * COALESCE(c.efficiency, 0.15)
+                    ELSE 0.0
+                END
+            ), 0.0)::float8 AS energy_used_kwh
+         FROM public.drives d
+         JOIN public.cars c ON c.id = d.car_id
+         WHERE d.car_id = $1 AND d.start_date >= $2 AND d.start_date < $3
+         GROUP BY 1"
+    );
+
+    let (
+        overview,
+        prev_overview,
+        split_rows,
+        daily_drives,
+        daily_charges,
+        trend_drives,
+        trend_charges,
+    ) = tokio::try_join!(
+        fetch_month_overview(pool, car_id, utc_start, utc_end, range_diff_sql),
+        fetch_month_overview(pool, car_id, prev_utc_start, utc_start, range_diff_sql),
+        async {
+            sqlx::query_as::<_, MonthlySplitBucket>(
+                "SELECT
+                    CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM public.charges ch
+                            WHERE ch.charging_process_id = cp.id
+                              AND (ch.fast_charger_brand = 'Tesla' OR ch.fast_charger_type LIKE 'Tesla%')
+                        ) THEN 'supercharger'
+                        WHEN cp.geofence_id IS NOT NULL THEN 'home'
+                        ELSE 'other'
+                    END AS kind,
+                    count(*)::bigint AS count,
+                    COALESCE(sum(cp.charge_energy_added), 0.0)::float8 AS energy_kwh,
+                    COALESCE(sum(cp.cost), 0.0)::float8 AS cost
+                 FROM public.charging_processes cp
+                 WHERE cp.car_id = $1
+                   AND cp.start_date >= $2
+                   AND cp.start_date < $3
+                 GROUP BY 1",
+            )
+            .bind(car_id)
+            .bind(utc_start)
+            .bind(utc_end)
+            .fetch_all(pool)
+            .await
+            .map_err(DbError::from)
+        },
+        async {
+            sqlx::query_as::<_, (String, f64)>(
+                "SELECT
+                    to_char(d.start_date + make_interval(mins => $4), 'YYYY-MM-DD') AS day,
+                    COALESCE(sum(d.distance), 0.0)::float8 AS distance_km
+                 FROM public.drives d
+                 WHERE d.car_id = $1 AND d.start_date >= $2 AND d.start_date < $3
+                 GROUP BY 1",
+            )
+            .bind(car_id)
+            .bind(utc_start)
+            .bind(utc_end)
+            .bind(tz_offset_mins)
+            .fetch_all(pool)
+            .await
+            .map_err(DbError::from)
+        },
+        async {
+            sqlx::query_as::<_, (String, f64)>(
+                "SELECT
+                    to_char(cp.start_date + make_interval(mins => $4), 'YYYY-MM-DD') AS day,
+                    COALESCE(sum(cp.charge_energy_added), 0.0)::float8 AS energy_added_kwh
+                 FROM public.charging_processes cp
+                 WHERE cp.car_id = $1 AND cp.start_date >= $2 AND cp.start_date < $3
+                 GROUP BY 1",
+            )
+            .bind(car_id)
+            .bind(utc_start)
+            .bind(utc_end)
+            .bind(tz_offset_mins)
+            .fetch_all(pool)
+            .await
+            .map_err(DbError::from)
+        },
+        async {
+            sqlx::query_as::<_, (String, f64, f64)>(&trend_drives_sql)
+                .bind(car_id)
+                .bind(trend_utc_start)
+                .bind(utc_end)
+                .bind(tz_offset_mins)
+                .fetch_all(pool)
+                .await
+                .map_err(DbError::from)
+        },
+        async {
+            sqlx::query_as::<_, (String, f64, f64)>(
+                "SELECT
+                    to_char(cp.start_date + make_interval(mins => $4), 'YYYY-MM') AS ym,
+                    COALESCE(sum(cp.charge_energy_added), 0.0)::float8 AS energy_added_kwh,
+                    COALESCE(sum(cp.cost), 0.0)::float8 AS total_cost
+                 FROM public.charging_processes cp
+                 WHERE cp.car_id = $1 AND cp.start_date >= $2 AND cp.start_date < $3
+                 GROUP BY 1",
+            )
+            .bind(car_id)
+            .bind(trend_utc_start)
+            .bind(utc_end)
+            .bind(tz_offset_mins)
+            .fetch_all(pool)
+            .await
+            .map_err(DbError::from)
+        }
+    )?;
+
     let previous = if prev_overview.drive_count == 0 && prev_overview.charge_count == 0 {
         None
     } else {
         Some(prev_overview)
     };
-
-    let split_rows: Vec<MonthlySplitBucket> = sqlx::query_as(
-        "SELECT
-            CASE
-                WHEN EXISTS (
-                    SELECT 1 FROM public.charges ch
-                    WHERE ch.charging_process_id = cp.id
-                      AND (ch.fast_charger_brand = 'Tesla' OR ch.fast_charger_type LIKE 'Tesla%')
-                ) THEN 'supercharger'
-                WHEN cp.geofence_id IS NOT NULL THEN 'home'
-                ELSE 'other'
-            END AS kind,
-            count(*)::bigint AS count,
-            COALESCE(sum(cp.charge_energy_added), 0.0)::float8 AS energy_kwh,
-            COALESCE(sum(cp.cost), 0.0)::float8 AS cost
-         FROM public.charging_processes cp
-         WHERE cp.car_id = $1
-           AND cp.start_date >= $2
-           AND cp.start_date < $3
-         GROUP BY 1",
-    )
-    .bind(car_id)
-    .bind(utc_start)
-    .bind(utc_end)
-    .fetch_all(pool)
-    .await?;
 
     let mut split_map: HashMap<String, MonthlySplitBucket> = split_rows
         .into_iter()
@@ -1555,36 +1672,6 @@ pub async fn get_monthly_report(
         }));
     }
 
-    let daily_drives: Vec<(String, f64)> = sqlx::query_as(
-        "SELECT
-            to_char(d.start_date + make_interval(mins => $4), 'YYYY-MM-DD') AS day,
-            COALESCE(sum(d.distance), 0.0)::float8 AS distance_km
-         FROM public.drives d
-         WHERE d.car_id = $1 AND d.start_date >= $2 AND d.start_date < $3
-         GROUP BY 1",
-    )
-    .bind(car_id)
-    .bind(utc_start)
-    .bind(utc_end)
-    .bind(tz_offset_mins)
-    .fetch_all(pool)
-    .await?;
-
-    let daily_charges: Vec<(String, f64)> = sqlx::query_as(
-        "SELECT
-            to_char(cp.start_date + make_interval(mins => $4), 'YYYY-MM-DD') AS day,
-            COALESCE(sum(cp.charge_energy_added), 0.0)::float8 AS energy_added_kwh
-         FROM public.charging_processes cp
-         WHERE cp.car_id = $1 AND cp.start_date >= $2 AND cp.start_date < $3
-         GROUP BY 1",
-    )
-    .bind(car_id)
-    .bind(utc_start)
-    .bind(utc_end)
-    .bind(tz_offset_mins)
-    .fetch_all(pool)
-    .await?;
-
     let daily_dist_map: HashMap<String, f64> = daily_drives.into_iter().collect();
     let daily_chg_map: HashMap<String, f64> = daily_charges.into_iter().collect();
     let mut daily = Vec::new();
@@ -1598,45 +1685,6 @@ pub async fn get_monthly_report(
         });
         cur_day = cur_day.succ_opt().expect("valid next day");
     }
-
-    let trend_drives_sql = format!(
-        "SELECT
-            to_char(d.start_date + make_interval(mins => $4), 'YYYY-MM') AS ym,
-            COALESCE(sum(d.distance), 0.0)::float8 AS distance_km,
-            COALESCE(sum(
-                CASE
-                    WHEN ({range_diff_sql}) > 0 THEN ({range_diff_sql})::float8 * COALESCE(c.efficiency, 0.15)
-                    ELSE 0.0
-                END
-            ), 0.0)::float8 AS energy_used_kwh
-         FROM public.drives d
-         JOIN public.cars c ON c.id = d.car_id
-         WHERE d.car_id = $1 AND d.start_date >= $2 AND d.start_date < $3
-         GROUP BY 1"
-    );
-    let trend_drives: Vec<(String, f64, f64)> = sqlx::query_as(&trend_drives_sql)
-        .bind(car_id)
-        .bind(trend_utc_start)
-        .bind(utc_end)
-        .bind(tz_offset_mins)
-        .fetch_all(pool)
-        .await?;
-
-    let trend_charges: Vec<(String, f64, f64)> = sqlx::query_as(
-        "SELECT
-            to_char(cp.start_date + make_interval(mins => $4), 'YYYY-MM') AS ym,
-            COALESCE(sum(cp.charge_energy_added), 0.0)::float8 AS energy_added_kwh,
-            COALESCE(sum(cp.cost), 0.0)::float8 AS total_cost
-         FROM public.charging_processes cp
-         WHERE cp.car_id = $1 AND cp.start_date >= $2 AND cp.start_date < $3
-         GROUP BY 1",
-    )
-    .bind(car_id)
-    .bind(trend_utc_start)
-    .bind(utc_end)
-    .bind(tz_offset_mins)
-    .fetch_all(pool)
-    .await?;
 
     let td_map: HashMap<String, (f64, f64)> = trend_drives
         .into_iter()
@@ -1768,6 +1816,9 @@ pub async fn get_footprint(
                AND d.start_date >= $2
                AND d.start_date < $3
                AND d.end_date IS NOT NULL
+               AND p.car_id = $1
+               AND p.date >= $2 - INTERVAL '1 hour'
+               AND p.date <= $3 + INTERVAL '1 day'
              ORDER BY d.start_date ASC, p.date ASC, p.id ASC",
         )
         .bind(car_id)
@@ -1788,7 +1839,7 @@ pub async fn get_footprint(
             if let Some(seg) = raw_segments.last_mut() {
                 let pt = [lat, lon];
                 if let Some(&prev) = seg.last() {
-                    if haversine_m(prev[0], prev[1], pt[0], pt[1]) >= 50.0 {
+                    if haversine_meters(prev[0], prev[1], pt[0], pt[1]) >= 50.0 {
                         seg.push(pt);
                         pending_last = None;
                     } else {
@@ -1808,12 +1859,12 @@ pub async fn get_footprint(
 
     let drives_count = raw_segments.len() as i64;
     let mut min_dist_m = 50.0;
-    let mut segments = raw_segments.clone();
+    let mut segments = raw_segments;
     let mut total_points: usize = segments.iter().map(Vec::len).sum();
 
     while total_points > MAX_TOTAL_POINTS && min_dist_m < 50_000.0 {
         min_dist_m *= 2.0;
-        segments = thin_segments(&raw_segments, min_dist_m);
+        segments = thin_segments(&segments, min_dist_m);
         total_points = segments.iter().map(Vec::len).sum();
     }
 
@@ -1841,7 +1892,7 @@ fn thin_segments(raw_segments: &[Vec<[f64; 2]>], min_dist_m: f64) -> Vec<Vec<[f6
             let mut last_kept = seg[0];
             out.push(last_kept);
             for &pt in &seg[1..seg.len() - 1] {
-                if haversine_m(last_kept[0], last_kept[1], pt[0], pt[1]) >= min_dist_m {
+                if haversine_meters(last_kept[0], last_kept[1], pt[0], pt[1]) >= min_dist_m {
                     out.push(pt);
                     last_kept = pt;
                 }
@@ -1878,33 +1929,62 @@ fn stride_cap_segments(mut segments: Vec<Vec<[f64; 2]>>, max_points: usize) -> V
         *seg = reduced;
     }
 
-    let mut cur_total: usize = segments.iter().map(Vec::len).sum();
-    while cur_total > max_points && !segments.is_empty() {
-        let mut trimmed = false;
-        for seg in &mut segments {
-            if seg.len() > 2 && cur_total > max_points {
-                let remove_idx = seg.len() / 2;
-                seg.remove(remove_idx);
-                cur_total -= 1;
-                trimmed = true;
+    let cur_total: usize = segments.iter().map(Vec::len).sum();
+    if cur_total > max_points {
+        // Uniformly downsample segments across the span while always preserving the latest segment
+        let target_segs = (max_points / 2).max(1);
+        let seg_step = segments.len().div_ceil(target_segs).max(2);
+        let last_idx = segments.len() - 1;
+        let mut kept = Vec::with_capacity(target_segs + 1);
+        for (idx, seg) in segments.into_iter().enumerate() {
+            if idx == last_idx || idx % seg_step == 0 {
+                kept.push(seg);
             }
         }
-        if !trimmed && let Some(popped) = segments.pop() {
-            cur_total = cur_total.saturating_sub(popped.len());
-        }
+        segments = kept;
     }
     segments
 }
 
-fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    const R: f64 = 6_371_000.0;
-    let dlat = (lat2 - lat1).to_radians();
-    let dlon = (lon2 - lon1).to_radians();
-    let lat1_r = lat1.to_radians();
-    let lat2_r = lat2.to_radians();
-    let a = (dlat / 2.0).sin().powi(2)
-        + lat1_r.cos() * lat2_r.cos() * (dlon / 2.0).sin().powi(2);
-    2.0 * R * a.sqrt().atan2((1.0 - a).sqrt())
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct IncompleteItem {
+    pub id: i32,
+    pub start_date: String,
+    pub count: i64,
+}
+
+pub async fn list_incomplete_records(
+    pool: &PgPool,
+    car_id: i16,
+) -> Result<(Vec<IncompleteItem>, Vec<IncompleteItem>)> {
+    let drives: Vec<IncompleteItem> = sqlx::query_as(
+        "SELECT d.id, to_char(d.start_date, 'YYYY-MM-DD HH24:MI:SS') AS start_date,
+                (SELECT count(*) FROM public.positions p
+                 WHERE p.car_id = d.car_id
+                   AND p.date >= d.start_date - INTERVAL '1 day'
+                   AND p.drive_id = d.id) AS count
+         FROM public.drives d
+         WHERE d.car_id = $1 AND d.end_date IS NULL
+           AND d.start_date < (NOW() AT TIME ZONE 'UTC' - INTERVAL '6 hours')
+         ORDER BY d.start_date DESC LIMIT 50",
+    )
+    .bind(car_id)
+    .fetch_all(pool)
+    .await?;
+
+    let charges: Vec<IncompleteItem> = sqlx::query_as(
+        "SELECT cp.id, to_char(cp.start_date, 'YYYY-MM-DD HH24:MI:SS') AS start_date,
+                (SELECT count(*) FROM public.charges c WHERE c.charging_process_id = cp.id) AS count
+         FROM public.charging_processes cp
+         WHERE cp.car_id = $1 AND cp.end_date IS NULL
+           AND cp.start_date < (NOW() AT TIME ZONE 'UTC' - INTERVAL '24 hours')
+         ORDER BY cp.start_date DESC LIMIT 50",
+    )
+    .bind(car_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((drives, charges))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1953,15 +2033,19 @@ pub async fn get_drive_speed_bands(pool: &PgPool, drive_id: i32) -> Result<Speed
 
     let rows: Vec<SpeedBandPosRow> = sqlx::query_as(
         "SELECT
-            date,
-            speed,
-            power,
-            odometer,
-            ideal_battery_range_km::float8 AS ideal_battery_range_km,
-            rated_battery_range_km::float8 AS rated_battery_range_km
-         FROM public.positions
-         WHERE drive_id = $1
-         ORDER BY date ASC, id ASC",
+            p.date,
+            p.speed,
+            p.power,
+            p.odometer,
+            p.ideal_battery_range_km::float8 AS ideal_battery_range_km,
+            p.rated_battery_range_km::float8 AS rated_battery_range_km
+         FROM public.positions p
+         JOIN public.drives d ON d.id = p.drive_id
+         WHERE d.id = $1
+           AND p.car_id = d.car_id
+           AND p.date >= d.start_date - INTERVAL '1 day'
+           AND p.drive_id = $1
+         ORDER BY p.date ASC, p.id ASC",
     )
     .bind(drive_id)
     .fetch_all(pool)

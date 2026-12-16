@@ -5,7 +5,7 @@ use rust_decimal::Decimal;
 use sqlx::PgPool;
 use tm_db::analytics::{
     DrivesFilter, get_battery_health, get_charge_telemetry, get_drive_telemetry,
-    get_efficiency_by_temp, list_drives, list_vampire_drain, update_charge_cost,
+    get_efficiency_by_temp, list_drives, update_charge_cost,
 };
 use tm_db::queries::{
     CarUpsert, GeofenceInput, complete_charging_process, create_geofence, insert_charge,
@@ -217,7 +217,7 @@ async fn ecto_migrations_batching_analytics_and_scale_to_zero() {
     assert_eq!(batcher.flushed_rows(), 18);
     assert_eq!(batcher.tx_count(), 2); // 2 txns for 18 rows = 89% reduction
 
-    // 3. Close drive & verify PR #5881 aggregates + geofence match
+    // 3. Close drive & verify aggregates + geofence match
     let outcome = close_drive(&pool, drive_id).await.unwrap();
     let closed_drive = match outcome {
         CloseDriveOutcome::Closed(d) => d,
@@ -250,7 +250,7 @@ async fn ecto_migrations_batching_analytics_and_scale_to_zero() {
     assert_eq!(telemetry.speed.len(), 18);
     assert_eq!(telemetry.elev.len(), 18);
 
-    // 5. Drives list query (PR #5881)
+    // 5. Drives list query
     let drives_list = list_drives(
         &pool,
         &DrivesFilter {
@@ -267,6 +267,7 @@ async fn ecto_migrations_batching_analytics_and_scale_to_zero() {
             efficiency_mode: "slope-adjusted".to_owned(),
             sort_by: None,
             sort_dir: None,
+            include_reduced_range: true,
         },
     )
     .await
@@ -326,22 +327,9 @@ async fn ecto_migrations_batching_analytics_and_scale_to_zero() {
     let charge_curve = get_charge_telemetry(&pool, cp.id).await.unwrap();
     assert_eq!(charge_curve.ts.len(), 3);
 
-    // Vampire drain standby window between drive end (08:10:34) and charge start (14:00:00)
     start_state(&pool, car.car.id, StateStatus::Asleep, ts(8, 25, 0))
         .await
         .unwrap();
-    let vd = list_vampire_drain(
-        &pool,
-        car.car.id,
-        ts(0, 0, 0),
-        ts(23, 59, 59),
-        1.0,
-        PreferredRange::Rated,
-        LengthUnit::Km,
-    )
-    .await
-    .unwrap();
-    assert_eq!(vd.len(), 1);
 
     let health = get_battery_health(&pool, car.car.id, PreferredRange::Rated)
         .await
@@ -1102,16 +1090,10 @@ async fn maintenance_merge_repair_delete_and_car_merge() {
 }
 
 #[tokio::test]
-async fn dashboards_all_endpoints_execute_cleanly() {
+async fn dashboards_stream_close_and_batcher_poison_isolation() {
     use chrono::Duration as ChronoDuration;
-    use tm_db::dashboards::{
-        get_battery_health_dashboard, get_charge_level_dashboard, get_charging_stats_dashboard,
-        get_database_info_dashboard, get_drive_stats_dashboard, get_efficiency_dashboard,
-        get_locations_dashboard, get_mileage_dashboard, get_overview_dashboard,
-        get_projected_range_dashboard, get_states_dashboard, get_statistics_dashboard,
-        get_temperatures_dashboard, get_timeline_table_dashboard, get_trip_dashboard,
-        get_updates_dashboard, get_visited_dashboard, list_incomplete_records,
-    };
+    use tm_db::analytics::list_incomplete_records;
+    use tm_db::grafana_engine::normalize_dashboard;
 
     let pool = reset_test_db().await;
     run_migrations(&pool).await.unwrap();
@@ -1138,7 +1120,6 @@ async fn dashboards_all_endpoints_execute_cleanly() {
         .unwrap()
         .and_hms_opt(0, 0, 0)
         .unwrap();
-    let to = from + ChronoDuration::days(30);
 
     let mut batcher = PositionBatcher::new(pool.clone());
     let d_id = start_drive(&pool, cid, from + ChronoDuration::hours(2))
@@ -1154,77 +1135,41 @@ async fn dashboards_all_endpoints_execute_cleanly() {
         close_drive(&pool, d_id).await.unwrap(),
         CloseDriveOutcome::Closed(_)
     ));
+
+    // Stream-only drive (ideal_battery_range_km is NULL) must close cleanly rather than delete
+    let stream_did = start_drive(&pool, cid, from + ChronoDuration::hours(5))
+        .await
+        .unwrap();
+    let mut sp1 = sample_pos(cid, Some(stream_did), from + ChronoDuration::hours(5), 120.0, 30, 12);
+    sp1.ideal_battery_range_km = None;
+    sp1.rated_battery_range_km = None;
+    let mut sp2 = sample_pos(cid, Some(stream_did), from + ChronoDuration::hours(5) + ChronoDuration::minutes(5), 125.5, 45, 18);
+    sp2.ideal_battery_range_km = None;
+    sp2.rated_battery_range_km = None;
+    batcher.enqueue(sp1).await.unwrap();
+    batcher.enqueue(sp2).await.unwrap();
+    batcher.flush().await.unwrap();
+    let stream_closed = close_drive(&pool, stream_did).await.unwrap();
+    assert!(matches!(stream_closed, CloseDriveOutcome::Closed(_)));
+
+    // PositionBatcher isolates a poison row (invalid drive FK) without losing valid rows
+    let ok_pos = sample_pos(cid, None, from + ChronoDuration::hours(6), 126.0, 0, 0);
+    let poison_pos = sample_pos(cid, Some(999_999_999), from + ChronoDuration::hours(6), 126.0, 0, 0);
+    batcher.enqueue(ok_pos).await.unwrap();
+    batcher.enqueue(poison_pos).await.unwrap();
+    let inserted = batcher.flush().await.unwrap();
+    assert_eq!(inserted, 1);
+    assert_eq!(batcher.pending_len(), 0);
+
     start_state(&pool, cid, StateStatus::Online, from + ChronoDuration::hours(1))
         .await
         .unwrap();
 
-    assert!(
-        get_overview_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
-            .await
-            .is_ok()
-    );
-    assert_eq!(
-        get_drive_stats_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
-            .await
-            .unwrap()
-            .drive_count,
-        1
-    );
-    assert!(
-        get_charging_stats_dashboard(&pool, cid, from, to, 480)
-            .await
-            .is_ok()
-    );
-    assert!(
-        get_efficiency_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
-            .await
-            .is_ok()
-    );
-    assert!(
-        get_battery_health_dashboard(&pool, cid, PreferredRange::Ideal)
-            .await
-            .is_ok()
-    );
-    assert!(
-        get_trip_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
-            .await
-            .is_ok()
-    );
-    assert!(
-        get_charge_level_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
-            .await
-            .is_ok()
-    );
-    assert!(get_mileage_dashboard(&pool, cid, from, to).await.is_ok());
-    assert!(
-        get_projected_range_dashboard(&pool, cid, from, to, PreferredRange::Ideal)
-            .await
-            .is_ok()
-    );
-    assert!(get_states_dashboard(&pool, cid, from, to).await.is_ok());
-    assert!(
-        get_statistics_dashboard(&pool, cid, "month", PreferredRange::Ideal)
-            .await
-            .is_ok()
-    );
-    assert!(get_temperatures_dashboard(&pool, cid, from, to).await.is_ok());
-    assert_eq!(
-        get_timeline_table_dashboard(&pool, cid, from, to)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(get_locations_dashboard(&pool, cid, from, to).await.is_ok());
-    assert!(get_visited_dashboard(&pool, cid, from, to, None).await.is_ok());
-    assert!(get_updates_dashboard(&pool, cid).await.is_ok());
-    assert!(get_database_info_dashboard(&pool, cid).await.is_ok());
     assert!(list_incomplete_records(&pool, cid).await.is_ok());
 
     let detail = get_drive_telemetry(&pool, d_id).await.unwrap();
     assert_eq!(detail.ts.len(), 2);
 
-    // Also test generic official Grafana JSON engine against real upstream dashboards!
     for file in [
         "../../dashboards_builtin/overview.json",
         "../../dashboards_builtin/charging-stats.json",
@@ -1238,12 +1183,18 @@ async fn dashboards_all_endpoints_execute_cleanly() {
         "../../dashboards_builtin/database-info.json",
         "../../dashboards_builtin/efficiency.json",
         "../../dashboards_builtin/visited.json",
+        "../../dashboards_builtin/trip.json",
+        "../../dashboards_builtin/internal/drive-details.json",
     ] {
         let json_str = std::fs::read_to_string(file).expect(file);
         let raw: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        let uid = raw["uid"].as_str().unwrap().to_owned();
+        let norm = normalize_dashboard(&raw, "", "builtin").unwrap();
+        let uid = norm.uid.clone();
         let mut vars = std::collections::HashMap::new();
         vars.insert("car_id".to_owned(), cid.to_string());
+        if uid == "zm7wN6Zgz" {
+            vars.insert("drive_id".to_owned(), "all".to_owned());
+        }
         let req = tm_db::grafana_engine::GrafanaQueryRequest {
             from_ms: Some(1_700_000_000_000),
             to_ms: Some(1_900_000_000_000),
@@ -1251,15 +1202,16 @@ async fn dashboards_all_endpoints_execute_cleanly() {
             tz_offset_mins: Some(480),
             panel_ids: None,
         };
-        let resp = tm_db::grafana_engine::query_grafana_dashboard(&pool, &raw, &uid, &req)
+        let resp = tm_db::grafana_engine::query_grafana_dashboard(&pool, &norm, &uid, &req)
             .await
             .unwrap();
         assert!(!resp.panels.is_empty(), "{file} returned 0 panels");
         if uid == "RG_DxSmgk" {
+            assert!(!resp.panels["1"].frames.is_empty(), "visited panel 1 missing frames");
             for shared_pid in ["11", "12"] {
                 let sp = resp.panels.get(shared_pid).expect("visited shared panel present");
                 assert_eq!(sp.shared_from_panel_id, Some(1));
-                assert!(!sp.frames.is_empty(), "visited panel {shared_pid} missing frames");
+                assert!(sp.frames.is_empty(), "visited panel {shared_pid} should reference shared panel 1");
             }
         }
         for (pid, pres) in &resp.panels {
@@ -1270,6 +1222,153 @@ async fn dashboards_all_endpoints_execute_cleanly() {
             );
         }
     }
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn multi_account_schema_sync_failover_and_merge_cars() {
+    use tm_db::accounts::{
+        create_account, delete_account, ensure_multi_account_schema, get_primary_account,
+        list_accounts, list_car_account_bindings, set_car_account_override, update_account_tokens,
+        upsert_car_account_binding,
+    };
+    use tm_db::maintenance::merge_cars;
+    use tm_db::queries::{get_tokens, upsert_car_discovered, upsert_tokens};
+
+    let pool = reset_test_db().await;
+    run_migrations(&pool).await.unwrap();
+
+    // 1. Seed legacy private.tokens first, then run ensure_multi_account_schema
+    upsert_tokens(&pool, b"legacy_acc_1", b"legacy_ref_1")
+        .await
+        .unwrap();
+    ensure_multi_account_schema(&pool).await.unwrap();
+
+    // Ensure official schema_migrations count strictly stays at 109
+    let mig_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.schema_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mig_count, 109);
+
+    let primary = get_primary_account(&pool).await.unwrap().expect("seeded primary");
+    assert_eq!(primary.access.as_deref(), Some(b"legacy_acc_1".as_slice()));
+
+    // 2. Simulate official TeslaMate updating private.tokens to a newer timestamp; re-sync pulls it
+    sqlx::query("UPDATE private.tokens SET access = $1, refresh = $2, updated_at = NOW() + interval '5 minutes'")
+        .bind(b"newer_official_acc".as_slice())
+        .bind(b"newer_official_ref".as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    ensure_multi_account_schema(&pool).await.unwrap();
+    let pulled = get_primary_account(&pool).await.unwrap().unwrap();
+    assert_eq!(pulled.access.as_deref(), Some(b"newer_official_acc".as_slice()));
+
+    // 3. Updating primary writes through to private.tokens
+    update_account_tokens(&pool, pulled.id, "cn", b"rs_acc_1", b"rs_ref_1")
+        .await
+        .unwrap();
+    let legacy = get_tokens(&pool).await.unwrap().unwrap();
+    assert_eq!(legacy.access.as_deref(), Some(b"rs_acc_1".as_slice()));
+
+    // 4. Create second account & verify primary deletion promotes second account to primary + private.tokens
+    let acc2 = create_account(&pool, "Family", "global", b"acc2_tok", b"ref2_tok", true, false)
+        .await
+        .unwrap();
+    assert!(!acc2.is_primary);
+    assert!(delete_account(&pool, pulled.id).await.unwrap());
+    let new_primary = get_primary_account(&pool).await.unwrap().unwrap();
+    assert_eq!(new_primary.id, acc2.id);
+    let legacy_after_promote = get_tokens(&pool).await.unwrap().unwrap();
+    assert_eq!(legacy_after_promote.access.as_deref(), Some(b"acc2_tok".as_slice()));
+
+    // 5. Shared-VIN dedup preserves existing eid when allow_eid_update=false & override works
+    let car_a = upsert_car_discovered(
+        &pool,
+        &CarUpsert {
+            eid: 10001,
+            vid: 20001,
+            vin: "LRWYGCEK1NC000001".to_owned(),
+            name: Some("Shared Y".to_owned()),
+            model: Some("modely".to_owned()),
+            trim_badging: Some("74D".to_owned()),
+            marketing_name: None,
+            exterior_color: Some("PearlWhite".to_owned()),
+            spoiler_type: None,
+            wheel_type: None,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    let acc3 = create_account(&pool, "CoDriver", "cn", b"acc3_tok", b"ref3_tok", true, false)
+        .await
+        .unwrap();
+    let car_a_again = upsert_car_discovered(
+        &pool,
+        &CarUpsert {
+            eid: 99999,
+            vid: 20001,
+            vin: "LRWYGCEK1NC000001".to_owned(),
+            name: Some("Shared Y".to_owned()),
+            model: Some("modely".to_owned()),
+            trim_badging: Some("74D".to_owned()),
+            marketing_name: None,
+            exterior_color: Some("PearlWhite".to_owned()),
+            spoiler_type: None,
+            wheel_type: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(car_a.car.id, car_a_again.car.id);
+    assert_eq!(car_a_again.car.eid, 10001);
+
+    upsert_car_account_binding(&pool, car_a.car.id, acc2.id, 10001)
+        .await
+        .unwrap();
+    upsert_car_account_binding(&pool, car_a.car.id, acc3.id, 99999)
+        .await
+        .unwrap();
+    set_car_account_override(&pool, car_a.car.id, Some(acc3.id))
+        .await
+        .unwrap();
+    let bindings = list_car_account_bindings(&pool).await.unwrap();
+    assert!(bindings.iter().any(|b| b.account_id == acc3.id && b.manual_override));
+    assert!(!bindings.iter().any(|b| b.account_id == acc2.id && b.manual_override));
+
+    // 6. merge_cars cleanly merges car_b into car_a without FK errors on tm_car_accounts
+    let car_b = upsert_car_discovered(
+        &pool,
+        &CarUpsert {
+            eid: 50002,
+            vid: 60002,
+            vin: "LRW3E7FA9NC000002".to_owned(),
+            name: Some("Second 3".to_owned()),
+            model: Some("model3".to_owned()),
+            trim_badging: None,
+            marketing_name: None,
+            exterior_color: None,
+            spoiler_type: None,
+            wheel_type: None,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    upsert_car_account_binding(&pool, car_b.car.id, acc3.id, 50002)
+        .await
+        .unwrap();
+    let merge_res = merge_cars(&pool, car_b.car.id, car_a.car.id, true)
+        .await
+        .unwrap();
+    assert!(merge_res.deleted_source);
+    let post_merge_bindings = list_car_account_bindings(&pool).await.unwrap();
+    assert!(post_merge_bindings.iter().all(|b| b.car_id != car_b.car.id));
+    assert_eq!(list_accounts(&pool).await.unwrap().len(), 2);
 
     pool.close().await;
 }

@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
-import type uPlot from 'uplot';
 import {
   api,
   ColumnarChargeTelemetry,
@@ -17,31 +16,10 @@ import {
   GlobalSettings,
   MonthlyReport,
 } from '../../lib/api';
-import { UPlotChart } from '../../components/UPlotChart';
+import { useThemeColors } from '../../lib/themeStore';
 import { OsmMap, StatPanel } from '../../components/GrafanaWidgets';
 import { TpmsChassisWidget } from '../../components/TeslaIcons';
 import { Lang, t } from '../../lib/i18n';
-
-function useThemeColors() {
-  const readDark = () =>
-    typeof document === 'undefined' ||
-    document.documentElement.getAttribute('data-theme') !== 'light';
-  const [isDark, setIsDark] = useState(readDark);
-  useEffect(() => {
-    const obs = new MutationObserver(() => setIsDark(readDark()));
-    obs.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme', 'data-style-theme'],
-    });
-    return () => obs.disconnect();
-  }, []);
-  return {
-    isDark,
-    text: isDark ? '#ccccdc' : '#24292e',
-    muted: isDark ? '#9295a6' : '#6b7280',
-    grid: isDark ? 'rgba(204,204,220,0.12)' : 'rgba(36,41,46,0.1)',
-  };
-}
 
 const toLen = (km: number | null | undefined, u: 'km' | 'mi') =>
   km == null ? null : Number((u === 'mi' ? km / 1.60934 : km).toFixed(2));
@@ -49,7 +27,15 @@ const toLen = (km: number | null | undefined, u: 'km' | 'mi') =>
 const toTemp = (c: number | null | undefined, u: 'C' | 'F') =>
   c == null ? null : Number((u === 'F' ? (c * 9) / 5 + 32 : c).toFixed(1));
 
-function LazyEChartBlock({ option, height }: { option: any; height: number }) {
+function LazyEChartBlock({
+  option,
+  height,
+  onHoverTimeMs,
+}: {
+  option: any;
+  height: number;
+  onHoverTimeMs?: (tsMs: number | null) => void;
+}) {
   const [Mod, setMod] = useState<any>(null);
   useEffect(() => {
     let alive = true;
@@ -67,7 +53,7 @@ function LazyEChartBlock({ option, height }: { option: any; height: number }) {
       </div>
     );
   }
-  return <Mod option={option} height={height} />;
+  return <Mod option={option} height={height} onHoverTimeMs={onHoverTimeMs} />;
 }
 
 export function DriveDetailPanel({
@@ -83,7 +69,7 @@ export function DriveDetailPanel({
 }) {
   const [detail, setDetail] = useState<ColumnarDriveTelemetry | null>(null);
   const [bands, setBands] = useState<DriveSpeedBandsResponse | null>(null);
-  const [cursorIdx, setCursorIdx] = useState<number | null>(null);
+  const [cursorTsMs, setCursorTsMs] = useState<number | null>(null);
   const c = useThemeColors();
   const uLen = settings.unit_of_length;
   const uTemp = settings.unit_of_temperature;
@@ -91,45 +77,55 @@ export function DriveDetailPanel({
 
   useEffect(() => {
     setDetail(null);
-    setCursorIdx(null);
+    setCursorTsMs(null);
     api.driveDetail(driveId).then(setDetail).catch(() => {});
     fetchDriveSpeedBands(driveId).then(setBands).catch(() => {});
   }, [driveId]);
 
-  const uplotData = useMemo<uPlot.AlignedData>(() => {
-    if (!detail) return [[], [], [], [], []];
-    const x = detail.ts.map((t) => Math.floor(t / 1000));
-    const spd = detail.speed.map((s) => (s == null ? null : uLen === 'mi' ? s / 1.60934 : s));
-    const pwr = detail.power.map((p) => (p == null ? null : p));
-    const soc = detail.soc.map((s) => (s == null ? null : s));
-    const elev = detail.elev.map((e) => (e == null ? null : e));
-    return [x, spd, pwr, soc, elev];
-  }, [detail, uLen]);
-
-  const uplotOpts = useMemo<Omit<uPlot.Options, 'width' | 'height'>>(
-    () => ({
-      scales: {
-        x: { time: true },
-        spd: { auto: true },
-        pwr: { auto: true },
-        soc: { auto: true },
-        elev: { auto: true },
-      },
-      axes: [
-        { stroke: c.muted, grid: { stroke: c.grid } },
-        { scale: 'spd', label: `${uLen}/h`, stroke: '#5794f2', grid: { stroke: c.grid } },
-        { scale: 'pwr', side: 1, label: 'kW', stroke: '#ff9830', grid: { show: false } },
+  const mainChartOption = useMemo(() => {
+    if (!detail) return {};
+    return {
+      tooltip: { trigger: 'axis', axisPointer: { type: 'line' } },
+      legend: { textStyle: { color: c.text }, top: 0 },
+      grid: { left: 48, right: 48, top: 30, bottom: 26 },
+      xAxis: { type: 'time', axisLabel: { color: c.muted, fontSize: 10 } },
+      yAxis: [
+        { type: 'value', name: `${uLen}/h`, axisLabel: { color: c.muted }, splitLine: { lineStyle: { color: c.grid } } },
+        { type: 'value', name: 'kW', axisLabel: { color: c.muted }, splitLine: { show: false } },
       ],
       series: [
-        {},
-        { label: lang === 'zh' ? `车速 (${uLen}/h)` : `Speed (${uLen}/h)`, scale: 'spd', stroke: '#5794f2', width: 2 },
-        { label: lang === 'zh' ? '功率 (kW)' : 'Power (kW)', scale: 'pwr', stroke: '#ff9830', width: 1.5 },
-        { label: lang === 'zh' ? '电量 (%)' : 'SoC (%)', scale: 'soc', stroke: '#73bf69', width: 1.5 },
-        { label: lang === 'zh' ? '海拔 (m)' : 'Elevation (m)', scale: 'elev', stroke: '#b877d9', width: 1.2 },
+        {
+          name: lang === 'zh' ? `车速 (${uLen}/h)` : `Speed (${uLen}/h)`,
+          type: 'line',
+          showSymbol: false,
+          lineStyle: { color: '#5794f2', width: 2 },
+          data: detail.ts.map((t, i) => [t, toLen(detail.speed[i], uLen)]),
+        },
+        {
+          name: lang === 'zh' ? '功率 (kW)' : 'Power (kW)',
+          type: 'line',
+          yAxisIndex: 1,
+          showSymbol: false,
+          lineStyle: { color: '#ff9830', width: 1.5 },
+          data: detail.ts.map((t, i) => [t, detail.power[i] ?? null]),
+        },
+        {
+          name: lang === 'zh' ? '电量 (%)' : 'SoC (%)',
+          type: 'line',
+          showSymbol: false,
+          lineStyle: { color: '#73bf69', width: 1.5 },
+          data: detail.ts.map((t, i) => [t, detail.soc[i] ?? null]),
+        },
+        {
+          name: lang === 'zh' ? '海拔 (m)' : 'Elevation (m)',
+          type: 'line',
+          showSymbol: false,
+          lineStyle: { color: '#b877d9', width: 1.2 },
+          data: detail.ts.map((t, i) => [t, detail.elev[i] ?? null]),
+        },
       ],
-    }),
-    [c.muted, c.grid, uLen]
-  );
+    };
+  }, [detail, c.text, c.muted, c.grid, uLen, lang]);
 
   if (!detail) {
     return (
@@ -143,8 +139,18 @@ export function DriveDetailPanel({
     .map((la, i) => [la, detail.lon[i]] as [number, number])
     .filter(([la, lo]) => Number.isFinite(la) && Number.isFinite(lo));
 
-  const hoverIdx =
-    cursorIdx != null && cursorIdx >= 0 && cursorIdx < poly.length ? cursorIdx : null;
+  let hoverIdx: number | null = null;
+  if (cursorTsMs != null && detail.ts.length > 0) {
+    let bestDiff = Infinity;
+    for (let i = 0; i < detail.ts.length; i++) {
+      const diff = Math.abs(detail.ts[i] - cursorTsMs);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        hoverIdx = i;
+      }
+    }
+    if (hoverIdx != null && hoverIdx >= poly.length) hoverIdx = null;
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
@@ -197,7 +203,7 @@ export function DriveDetailPanel({
         <div class="column is-7">
           <div class="gf-panel">
             <div class="gf-panel-title">{t(lang, 'detail.chart_title')}</div>
-            <UPlotChart options={uplotOpts} data={uplotData} height={280} onCursorIdx={setCursorIdx} />
+            <LazyEChartBlock option={mainChartOption} height={280} onHoverTimeMs={setCursorTsMs} />
           </div>
         </div>
       </div>
@@ -239,7 +245,10 @@ export function DriveDetailPanel({
                 xAxis: { type: 'time', axisLabel: { color: c.muted, fontSize: 10 } },
                 yAxis: { type: 'value', scale: true, axisLabel: { color: c.muted, fontSize: 10 }, splitLine: { lineStyle: { color: c.grid } } },
                 series: (['fl', 'fr', 'rl', 'rr'] as const).map((pos, idx) => ({
-                  name: pos.toUpperCase(),
+                  name:
+                    lang === 'zh'
+                      ? { fl: '左前', fr: '右前', rl: '左后', rr: '右后' }[pos]
+                      : pos.toUpperCase(),
                   type: 'line',
                   connectNulls: true,
                   showSymbol: true,
@@ -364,7 +373,11 @@ export function ChargeDetailPanel({
         costMode === 'total' ? { cost: num } : { cost_per_kwh: num }
       );
       setCurve((prev) => (prev ? { ...prev, cost: res.cost } : prev));
-      setMsg(`Saved cost: ${res.cost.toFixed(2)}`);
+      setMsg(
+        lang === 'zh'
+          ? `已保存电费：${res.cost.toFixed(2)}`
+          : `Saved cost: ${res.cost.toFixed(2)}`
+      );
     } catch (er: any) {
       setMsg(er?.message || String(er));
     } finally {
@@ -478,7 +491,10 @@ export function ChargeDetailPanel({
 }
 
 export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { carId: number; settings: GlobalSettings; lang?: Lang }) {
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  });
   const [rep, setRep] = useState<MonthlyReport | null>(null);
   const [fp, setFp] = useState<FootprintResponse | null>(null);
   const [places, setPlaces] = useState<FrequentPlace[]>([]);
@@ -488,7 +504,7 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
   useEffect(() => {
     fetchMonthlyReport(carId, month).then(setRep).catch(() => {});
     fetchFootprint(carId, month).then(setFp).catch(() => {});
-    fetchFrequentPlaces(carId, '30d').then(setPlaces).catch(() => {});
+    fetchFrequentPlaces(carId, '30d', month).then(setPlaces).catch(() => {});
   }, [carId, month]);
 
   return (
@@ -533,7 +549,7 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
                       { type: 'value', name: 'kWh', axisLabel: { color: c.muted }, splitLine: { show: false } },
                     ],
                     series: [
-                      { name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`, type: 'bar', itemStyle: { color: '#5794f2' }, data: rep.daily.map((d) => Number((uLen === 'mi' ? d.distance_km / 1.60934 : d.distance_km).toFixed(1))) },
+                      { name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`, type: 'bar', itemStyle: { color: '#5794f2', borderRadius: [3, 3, 0, 0] }, data: rep.daily.map((d) => Number((uLen === 'mi' ? d.distance_km / 1.60934 : d.distance_km).toFixed(1))) },
                       { name: lang === 'zh' ? '充入 kWh' : 'Added kWh', type: 'line', yAxisIndex: 1, lineStyle: { color: '#73bf69' }, data: rep.daily.map((d) => Number(d.energy_added_kwh.toFixed(1))) },
                     ],
                   }}
@@ -552,11 +568,11 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
                     xAxis: { type: 'category', data: rep.trends_12m.map((m) => m.month), axisLabel: { color: c.muted, fontSize: 10 } },
                     yAxis: [
                       { type: 'value', name: uLen, axisLabel: { color: c.muted }, splitLine: { lineStyle: { color: c.grid } } },
-                      { type: 'value', name: 'Wh/km', axisLabel: { color: c.muted }, splitLine: { show: false } },
+                      { type: 'value', name: `Wh/${uLen}`, axisLabel: { color: c.muted }, splitLine: { show: false } },
                     ],
                     series: [
-                      { name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`, type: 'bar', itemStyle: { color: '#5794f2' }, data: rep.trends_12m.map((m) => Number((uLen === 'mi' ? m.distance_km / 1.60934 : m.distance_km).toFixed(0))) },
-                      { name: 'Wh/km', type: 'line', yAxisIndex: 1, lineStyle: { color: '#ff9830' }, data: rep.trends_12m.map((m) => Number(m.efficiency_wh_km.toFixed(0))) },
+                      { name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`, type: 'bar', itemStyle: { color: '#5794f2', borderRadius: [3, 3, 0, 0] }, data: rep.trends_12m.map((m) => Number((uLen === 'mi' ? m.distance_km / 1.60934 : m.distance_km).toFixed(0))) },
+                      { name: `Wh/${uLen}`, type: 'line', yAxisIndex: 1, lineStyle: { color: '#ff9830' }, data: rep.trends_12m.map((m) => Number((uLen === 'mi' ? m.efficiency_wh_km * 1.60934 : m.efficiency_wh_km).toFixed(0))) },
                     ],
                   }}
                 />

@@ -3,6 +3,7 @@ import {
   api,
   BatteryHealthReport,
   BootstrapData,
+  CarInfo,
   ChargeListRow,
   ChargesSummary,
   dashboardsApi,
@@ -10,19 +11,24 @@ import {
   fmtLen,
   fmtPress,
   fmtTemp,
+  GlobalSettings,
   IncompleteResponse,
-  VehicleSummary,
+  TimeRangeQuery,
 } from '../lib/api';
+import { useLiveCarSummary } from '../lib/liveStore';
 import { CarStatusIcons, OsmMap } from '../components/GrafanaWidgets';
-import { TeslaVehicleSvg, TpmsChassisWidget } from '../components/TeslaIcons';
+import { formatTeslaModelLabel, TeslaVehicleSvg, TpmsChassisWidget } from '../components/TeslaIcons';
 import { Lang, t, translateVehicleState } from '../lib/i18n';
 
 interface Props {
   bootstrap: BootstrapData;
-  summaries: Record<string, VehicleSummary>;
   lang: Lang;
   onRefreshBootstrap: () => Promise<void>;
-  onOpenDashboard: (uid: string, carId: number) => void;
+  onOpenDashboard: (
+    uid: string,
+    carId: number,
+    opts?: { vars?: Record<string, string>; timeRange?: TimeRangeQuery }
+  ) => void;
 }
 
 function fmtStateDuration(sinceMs: number, lang: Lang): string {
@@ -50,28 +56,333 @@ function fmtDurationHours(hours: number | null, lang: Lang): string {
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
-function stateText(state: string): { label: string; cls: string } {
-  switch (state) {
-    case 'driving':
-      return { label: 'driving', cls: 'has-text-warning' };
-    case 'charging':
-      return { label: 'charging', cls: 'has-text-danger' };
-    case 'asleep':
-      return { label: 'asleep', cls: 'has-text-link' };
-    case 'suspended':
-      return { label: 'falling asleep', cls: 'has-text-warning' };
-    case 'offline':
-      return { label: 'offline', cls: 'has-text-grey' };
-    case 'updating':
-      return { label: 'updating', cls: 'has-text-info' };
-    default:
-      return { label: state || 'online', cls: 'has-text-success' };
-  }
+interface CarCardProps {
+  info: CarInfo;
+  settings: GlobalSettings;
+  lang: Lang;
+  busy: boolean;
+  onSleep: (id: number) => void;
+  onResume: (id: number) => void;
+  onOpenDashboard: Props['onOpenDashboard'];
+}
+
+function CarCard({
+  info,
+  settings,
+  lang,
+  busy,
+  onSleep,
+  onResume,
+  onOpenDashboard,
+}: CarCardProps) {
+  const id = info.car.id;
+  const summary = useLiveCarSummary(id);
+  const carName =
+    summary?.display_name ||
+    info.car.name ||
+    `Model ${info.car.model || ''} (${info.car.vin.slice(-6)})`;
+  const st = translateVehicleState(lang, summary?.state || 'offline');
+
+  const rawRangeKm =
+    settings.preferred_range === 'rated'
+      ? (summary?.rated_battery_range_km ?? summary?.ideal_battery_range_km ?? null)
+      : (summary?.ideal_battery_range_km ?? summary?.rated_battery_range_km ?? null);
+
+  const soc = summary?.battery_level ?? null;
+  const projected100Km =
+    rawRangeKm != null && soc != null && soc >= 5 ? (rawRangeKm / soc) * 100 : null;
+
+  const hasTpms =
+    summary &&
+    (summary.tpms_pressure_fl != null ||
+      summary.tpms_pressure_fr != null ||
+      summary.tpms_pressure_rl != null ||
+      summary.tpms_pressure_rr != null);
+
+  const canSleep =
+    summary?.state === 'online' &&
+    summary?.charging_state !== 'Charging' &&
+    (summary?.speed ?? 0) === 0;
+  const canCancelSleep = summary?.state === 'suspended';
+
+  return (
+    <div class="car card">
+      <div class="card-image">
+        <div class="tm-car-map-slot">
+          {summary?.latitude != null && summary?.longitude != null ? (
+            <OsmMap
+              center={[summary.latitude, summary.longitude]}
+              zoom={14}
+              height={240}
+              fillParent
+              heading={summary.heading}
+              showGcjToggle
+            />
+          ) : (
+            <div
+              class="is-flex is-align-items-center is-justify-content-center is-size-7 has-text-grey"
+              style={{ height: '100%', minHeight: '240px' }}
+            >
+              {t(lang, 'home.waiting_gps')}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div class="card-content">
+        <div class="media mb-3" style={{ alignItems: 'center', gap: '0.75rem' }}>
+          <TeslaVehicleSvg
+            model={info.car.model}
+            exteriorColor={info.car.exterior_color}
+            vin={info.car.vin}
+            marketingName={info.car.marketing_name}
+            wheelType={info.car.wheel_type}
+            state={summary?.state}
+            width={116}
+          />
+          <div class="media-content">
+            <p class="title is-5 mb-1" title={info.car.vin}>
+              {carName}
+            </p>
+            <p class="subtitle is-6 has-text-weight-light mb-0">
+              {formatTeslaModelLabel(info.car)}
+              {!info.settings.enabled && t(lang, 'home.logging_disabled')}
+            </p>
+          </div>
+          {summary && <CarStatusIcons car={summary} lang={lang} />}
+        </div>
+
+        <div class="content">
+          {!summary ? (
+            <p class="is-size-7 has-text-grey">{t(lang, 'home.connecting')}</p>
+          ) : (
+            <div class="tm-car-body-grid mb-3">
+            <table class="table is-narrow is-fullwidth mb-0">
+              <tbody>
+                <tr>
+                  <th>{t(lang, 'home.status')}</th>
+                  <td>
+                    <span class={`has-text-weight-semibold ${st.cls}`}>{st.label}</span>
+                    {summary.since_unix_ms > 0 && (
+                      <span class="ml-2 is-size-7 has-text-grey">
+                        {t(lang, 'home.for_duration')} {fmtStateDuration(summary.since_unix_ms, lang)}
+                      </span>
+                    )}
+                    {summary.state === 'driving' && summary.speed != null && (
+                      <span class="ml-2 is-tabular is-size-7">
+                        {fmtLen(summary.speed, settings.unit_of_length, 0)}/h
+                        {summary.power != null ? ` · ${summary.power} kW` : ''}
+                      </span>
+                    )}
+                  </td>
+                </tr>
+
+                <tr>
+                  <th>
+                    {t(lang, 'home.range', {
+                      kind:
+                        settings.preferred_range === 'ideal'
+                          ? t(lang, 'home.ideal_range')
+                          : t(lang, 'home.rated_range'),
+                    })}
+                  </th>
+                  <td class="is-tabular">
+                    <span
+                      style={{ whiteSpace: 'nowrap' }}
+                      title={
+                        projected100Km != null
+                          ? `≈ ${fmtLen(projected100Km, settings.unit_of_length, 0)} ${t(lang, 'home.at_100')}`
+                          : undefined
+                      }
+                    >
+                      {fmtLen(rawRangeKm, settings.unit_of_length, 1)}
+                    </span>
+                    {projected100Km != null && (
+                      <span class="ml-2 is-size-7 has-text-grey" style={{ whiteSpace: 'nowrap' }}>
+                        ({t(lang, 'home.est_full')} {fmtLen(projected100Km, settings.unit_of_length, 0)})
+                      </span>
+                    )}
+                  </td>
+                </tr>
+
+                      {summary.est_battery_range_km != null && (
+                        <tr>
+                          <th>{t(lang, 'home.est_range')}</th>
+                          <td class="is-tabular">{fmtLen(summary.est_battery_range_km, settings.unit_of_length, 0)}</td>
+                        </tr>
+                      )}
+
+                      <tr>
+                        <th>{t(lang, 'home.soc')}</th>
+                        <td>
+                          <div class="is-flex is-align-items-center" style={{ gap: '0.5rem' }}>
+                            <strong class="is-tabular">{soc != null ? `${soc}%` : '—'}</strong>
+                            {summary.usable_battery_level != null &&
+                              summary.usable_battery_level !== soc && (
+                                <span class="is-size-7 has-text-grey">
+                                  ({summary.usable_battery_level}% {t(lang, 'home.usable')})
+                                </span>
+                              )}
+                            {soc != null && (
+                              <progress
+                                class={`progress is-small mb-0 ${soc > 20 ? 'is-success' : 'is-warning'}`}
+                                style={{ maxWidth: '120px' }}
+                                value={soc}
+                                max={100}
+                              />
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+
+                      {(summary.charging_state === 'Charging' || summary.plugged_in) && (
+                        <tr>
+                          <th>{t(lang, 'home.charging')}</th>
+                          <td class="is-size-7 is-tabular">
+                            <div>
+                              {summary.charger_power != null ? `${summary.charger_power} kW` : '—'}
+                              {summary.charger_actual_current != null ? ` · ${summary.charger_actual_current} A` : ''}
+                              {summary.charger_voltage != null ? ` · ${summary.charger_voltage} V` : ''}
+                              {summary.charger_phases && summary.charger_phases > 1
+                                ? ` · ${summary.charger_phases}~`
+                                : ''}
+                            </div>
+                            <div class="has-text-grey">
+                              {t(lang, 'home.added')}: {summary.charge_energy_added != null ? `${summary.charge_energy_added.toFixed(2)} kWh` : '—'}
+                              {summary.charge_limit_soc != null ? ` · ${t(lang, 'home.limit')}: ${summary.charge_limit_soc}%` : ''}
+                              {summary.time_to_full_charge != null && summary.time_to_full_charge > 0
+                                ? ` · ${t(lang, 'home.remaining')}: ${fmtDurationHours(summary.time_to_full_charge, lang)}`
+                                : ''}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+
+                      {summary.outside_temp != null && (
+                        <tr>
+                          <th>{t(lang, 'home.outside_temp')}</th>
+                          <td class="is-tabular">{fmtTemp(summary.outside_temp, settings.unit_of_temperature)}</td>
+                        </tr>
+                      )}
+
+                      {summary.inside_temp != null && (
+                        <tr>
+                          <th>{t(lang, 'home.inside_temp')}</th>
+                          <td class="is-tabular">{fmtTemp(summary.inside_temp, settings.unit_of_temperature)}</td>
+                        </tr>
+                      )}
+
+                      {summary.odometer != null && (
+                        <tr>
+                          <th>{t(lang, 'home.mileage')}</th>
+                          <td class="is-tabular">{fmtLen(summary.odometer, settings.unit_of_length, 0)}</td>
+                        </tr>
+                      )}
+
+                      {(summary.geofence || summary.latitude != null) && (
+                        <tr>
+                          <th>{t(lang, 'home.location')}</th>
+                          <td class="is-size-7">
+                            {summary.geofence ? (
+                              <span>{summary.geofence}</span>
+                            ) : (
+                              <span class="is-tabular">
+                                {summary.latitude?.toFixed(5)}, {summary.longitude?.toFixed(5)}
+                              </span>
+                            )}
+                            {summary.elevation != null && (
+                              <span class="ml-1 has-text-grey">({summary.elevation} m)</span>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+
+                      {summary.version && (
+                        <tr>
+                          <th>{t(lang, 'home.version')}</th>
+                          <td class="is-size-7">
+                            <a
+                              href={`https://www.notateslaapp.com/software-updates/version/${encodeURIComponent(
+                                summary.version.split(' ')[0]
+                              )}/release-notes`}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              {summary.version.split(' ')[0]}
+                            </a>
+                            {summary.update_available && summary.update_version && (
+                              <span class="tag is-success is-light ml-2">
+                                {t(lang, 'home.update')}: {summary.update_version}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+            {hasTpms && (
+              <div class="tm-tpms-card">
+                <TpmsChassisWidget
+                  fl={summary.tpms_pressure_fl}
+                  fr={summary.tpms_pressure_fr}
+                  rl={summary.tpms_pressure_rl}
+                  rr={summary.tpms_pressure_rr}
+                  unit={settings.unit_of_pressure}
+                  model={info.car.model}
+                  exteriorColor={info.car.exterior_color}
+                  lang={lang}
+                  compact
+                />
+              </div>
+            )}
+            </div>
+                )}
+
+                <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.4rem' }}>
+                  <div class="buttons are-small mb-0">
+                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('kOuP_Fggz', id)}>
+                      {t(lang, 'home.btn_overview')}
+                    </button>
+                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('Y8upc6ZRk', id)}>
+                      {t(lang, 'home.btn_drives')}
+                    </button>
+                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('TSmNYvRRk', id)}>
+                      {t(lang, 'home.btn_charges')}
+                    </button>
+                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('jchmRiqUfXgTM', id)}>
+                      {t(lang, 'home.btn_battery')}
+                    </button>
+                  </div>
+
+                  {canSleep && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      class={`button is-small is-fullwidth mt-2 ${busy ? 'is-loading' : ''}`}
+                      onClick={() => onSleep(id)}
+                    >
+                      {t(lang, 'home.btn_try_sleep')}
+                    </button>
+                  )}
+                  {canCancelSleep && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      class={`button is-small is-warning is-light is-fullwidth mt-2 ${busy ? 'is-loading' : ''}`}
+                      onClick={() => onResume(id)}
+                    >
+                      {t(lang, 'home.btn_cancel_sleep')}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+  );
 }
 
 export function HomeView({
   bootstrap,
-  summaries,
   lang,
   onRefreshBootstrap,
   onOpenDashboard,
@@ -81,6 +392,7 @@ export function HomeView({
   const [incompleteMap, setIncompleteMap] = useState<Record<number, IncompleteResponse>>({});
   const [err, setErr] = useState<string | null>(null);
   const [drives30d, setDrives30d] = useState<DriveRow[]>([]);
+  const [drivesLoading, setDrivesLoading] = useState(true);
   const [charges30d, setCharges30d] = useState<{ items: ChargeListRow[]; summary: ChargesSummary | null }>({
     items: [],
     summary: null,
@@ -102,12 +414,16 @@ export function HomeView({
   useEffect(() => {
     if (primaryCarId == null) return;
     let cancelled = false;
+    setDrivesLoading(true);
     api
-      .drives(primaryCarId, { range: '30d' })
+      .drives(primaryCarId, { range: '30d', include_reduced_range: false })
       .then((rows) => {
         if (!cancelled) setDrives30d(Array.isArray(rows) ? rows : []);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setDrivesLoading(false);
+      });
     api
       .charges(primaryCarId, undefined, undefined, '30d')
       .then((res) => {
@@ -207,318 +523,25 @@ export function HomeView({
         </div>
       )}
 
-      {activeCars.map((info) => {
-        const id = info.car.id;
-        const summary = summaries[String(id)];
-        const carName =
-          summary?.display_name ||
-          info.car.name ||
-          `Model ${info.car.model || ''} (${info.car.vin.slice(-6)})`;
-        const st = translateVehicleState(lang, summary?.state || 'offline');
-
-        const rawRangeKm =
-          settings.preferred_range === 'rated'
-            ? (summary?.rated_battery_range_km ?? summary?.ideal_battery_range_km ?? null)
-            : (summary?.ideal_battery_range_km ?? summary?.rated_battery_range_km ?? null);
-
-        const soc = summary?.battery_level ?? null;
-        const projected100Km =
-          rawRangeKm != null && soc != null && soc >= 5 ? (rawRangeKm / soc) * 100 : null;
-
-        const hasTpms =
-          summary &&
-          (summary.tpms_pressure_fl != null ||
-            summary.tpms_pressure_fr != null ||
-            summary.tpms_pressure_rl != null ||
-            summary.tpms_pressure_rr != null);
-
-        const canSleep =
-          summary?.state === 'online' &&
-          summary?.charging_state !== 'Charging' &&
-          (summary?.speed ?? 0) === 0;
-        const canCancelSleep = summary?.state === 'suspended';
-
-        return (
-          <div key={id} class="car card">
-            <div class="card-image">
-              {summary?.latitude != null && summary?.longitude != null ? (
-                <OsmMap
-                  center={[summary.latitude, summary.longitude]}
-                  zoom={14}
-                  height={220}
-                  fillParent
-                  heading={summary.heading}
-                  showGcjToggle
-                />
-              ) : (
-                <div
-                  class="is-flex is-align-items-center is-justify-content-center is-size-7 has-text-grey"
-                  style={{ height: '100%', minHeight: '220px' }}
-                >
-                  {t(lang, 'home.waiting_gps')}
-                </div>
-              )}
-            </div>
-
-            <div class="card-content">
-              <div class="media mb-3" style={{ alignItems: 'center', gap: '0.65rem' }}>
-                <TeslaVehicleSvg
-                  model={info.car.model}
-                  exteriorColor={info.car.exterior_color}
-                  state={summary?.state}
-                  width={84}
-                />
-                <div class="media-content">
-                  <p class="title is-5 mb-1" title={info.car.vin}>
-                    {carName}
-                  </p>
-                  <p class="subtitle is-6 has-text-weight-light mb-0">
-                    Model {info.car.model || '?'}{' '}
-                    <span title={info.car.trim_badging || undefined}>
-                      {info.car.marketing_name || info.car.trim_badging || ''}
-                    </span>
-                    {!info.settings.enabled && t(lang, 'home.logging_disabled')}
-                  </p>
-                </div>
-                {summary && <CarStatusIcons car={summary} lang={lang} />}
-              </div>
-
-              <div class="content">
-                {!summary ? (
-                  <p class="is-size-7 has-text-grey">{t(lang, 'home.connecting')}</p>
-                ) : (
-                  <table class="table is-narrow is-fullwidth mb-3">
-                    <tbody>
-                      <tr>
-                        <th>{t(lang, 'home.status')}</th>
-                        <td>
-                          <span class={`has-text-weight-semibold ${st.cls}`}>{st.label}</span>
-                          {summary.since_unix_ms > 0 && (
-                            <span class="ml-2 is-size-7 has-text-grey">
-                              {t(lang, 'home.for_duration')} {fmtStateDuration(summary.since_unix_ms, lang)}
-                            </span>
-                          )}
-                          {summary.state === 'driving' && summary.speed != null && (
-                            <span class="ml-2 is-tabular is-size-7">
-                              {fmtLen(summary.speed, settings.unit_of_length, 0)}/h
-                              {summary.power != null ? ` · ${summary.power} kW` : ''}
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-
-                      <tr>
-                        <th>
-                          {t(lang, 'home.range', {
-                            kind:
-                              settings.preferred_range === 'ideal'
-                                ? t(lang, 'home.ideal_range')
-                                : t(lang, 'home.rated_range'),
-                          })}
-                        </th>
-                        <td class="is-tabular">
-                          <span
-                            class="has-tooltip-top"
-                            data-tooltip={
-                              projected100Km != null
-                                ? `≈ ${fmtLen(projected100Km, settings.unit_of_length, 0)} ${t(lang, 'home.at_100')}`
-                                : undefined
-                            }
-                          >
-                            {fmtLen(rawRangeKm, settings.unit_of_length, 1)}
-                          </span>
-                          {projected100Km != null && (
-                            <span class="ml-2 is-size-7 has-text-grey" style={{ whiteSpace: 'nowrap' }}>
-                              ({t(lang, 'home.est_full')} {fmtLen(projected100Km, settings.unit_of_length, 0)})
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-
-                      {summary.est_battery_range_km != null && (
-                        <tr>
-                          <th>{t(lang, 'home.est_range')}</th>
-                          <td class="is-tabular">{fmtLen(summary.est_battery_range_km, settings.unit_of_length, 0)}</td>
-                        </tr>
-                      )}
-
-                      <tr>
-                        <th>{t(lang, 'home.soc')}</th>
-                        <td>
-                          <div class="is-flex is-align-items-center" style={{ gap: '0.5rem' }}>
-                            <strong class="is-tabular">{soc != null ? `${soc}%` : '—'}</strong>
-                            {summary.usable_battery_level != null &&
-                              summary.usable_battery_level !== soc && (
-                                <span class="is-size-7 has-text-grey">
-                                  ({summary.usable_battery_level}% {t(lang, 'home.usable')})
-                                </span>
-                              )}
-                            {soc != null && (
-                              <progress
-                                class={`progress is-small mb-0 ${soc > 20 ? 'is-success' : 'is-warning'}`}
-                                style={{ maxWidth: '120px' }}
-                                value={soc}
-                                max={100}
-                              />
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-
-                      {(summary.charging_state === 'Charging' || summary.plugged_in) && (
-                        <tr>
-                          <th>{t(lang, 'home.charging')}</th>
-                          <td class="is-size-7 is-tabular">
-                            <div>
-                              {summary.charger_power != null ? `${summary.charger_power} kW` : '—'}
-                              {summary.charger_actual_current != null ? ` · ${summary.charger_actual_current} A` : ''}
-                              {summary.charger_voltage != null ? ` · ${summary.charger_voltage} V` : ''}
-                              {summary.charger_phases && summary.charger_phases > 1
-                                ? ` · ${summary.charger_phases}~`
-                                : ''}
-                            </div>
-                            <div class="has-text-grey">
-                              {t(lang, 'home.added')}: {summary.charge_energy_added != null ? `${summary.charge_energy_added.toFixed(2)} kWh` : '—'}
-                              {summary.charge_limit_soc != null ? ` · ${t(lang, 'home.limit')}: ${summary.charge_limit_soc}%` : ''}
-                              {summary.time_to_full_charge != null && summary.time_to_full_charge > 0
-                                ? ` · ${t(lang, 'home.remaining')}: ${fmtDurationHours(summary.time_to_full_charge, lang)}`
-                                : ''}
-                            </div>
-                          </td>
-                        </tr>
-                      )}
-
-                      {summary.outside_temp != null && (
-                        <tr>
-                          <th>{t(lang, 'home.outside_temp')}</th>
-                          <td class="is-tabular">{fmtTemp(summary.outside_temp, settings.unit_of_temperature)}</td>
-                        </tr>
-                      )}
-
-                      {summary.inside_temp != null && (
-                        <tr>
-                          <th>{t(lang, 'home.inside_temp')}</th>
-                          <td class="is-tabular">{fmtTemp(summary.inside_temp, settings.unit_of_temperature)}</td>
-                        </tr>
-                      )}
-
-                      {summary.odometer != null && (
-                        <tr>
-                          <th>{t(lang, 'home.mileage')}</th>
-                          <td class="is-tabular">{fmtLen(summary.odometer, settings.unit_of_length, 0)}</td>
-                        </tr>
-                      )}
-
-                      {hasTpms && (
-                        <tr>
-                          <th style={{ verticalAlign: 'middle' }}>{t(lang, 'home.tire_pressure')}</th>
-                          <td>
-                            <TpmsChassisWidget
-                              fl={summary.tpms_pressure_fl}
-                              fr={summary.tpms_pressure_fr}
-                              rl={summary.tpms_pressure_rl}
-                              rr={summary.tpms_pressure_rr}
-                              unit={settings.unit_of_pressure}
-                              lang={lang}
-                              compact
-                            />
-                          </td>
-                        </tr>
-                      )}
-
-                      {(summary.geofence || summary.latitude != null) && (
-                        <tr>
-                          <th>{t(lang, 'home.location')}</th>
-                          <td class="is-size-7">
-                            {summary.geofence ? (
-                              <span>{summary.geofence}</span>
-                            ) : (
-                              <span class="is-tabular">
-                                {summary.latitude?.toFixed(5)}, {summary.longitude?.toFixed(5)}
-                              </span>
-                            )}
-                            {summary.elevation != null && (
-                              <span class="ml-1 has-text-grey">({summary.elevation} m)</span>
-                            )}
-                          </td>
-                        </tr>
-                      )}
-
-                      {summary.version && (
-                        <tr>
-                          <th>{t(lang, 'home.version')}</th>
-                          <td class="is-size-7">
-                            <a
-                              href={`https://www.notateslaapp.com/software-updates/version/${encodeURIComponent(
-                                summary.version.split(' ')[0]
-                              )}/release-notes`}
-                              target="_blank"
-                              rel="noreferrer"
-                            >
-                              {summary.version.split(' ')[0]}
-                            </a>
-                            {summary.update_available && summary.update_version && (
-                              <span class="tag is-success is-light ml-2">
-                                {t(lang, 'home.update')}: {summary.update_version}
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
-                )}
-
-                <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.4rem' }}>
-                  <div class="buttons are-small mb-0">
-                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('kOuP_Fggz', id)}>
-                      {t(lang, 'home.btn_overview')}
-                    </button>
-                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('Y8upc6ZRk', id)}>
-                      {t(lang, 'home.btn_drives')}
-                    </button>
-                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('TSmNYvRRk', id)}>
-                      {t(lang, 'home.btn_charges')}
-                    </button>
-                    <button type="button" class="button mb-0" onClick={() => onOpenDashboard('jchmRiqUfXgTM', id)}>
-                      {t(lang, 'home.btn_battery')}
-                    </button>
-                  </div>
-
-                  {canSleep && (
-                    <button
-                      type="button"
-                      disabled={busyCar === id}
-                      class={`button is-small is-fullwidth mt-2 ${busyCar === id ? 'is-loading' : ''}`}
-                      onClick={() => doSleep(id)}
-                    >
-                      {t(lang, 'home.btn_try_sleep')}
-                    </button>
-                  )}
-                  {canCancelSleep && (
-                    <button
-                      type="button"
-                      disabled={busyCar === id}
-                      class={`button is-small is-warning is-light is-fullwidth mt-2 ${busyCar === id ? 'is-loading' : ''}`}
-                      onClick={() => doResume(id)}
-                    >
-                      {t(lang, 'home.btn_cancel_sleep')}
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        );
-      })}
+      {activeCars.map((info) => (
+        <CarCard
+          key={info.car.id}
+          info={info}
+          settings={settings}
+          lang={lang}
+          busy={busyCar === info.car.id}
+          onSleep={doSleep}
+          onResume={doResume}
+          onOpenDashboard={onOpenDashboard}
+        />
+      ))}
 
       {primaryCarId != null && (() => {
         const isMi = settings.unit_of_length === 'mi';
         const distUnit = isMi ? 'mi' : 'km';
-        const distFactor = isMi ? 0.621371 : 1;
 
-        const totalDistKm = drives30d.reduce((acc, d) => acc + (Number(d.distance) || 0), 0);
-        const totalDist = totalDistKm * distFactor;
+        // `/api/drives` already returns distance in `settings.unit_of_length`.
+        const totalDist = drives30d.reduce((acc, d) => acc + (Number(d.distance) || 0), 0);
         const totalMin = drives30d.reduce((acc, d) => acc + (Number(d.duration_min) || 0), 0);
         const totalKwhUsed = drives30d.reduce((acc, d) => acc + (Number(d.consumption_kwh) || 0), 0);
         const avgKwhPer100 =
@@ -548,7 +571,15 @@ export function HomeView({
           .slice(0, 5);
         const recentCharges = charges30d.items.slice(0, 5);
         const fmtShortDate = (raw: string | number) => {
-          const d = new Date(typeof raw === 'number' ? raw : raw);
+          let input: string | number = raw;
+          if (typeof raw === 'string') {
+            const trimmed = raw.trim();
+            input =
+              trimmed.length >= 10 && !trimmed.endsWith('Z') && !/[+-]\d\d:?\d\d$/.test(trimmed)
+                ? `${trimmed.replace(' ', 'T')}Z`
+                : trimmed;
+          }
+          const d = new Date(input);
           if (Number.isNaN(d.getTime())) return String(raw).slice(0, 16);
           const mm = String(d.getMonth() + 1).padStart(2, '0');
           const dd = String(d.getDate()).padStart(2, '0');
@@ -563,24 +594,27 @@ export function HomeView({
               <div class="tm-bento-card" onClick={() => onOpenDashboard('Y8upc6ZRk', primaryCarId)}>
                 <div class="tm-bento-label">{t(lang, 'home.kpi_30d_distance')}</div>
                 <div class="tm-bento-value is-tabular">
-                  {totalDist.toFixed(0)} <span class="tm-bento-unit">{distUnit}</span>
+                  {drivesLoading ? '…' : Math.round(totalDist).toLocaleString('en-US')}{' '}
+                  <span class="tm-bento-unit">{distUnit}</span>
                 </div>
                 <div class="tm-bento-sub is-tabular">
-                  {t(lang, 'home.kpi_30d_drives_sub', {
-                    n: drives30d.length,
-                    h: (totalMin / 60).toFixed(1),
-                  })}
+                  {drivesLoading
+                    ? t(lang, 'common.loading')
+                    : t(lang, 'home.kpi_30d_drives_sub', {
+                        n: drives30d.length,
+                        h: (totalMin / 60).toFixed(1),
+                      })}
                 </div>
               </div>
 
               <div class="tm-bento-card" onClick={() => onOpenDashboard('fu4SiQgWz', primaryCarId)}>
                 <div class="tm-bento-label">{t(lang, 'home.kpi_efficiency')}</div>
                 <div class="tm-bento-value is-tabular">
-                  {avgKwhPer100 > 0 ? avgKwhPer100.toFixed(1) : '—'}{' '}
+                  {drivesLoading ? '…' : avgKwhPer100 > 0 ? avgKwhPer100.toFixed(1) : '—'}{' '}
                   <span class="tm-bento-unit">kWh/100{distUnit}</span>
                 </div>
                 <div class="tm-bento-sub is-tabular">
-                  {t(lang, 'home.kpi_eff_sub', { kwh: totalKwhUsed.toFixed(1) })}
+                  {drivesLoading ? t(lang, 'common.loading') : t(lang, 'home.kpi_eff_sub', { kwh: totalKwhUsed.toFixed(1) })}
                 </div>
               </div>
 
@@ -590,7 +624,7 @@ export function HomeView({
                   {addedKwh.toFixed(1)} <span class="tm-bento-unit">kWh</span>
                 </div>
                 <div class="tm-bento-sub is-tabular">
-                  {t(lang, 'home.kpi_charge_sub', { cost: `¥ ${totalCost.toFixed(2)}` })}
+                  {t(lang, 'home.kpi_charge_sub', { cost: lang === 'zh' ? `¥ ${totalCost.toFixed(2)}` : totalCost.toFixed(2) })}
                 </div>
               </div>
 
@@ -622,12 +656,14 @@ export function HomeView({
                     {t(lang, 'home.view_all')}
                   </button>
                 </div>
-                {recentDrives.length === 0 ? (
+                {drivesLoading ? (
+                  <p class="is-size-7 has-text-grey py-3">{t(lang, 'common.loading')}</p>
+                ) : recentDrives.length === 0 ? (
                   <p class="is-size-7 has-text-grey py-3">{t(lang, 'home.no_recent')}</p>
                 ) : (
                   <div class="tm-activity-list">
                     {recentDrives.map((d) => {
-                      const dDist = (Number(d.distance) || 0) * distFactor;
+                      const dDist = Number(d.distance) || 0;
                       const dKwh = Number(d.consumption_kwh) || 0;
                       const eff100 = dDist > 0.1 && dKwh > 0 ? (dKwh / dDist) * 100 : null;
                       return (
@@ -635,7 +671,11 @@ export function HomeView({
                           key={d.drive_id}
                           type="button"
                           class="tm-activity-row"
-                          onClick={() => onOpenDashboard('zm7wN6Zgz', primaryCarId)}
+                          onClick={() =>
+                            onOpenDashboard('zm7wN6Zgz', primaryCarId, {
+                              vars: { drive_id: String(d.drive_id) },
+                            })
+                          }
                         >
                           <div class="tm-activity-main">
                             <span class="tm-activity-route">
@@ -683,7 +723,11 @@ export function HomeView({
                           key={c.id}
                           type="button"
                           class="tm-activity-row"
-                          onClick={() => onOpenDashboard('BHhxFeZRz', primaryCarId)}
+                          onClick={() =>
+                            onOpenDashboard('BHhxFeZRz', primaryCarId, {
+                              vars: { charging_process_id: String(c.id) },
+                            })
+                          }
                         >
                           <div class="tm-activity-main">
                             <span class="tm-activity-route">
@@ -696,7 +740,13 @@ export function HomeView({
                           </div>
                           <div class="tm-activity-right is-tabular">
                             <strong>+{added.toFixed(1)} kWh</strong>
-                            <span>{!Number.isNaN(cost) && c.cost != null ? `¥ ${cost.toFixed(2)}` : c.charger_type}</span>
+                            <span>
+                              {!Number.isNaN(cost) && c.cost != null
+                                ? lang === 'zh'
+                                  ? `¥ ${cost.toFixed(2)}`
+                                  : cost.toFixed(2)
+                                : c.charger_type}
+                            </span>
                           </div>
                         </button>
                       );

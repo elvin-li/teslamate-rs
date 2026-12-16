@@ -39,8 +39,7 @@ struct AggregateRow {
     descent: Option<i64>,
 }
 
-/// Port of `TeslaMate.Log.close_drive/2` aligned with upstream PR #5881:
-/// aggregates positions into the drive in a single atomic transaction,
+/// Closes a drive atomically, aggregating positions into drive summary columns,
 /// or deletes the drive when fewer than 2 positions or distance < 0.01 km.
 pub async fn close_drive<'c>(
     connection: impl Acquire<'c, Database = Postgres>,

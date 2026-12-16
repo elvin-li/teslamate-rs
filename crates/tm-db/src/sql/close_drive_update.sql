@@ -1,4 +1,3 @@
--- Aligned with upstream PR #5881 (close_drive/update.sql).
 UPDATE public.drives SET
   start_date = $2,
   end_date = $3,

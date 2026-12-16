@@ -1,3 +1,5 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, Result};
@@ -16,9 +18,13 @@ struct OAuthRefreshResponse {
     expires_in: Option<u64>,
 }
 
-/// Detects Tesla China (`auth.tesla.cn`) vs global (`auth.tesla.com`) from JWT `iss` claim.
+fn is_cn_token(token: &str) -> bool {
+    is_cn_jwt(token) || token.starts_with("CN_") || token.starts_with("cn-")
+}
+
+/// Detects Tesla China (`auth.tesla.cn`) vs global (`auth.tesla.com`) from JWT `iss` claim or CN token prefix.
 pub fn auth_base_for_token(token: &str) -> &'static str {
-    if is_cn_jwt(token) {
+    if is_cn_token(token) {
         "https://auth.tesla.cn"
     } else {
         "https://auth.tesla.com"
@@ -26,10 +32,26 @@ pub fn auth_base_for_token(token: &str) -> &'static str {
 }
 
 pub fn owner_base_for_token(token: &str) -> &'static str {
-    if is_cn_jwt(token) {
+    if is_cn_token(token) {
         "https://owner-api.vn.cloud.tesla.cn"
     } else {
         "https://owner-api.teslamotors.com"
+    }
+}
+
+pub fn stream_url_for_token(token: &str) -> &'static str {
+    if is_cn_token(token) {
+        "wss://streaming.vn.cloud.tesla.cn/streaming/"
+    } else {
+        "wss://streaming.vn.teslamotors.com/streaming/"
+    }
+}
+
+pub fn token_region(access_token: &str, refresh_token: &str) -> &'static str {
+    if is_cn_token(access_token) || is_cn_token(refresh_token) {
+        "cn"
+    } else {
+        "global"
     }
 }
 
@@ -50,42 +72,34 @@ pub fn is_cn_jwt(jwt: &str) -> bool {
 
 fn decode_jwt_claims(jwt: &str) -> Option<serde_json::Value> {
     let payload_b64 = jwt.split('.').nth(1)?;
-    let decoded = base64url_decode(payload_b64)?;
+    let decoded = URL_SAFE_NO_PAD.decode(payload_b64.trim_end_matches('=')).ok()?;
     serde_json::from_slice(&decoded).ok()
 }
 
-fn base64url_decode(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits: u32 = 0;
-    for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        };
-        acc = (acc << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xFF) as u8);
-        }
+pub fn classify_refresh_error(status: u16, body: &str) -> ApiError {
+    if (status == 401 || status == 403)
+        && (body.contains("invalid_grant") || body.contains("login_required"))
+    {
+        ApiError::Unauthorized
+    } else {
+        ApiError::OAuth(format!("HTTP {status}: {body}"))
     }
-    Some(out)
 }
 
-pub async fn refresh_access_token(
+pub async fn refresh_access_token_with_region(
     client: &reqwest::Client,
     refresh_token: &str,
     access_token_hint: Option<&str>,
+    region_hint: Option<&str>,
 ) -> Result<TokenPair> {
-    let base = access_token_hint
-        .map(auth_base_for_token)
-        .unwrap_or("https://auth.tesla.com");
+    let is_cn = access_token_hint.is_some_and(is_cn_token)
+        || is_cn_token(refresh_token)
+        || region_hint == Some("cn");
+    let base = if is_cn {
+        "https://auth.tesla.cn"
+    } else {
+        "https://auth.tesla.com"
+    };
     let url = format!("{base}/oauth2/v3/token");
 
     let body = serde_json::json!({
@@ -95,14 +109,16 @@ pub async fn refresh_access_token(
         "scope": "openid email offline_access"
     });
 
-    let resp = client.post(url).json(&body).send().await?;
+    let resp = client
+        .post(url)
+        .header(reqwest::header::USER_AGENT, "TeslaMate-RS/0.6")
+        .json(&body)
+        .send()
+        .await?;
     let status = resp.status();
-    if status.as_u16() == 401 || status.as_u16() == 403 {
-        return Err(ApiError::Unauthorized);
-    }
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(ApiError::OAuth(format!("HTTP {status}: {text}")));
+        return Err(classify_refresh_error(status.as_u16(), &text));
     }
 
     let parsed: OAuthRefreshResponse = resp.json().await?;
@@ -131,5 +147,24 @@ mod tests {
             owner_base_for_token(&jwt),
             "https://owner-api.vn.cloud.tesla.cn"
         );
+        assert_eq!(
+            stream_url_for_token(&jwt),
+            "wss://streaming.vn.cloud.tesla.cn/streaming/"
+        );
+        assert_eq!(token_region("", "CN_abc123"), "cn");
+        assert_eq!(token_region("", "cn-abc123"), "cn");
+        assert_eq!(token_region("", "NA_abc123"), "global");
+        assert_eq!(
+            stream_url_for_token("hdr.eyJpc3MiOiJodHRwczovL2F1dGgudGVzbGEuY29tIn0.sig"),
+            "wss://streaming.vn.teslamotors.com/streaming/"
+        );
+        assert!(matches!(
+            classify_refresh_error(401, r#"{"error":"invalid_grant"}"#),
+            ApiError::Unauthorized
+        ));
+        assert!(matches!(
+            classify_refresh_error(403, "cloudflare waf block"),
+            ApiError::OAuth(_)
+        ));
     }
 }

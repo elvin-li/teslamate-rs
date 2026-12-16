@@ -5,6 +5,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use tm_core::units::haversine_meters;
 
 use crate::close_drive::{CloseDriveOutcome, close_drive};
 use crate::error::{DbError, Result};
@@ -220,7 +221,10 @@ pub async fn get_maintenance_report(pool: &PgPool, car_id: i16) -> Result<Mainte
             d.id,
             d.car_id,
             to_char(d.start_date, 'YYYY-MM-DD HH24:MI:SS') AS start_date,
-            (SELECT count(*) FROM public.positions p WHERE p.drive_id = d.id) AS positions_count,
+            (SELECT count(*) FROM public.positions p
+             WHERE p.car_id = d.car_id
+               AND p.date >= d.start_date - INTERVAL '1 day'
+               AND p.drive_id = d.id) AS positions_count,
             d.distance::float8 AS distance_km
          FROM public.drives d
          WHERE d.car_id = $1
@@ -293,7 +297,7 @@ pub async fn get_maintenance_report(pool: &PgPool, car_id: i16) -> Result<Mainte
          LEFT JOIN public.positions ep ON ep.id = d.end_position_id
          WHERE d.car_id = $1 AND d.end_date IS NOT NULL
          ORDER BY d.start_date DESC, d.id DESC
-         LIMIT 1000",
+         LIMIT 5000",
     )
     .bind(car_id)
     .fetch_all(pool)
@@ -308,7 +312,7 @@ pub async fn get_maintenance_report(pool: &PgPool, car_id: i16) -> Result<Mainte
             continue;
         }
         let gap_meters = match (earlier.elat, earlier.elon, later.slat, later.slon) {
-            (Some(la1), Some(lo1), Some(la2), Some(lo2)) => Some(haversine_m(la1, lo1, la2, lo2)),
+            (Some(la1), Some(lo1), Some(la2), Some(lo2)) => Some(haversine_meters(la1, lo1, la2, lo2)),
             _ => None,
         };
         if gap_meters.is_some_and(|m| m > 500.0) {
@@ -348,7 +352,7 @@ pub async fn get_maintenance_report(pool: &PgPool, car_id: i16) -> Result<Mainte
          LEFT JOIN public.positions p ON p.id = cp.position_id
          WHERE cp.car_id = $1 AND cp.end_date IS NOT NULL
          ORDER BY cp.start_date DESC, cp.id DESC
-         LIMIT 1000",
+         LIMIT 5000",
     )
     .bind(car_id)
     .fetch_all(pool)
@@ -363,7 +367,7 @@ pub async fn get_maintenance_report(pool: &PgPool, car_id: i16) -> Result<Mainte
             continue;
         }
         let dist_ok = match (earlier.lat, earlier.lon, later.lat, later.lon) {
-            (Some(la1), Some(lo1), Some(la2), Some(lo2)) => haversine_m(la1, lo1, la2, lo2) <= 150.0,
+            (Some(la1), Some(lo1), Some(la2), Some(lo2)) => haversine_meters(la1, lo1, la2, lo2) <= 150.0,
             _ => earlier.location.is_some() && earlier.location == later.location,
         };
         if !dist_ok {
@@ -796,14 +800,4 @@ pub async fn merge_cars(
         moved_updates,
         deleted_source,
     })
-}
-
-fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    const EARTH_R_M: f64 = 6_371_000.0;
-    let dlat = (lat2 - lat1).to_radians();
-    let dlon = (lon2 - lon1).to_radians();
-    let a = (dlat * 0.5).sin().powi(2)
-        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon * 0.5).sin().powi(2);
-    let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
-    EARTH_R_M * c
 }

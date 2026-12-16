@@ -326,7 +326,7 @@ fn prune_managed_backups(dir: &Path, retention: usize) -> usize {
     removed
 }
 
-fn apply_pg_env(cmd: &mut Command, db: &DbConfig) {
+pub(crate) fn apply_pg_env(cmd: &mut Command, db: &DbConfig) {
     if let Some(ref raw_url) = db.database_url
         && !raw_url.trim().is_empty()
         && let Some((host, port, user, pass, name)) = parse_postgres_url(raw_url.trim())

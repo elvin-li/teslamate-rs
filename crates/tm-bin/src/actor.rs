@@ -1,30 +1,37 @@
-use std::collections::HashMap;
-use std::str::FromStr;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rust_decimal::Decimal;
-use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use sqlx::PgPool;
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use tm_core::units::miles_to_km;
 use tm_core::{
     CarSettings, ChargeSnapshot, DriveSnapshot, Effect, InputEvent, StreamSnapshot,
     VehicleDataSnapshot, VehiclePhase, VehicleState, VehicleSummary, transition,
 };
-use tm_crypto_api::oauth::{jwt_expiry_unix, refresh_access_token};
-use tm_crypto_api::owner_api::ApiVehicle;
-use tm_crypto_api::streaming::run_stream_session;
+use tm_crypto_api::oauth::{
+    jwt_expiry_unix, refresh_access_token_with_region, stream_url_for_token, token_region,
+};
+use tm_crypto_api::owner_api::{ApiVehicle, DriveState as ApiDriveState};
+use tm_crypto_api::streaming::{StreamSessionEnd, run_stream_session};
 use tm_crypto_api::{ApiError, OwnerApiClient, StreamEvent, TelemetrySource, Vault};
+use tm_db::accounts::{
+    get_account, get_primary_account, list_accounts, list_car_account_bindings,
+    update_account_sync_status, update_account_tokens, upsert_car_account_binding,
+};
 use tm_db::queries::{
     CarUpsert, cancel_update, complete_charging_process, finish_update, get_latest_position,
     get_latest_vehicle_snapshot, get_tokens, insert_charge, list_cars_with_settings,
-    list_geofences, recalculate_efficiency, start_charging_process, start_drive, start_state,
-    start_update, update_drive_addresses, upsert_car, upsert_tokens,
+    list_geofences, list_open_charging_processes, list_open_drives, recalculate_efficiency,
+    start_charging_process, start_drive, start_state, start_update, update_drive_addresses,
+    upsert_car_discovered, upsert_tokens,
 };
 use tm_db::types::{CarWithSettings, GeofenceRow, NewCharge, StateStatus};
 use tm_db::{CloseDriveOutcome, NewPosition, PositionBatcher, close_drive};
@@ -39,6 +46,22 @@ pub enum CarActorCmd {
     SuspendLogging,
     ResumeLogging,
     UpdateSettings(CarSettings),
+    Stop,
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedTokenPair {
+    pub access: String,
+    pub refresh: String,
+    pub region: String,
+    pub exp_unix: Option<i64>,
+    pub auth_failed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CarBinding {
+    pub account_id: i32,
+    pub remote_eid: i64,
 }
 
 pub struct AppState {
@@ -54,7 +77,10 @@ pub struct AppState {
     pub ws_tx: broadcast::Sender<String>,
     pub mqtt_tx: Option<mpsc::Sender<VehicleSummary>>,
     pub car_cmds: Arc<RwLock<HashMap<i16, mpsc::Sender<CarActorCmd>>>>,
-    pub token_lock: tokio::sync::Mutex<()>,
+    pub account_locks: Arc<tokio::sync::Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>>,
+    pub token_cache: Arc<RwLock<HashMap<i32, CachedTokenPair>>>,
+    pub car_bindings: Arc<RwLock<HashMap<i16, CarBinding>>>,
+    pub actor_handles: Arc<tokio::sync::Mutex<HashMap<i16, JoinHandle<()>>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub import_running: Arc<AtomicBool>,
     pub import_message: Arc<RwLock<Option<String>>>,
@@ -71,7 +97,55 @@ impl AppState {
         }
     }
 
+    async fn lock_for_account(&self, account_id: i32) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.account_locks.lock().await;
+        Arc::clone(
+            map.entry(account_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    pub async fn invalidate_account_cache(&self, account_id: i32) {
+        self.token_cache.write().await.remove(&account_id);
+    }
+
+    pub async fn decrypt_account_tokens(&self, account_id: i32) -> Option<CachedTokenPair> {
+        let vault = self.vault.as_ref()?;
+        let acc_row = get_account(&self.pool, account_id).await.ok()??;
+        let access = acc_row
+            .access
+            .as_deref()
+            .and_then(|b| vault.decrypt(b).ok())
+            .unwrap_or_default();
+        let refresh = acc_row
+            .refresh
+            .as_deref()
+            .and_then(|b| vault.decrypt(b).ok())
+            .unwrap_or_default();
+        if refresh.is_empty() && access.is_empty() {
+            return None;
+        }
+        let region = if acc_row.region == "cn" || token_region(&access, &refresh) == "cn" {
+            "cn".to_owned()
+        } else {
+            "global".to_owned()
+        };
+        let exp_unix = jwt_expiry_unix(&access);
+        Some(CachedTokenPair {
+            access,
+            refresh,
+            region,
+            exp_unix,
+            auth_failed: false,
+        })
+    }
+
     pub async fn load_decrypted_tokens(&self) -> Option<(String, String)> {
+        if let Ok(Some(primary)) = get_primary_account(&self.pool).await
+            && let Some(pair) = self.decrypt_account_tokens(primary.id).await
+        {
+            return Some((pair.access, pair.refresh));
+        }
         let vault = self.vault.as_ref()?;
         let row = get_tokens(&self.pool).await.ok()??;
         let access = row
@@ -91,94 +165,335 @@ impl AppState {
         }
     }
 
-    pub async fn get_valid_access_token(&self) -> Result<String, ApiError> {
-        let _guard = self.token_lock.lock().await;
-        let Some((access, refresh)) = self.load_decrypted_tokens().await else {
-            return Err(ApiError::Unauthorized);
+    pub async fn get_valid_access_token_for_account(
+        &self,
+        account_id: i32,
+        force_refresh: bool,
+    ) -> Result<String, ApiError> {
+        let acct_lock = self.lock_for_account(account_id).await;
+        let _guard = acct_lock.lock().await;
+
+        let cached = if !force_refresh {
+            self.token_cache.read().await.get(&account_id).cloned()
+        } else {
+            None
         };
+        let mut pair = match cached {
+            Some(c) => c,
+            None => match self.decrypt_account_tokens(account_id).await {
+                Some(p) => p,
+                None => {
+                    // Legacy fallback if no tm_accounts row exists
+                    if let Some((a, r)) = self.load_decrypted_tokens().await {
+                        CachedTokenPair {
+                            region: token_region(&a, &r).to_owned(),
+                            exp_unix: jwt_expiry_unix(&a),
+                            access: a,
+                            refresh: r,
+                            auth_failed: false,
+                        }
+                    } else {
+                        return Err(ApiError::Unauthorized);
+                    }
+                }
+            },
+        };
+
         let now = Utc::now().timestamp();
-        let needs_refresh = access.is_empty()
-            || jwt_expiry_unix(&access).is_some_and(|exp| exp <= now + 120);
+        let needs_refresh = force_refresh
+            || pair.access.is_empty()
+            || pair.exp_unix.is_some_and(|exp| exp <= now + 120);
+
         if !needs_refresh {
-            return Ok(access);
+            self.token_cache
+                .write()
+                .await
+                .insert(account_id, pair.clone());
+            return Ok(pair.access);
         }
-        if refresh.is_empty() {
+
+        if pair.refresh.is_empty() {
             return Err(ApiError::Unauthorized);
         }
         let vault = self
             .vault
             .as_ref()
             .ok_or_else(|| ApiError::Vault("ENCRYPTION_KEY missing".to_owned()))?;
-        let pair = refresh_access_token(&self.http, &refresh, Some(&access)).await?;
-        let enc_acc = vault.encrypt(&pair.access_token)?;
-        let enc_ref = vault.encrypt(&pair.refresh_token)?;
-        let _ = upsert_tokens(&self.pool, &enc_acc, &enc_ref).await;
-        Ok(pair.access_token)
+
+        let refreshed = refresh_access_token_with_region(
+            &self.http,
+            &pair.refresh,
+            Some(&pair.access),
+            Some(&pair.region),
+        )
+        .await?;
+        let region = token_region(&refreshed.access_token, &refreshed.refresh_token).to_owned();
+        let enc_acc = vault.encrypt(&refreshed.access_token)?;
+        let enc_ref = vault.encrypt(&refreshed.refresh_token)?;
+
+        if get_account(&self.pool, account_id).await.ok().flatten().is_some() {
+            let _ = update_account_tokens(&self.pool, account_id, &region, &enc_acc, &enc_ref).await;
+            let _ = update_account_sync_status(&self.pool, account_id, false, None).await;
+        } else {
+            let _ = upsert_tokens(&self.pool, &enc_acc, &enc_ref).await;
+        }
+
+        pair = CachedTokenPair {
+            exp_unix: jwt_expiry_unix(&refreshed.access_token),
+            access: refreshed.access_token.clone(),
+            refresh: refreshed.refresh_token,
+            region,
+            auth_failed: false,
+        };
+        self.token_cache.write().await.insert(account_id, pair.clone());
+        Ok(pair.access)
+    }
+
+    pub async fn mark_account_auth_failed(&self, account_id: i32, msg: &str) {
+        if let Some(entry) = self.token_cache.write().await.get_mut(&account_id) {
+            entry.auth_failed = true;
+        }
+        let _ = update_account_sync_status(&self.pool, account_id, false, Some(msg)).await;
+        self.recompute_car_bindings().await;
+    }
+
+    pub async fn recompute_car_bindings(&self) {
+        let accounts = list_accounts(&self.pool).await.unwrap_or_default();
+        let bindings = list_car_account_bindings(&self.pool).await.unwrap_or_default();
+        let cars = list_cars_with_settings(&self.pool).await.unwrap_or_default();
+        let cache = self.token_cache.read().await;
+
+        let acct_map: HashMap<i32, &tm_db::types::AccountRow> = accounts
+            .iter()
+            .filter(|a| a.enabled && a.refresh.is_some())
+            .filter(|a| !cache.get(&a.id).is_some_and(|c| c.auth_failed))
+            .map(|a| (a.id, a))
+            .collect();
+
+        let mut best: HashMap<i16, (bool, bool, i32, CarBinding)> = HashMap::new();
+        for b in bindings {
+            let Some(acc) = acct_map.get(&b.account_id) else {
+                continue;
+            };
+            let key = (b.manual_override, acc.is_primary, -acc.id);
+            let replace = match best.get(&b.car_id) {
+                None => true,
+                Some((m, p, neg_id, _)) => key > (*m, *p, *neg_id),
+            };
+            if replace {
+                best.insert(
+                    b.car_id,
+                    (
+                        b.manual_override,
+                        acc.is_primary,
+                        -acc.id,
+                        CarBinding {
+                            account_id: b.account_id,
+                            remote_eid: b.remote_eid,
+                        },
+                    ),
+                );
+            }
+        }
+
+        let mut resolved: HashMap<i16, CarBinding> = best
+            .into_iter()
+            .map(|(cid, (_, _, _, binding))| (cid, binding))
+            .collect();
+
+        // Legacy fallback: bind any unbound car to the primary active account using car.eid
+        if let Some(fallback_acc) = accounts
+            .iter()
+            .find(|a| a.enabled && a.refresh.is_some() && !cache.get(&a.id).is_some_and(|c| c.auth_failed))
+        {
+            for cws in &cars {
+                resolved.entry(cws.car.id).or_insert(CarBinding {
+                    account_id: fallback_acc.id,
+                    remote_eid: cws.car.eid,
+                });
+            }
+        }
+        drop(cache);
+
+        *self.car_bindings.write().await = resolved;
+    }
+
+    pub async fn sync_single_account(&self, account_id: i32, claimed_vins: &mut HashSet<String>) -> Result<usize, String> {
+        if self.config.disable_tesla_api {
+            return Ok(0);
+        }
+        let acc = get_account(&self.pool, account_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "account not found".to_owned())?;
+        if !acc.enabled || acc.refresh.is_none() {
+            return Ok(0);
+        }
+        let token = match self.get_valid_access_token_for_account(account_id, false).await {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("{e}");
+                let _ = update_account_sync_status(&self.pool, account_id, false, Some(&msg)).await;
+                return Err(msg);
+            }
+        };
+        let api_cars = match self.owner_api.list_vehicles(&token).await {
+            Ok(v) => v,
+            Err(ApiError::Unauthorized) => {
+                let retry_tok = match self.get_valid_access_token_for_account(account_id, true).await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        let _ = update_account_sync_status(&self.pool, account_id, false, Some(&msg)).await;
+                        return Err(msg);
+                    }
+                };
+                match self.owner_api.list_vehicles(&retry_tok).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        let _ = update_account_sync_status(&self.pool, account_id, false, Some(&msg)).await;
+                        return Err(msg);
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e}");
+                let _ = update_account_sync_status(&self.pool, account_id, false, Some(&msg)).await;
+                return Err(msg);
+            }
+        };
+
+        let mut count = 0usize;
+        for v in api_cars {
+            let allow_eid_update = !claimed_vins.contains(&v.vin);
+            if let Ok(cws) = upsert_car_discovered(
+                &self.pool,
+                &CarUpsert {
+                    eid: v.id,
+                    vid: v.vehicle_id,
+                    vin: v.vin.clone(),
+                    name: v.display_name,
+                    model: v.vehicle_config.as_ref().and_then(|c| c.car_type.clone()),
+                    trim_badging: v
+                        .vehicle_config
+                        .as_ref()
+                        .and_then(|c| c.trim_badging.clone()),
+                    marketing_name: None,
+                    exterior_color: v
+                        .vehicle_config
+                        .as_ref()
+                        .and_then(|c| c.exterior_color.clone()),
+                    spoiler_type: v
+                        .vehicle_config
+                        .as_ref()
+                        .and_then(|c| c.spoiler_type.clone()),
+                    wheel_type: v
+                        .vehicle_config
+                        .as_ref()
+                        .and_then(|c| c.wheel_type.clone()),
+                },
+                allow_eid_update,
+            )
+            .await
+            {
+                claimed_vins.insert(v.vin);
+                let _ = upsert_car_account_binding(&self.pool, cws.car.id, account_id, v.id).await;
+                count += 1;
+            }
+        }
+        let _ = update_account_sync_status(&self.pool, account_id, true, None).await;
+        Ok(count)
     }
 
     pub async fn sync_cars_from_api(&self) -> Vec<CarWithSettings> {
-        if !self.config.disable_tesla_api
-            && let Ok(token) = self.get_valid_access_token().await
-            && let Ok(api_cars) = self.owner_api.list_vehicles(&token).await
-        {
-            for v in api_cars {
-                let _ = upsert_car(
-                    &self.pool,
-                    &CarUpsert {
-                        eid: v.id,
-                        vid: v.vehicle_id,
-                        vin: v.vin,
-                        name: v.display_name,
-                        model: v.vehicle_config.as_ref().and_then(|c| c.car_type.clone()),
-                        trim_badging: v
-                            .vehicle_config
-                            .as_ref()
-                            .and_then(|c| c.trim_badging.clone()),
-                        marketing_name: None,
-                        exterior_color: v
-                            .vehicle_config
-                            .as_ref()
-                            .and_then(|c| c.exterior_color.clone()),
-                        spoiler_type: v
-                            .vehicle_config
-                            .as_ref()
-                            .and_then(|c| c.spoiler_type.clone()),
-                        wheel_type: v
-                            .vehicle_config
-                            .as_ref()
-                            .and_then(|c| c.wheel_type.clone()),
-                    },
-                )
-                .await;
+        if !self.config.disable_tesla_api {
+            let accounts = list_accounts(&self.pool).await.unwrap_or_default();
+            let mut claimed_vins = HashSet::new();
+            for acc in accounts {
+                if !acc.enabled || acc.refresh.is_none() {
+                    continue;
+                }
+                if let Err(err) = self.sync_single_account(acc.id, &mut claimed_vins).await {
+                    warn!(account_id = acc.id, label = %acc.label, error = %err, "vehicle discovery failed for account");
+                }
             }
         }
+        self.recompute_car_bindings().await;
         list_cars_with_settings(&self.pool)
             .await
             .unwrap_or_default()
     }
+
+    pub async fn reconcile_vehicles(self: &Arc<Self>, resync_api: bool) {
+        let cars = if resync_api {
+            self.sync_cars_from_api().await
+        } else {
+            self.recompute_car_bindings().await;
+            list_cars_with_settings(&self.pool).await.unwrap_or_default()
+        };
+
+        let enabled_ids: HashSet<i16> = cars
+            .iter()
+            .filter(|c| c.settings.enabled)
+            .map(|c| c.car.id)
+            .collect();
+
+        // Stop actors for disabled/deleted cars
+        let to_stop: Vec<i16> = {
+            let cmds = self.car_cmds.read().await;
+            cmds.keys()
+                .copied()
+                .filter(|cid| !enabled_ids.contains(cid))
+                .collect()
+        };
+        for cid in to_stop {
+            if let Some(tx) = self.car_cmds.write().await.remove(&cid) {
+                let _ = tx.send(CarActorCmd::Stop).await;
+            }
+            if let Some(h) = self.actor_handles.lock().await.remove(&cid) {
+                let _ = h.await;
+            }
+        }
+
+        // Spawn actors for newly enabled/discovered cars
+        let mut handles = self.actor_handles.lock().await;
+        for cws in cars {
+            if !cws.settings.enabled || handles.contains_key(&cws.car.id) {
+                continue;
+            }
+            let (tx, rx) = mpsc::channel(32);
+            self.car_cmds.write().await.insert(cws.car.id, tx);
+            let st = Arc::clone(self);
+            let cid = cws.car.id;
+            handles.insert(cid, tokio::spawn(run_vehicle_actor(st, cws, rx)));
+        }
+    }
+
+    pub async fn shutdown_all_actors(&self) {
+        let handles: Vec<(i16, JoinHandle<()>)> = {
+            let mut guard = self.actor_handles.lock().await;
+            guard.drain().collect()
+        };
+        for (cid, h) in handles {
+            if let Err(e) = h.await {
+                error!(car_id = cid, error = %e, "vehicle actor join error during shutdown");
+            }
+        }
+    }
 }
 
-pub async fn spawn_car_actors(
+pub async fn start_vehicle_supervisor(
     state: Arc<AppState>,
     mut mqtt_cmd_rx: mpsc::Receiver<MqttCommand>,
 ) -> Vec<JoinHandle<()>> {
-    let cars = state.sync_cars_from_api().await;
-    let mut handles = Vec::new();
-
-    for cws in cars {
-        if !cws.settings.enabled {
-            continue;
-        }
-        let (tx, rx) = mpsc::channel(32);
-        state.car_cmds.write().await.insert(cws.car.id, tx);
-        let st = Arc::clone(&state);
-        handles.push(tokio::spawn(run_vehicle_actor(st, cws, rx)));
-    }
+    state.reconcile_vehicles(true).await;
+    let mut supervisor_handles = Vec::new();
 
     // Forward MQTT logging commands to target vehicle actor
     let cmd_map = Arc::clone(&state.car_cmds);
     let mut shutdown_rx = state.shutdown_tx.subscribe();
-    handles.push(tokio::spawn(async move {
+    supervisor_handles.push(tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -200,7 +515,42 @@ pub async fn spawn_car_actors(
         }
     }));
 
-    handles
+    // Periodic multi-account vehicle discovery & shared-car binding reconcile (every 30 min)
+    let sup_state = Arc::clone(&state);
+    let mut sup_shut = state.shutdown_tx.subscribe();
+    supervisor_handles.push(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1800));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = sup_shut.changed() => {
+                    if *sup_shut.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    sup_state.reconcile_vehicles(true).await;
+                }
+            }
+        }
+    }));
+
+    supervisor_handles
+}
+
+fn stop_stream_handle(handle: Option<(watch::Sender<bool>, JoinHandle<()>)>) {
+    if let Some((stop_tx, mut jh)) = handle {
+        let _ = stop_tx.send(true);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut jh => {}
+                _ = tokio::time::sleep(Duration::from_millis(1500)) => {
+                    jh.abort();
+                }
+            }
+        });
+    }
 }
 
 async fn run_vehicle_actor(
@@ -239,9 +589,68 @@ async fn run_vehicle_actor(
 
     let mut batcher = PositionBatcher::new(app.pool.clone());
     let mut last_data: Option<VehicleDataSnapshot> = None;
+    let mut pending_close_drives: VecDeque<i32> = VecDeque::new();
+    let mut consecutive_401s: u8 = 0;
+    let mut last_charge_ts_ms: Option<i64> = None;
     let (stream_tx, mut stream_rx) = mpsc::channel::<StreamEvent>(64);
-    let mut stream_task: Option<JoinHandle<()>> = None;
+    let mut stream_task: Option<(watch::Sender<bool>, JoinHandle<()>)> = None;
     let mut shutdown_rx = app.shutdown_tx.subscribe();
+
+    // Recover IDs of recent in-flight drives/charges for verification after PollVehicleSummary;
+    // never jump straight into Driving/Charging before confirming online state.
+    let now_naive = Utc::now().naive_utc();
+    if let Ok(open_drives) = list_open_drives(&app.pool, car.id).await {
+        for (did, start_date, pos_count, last_pos_date) in open_drives {
+            let ref_dt = last_pos_date.unwrap_or(start_date);
+            let age = now_naive.signed_duration_since(ref_dt);
+            if pos_count >= 2
+                && age < chrono::Duration::minutes(15)
+                && machine_state.active_drive_id.is_none()
+            {
+                machine_state.active_drive_id = Some(did);
+                info!(car_id = car.id, drive_id = did, pos_count, "queued recent open drive for online verification");
+            } else {
+                match close_drive(&app.pool, did).await {
+                    Ok(CloseDriveOutcome::Deleted) => {
+                        info!(car_id = car.id, drive_id = did, "deleted stale empty open drive on startup");
+                    }
+                    Ok(CloseDriveOutcome::Closed(d)) => {
+                        info!(car_id = car.id, drive_id = did, "closed stale open drive on startup");
+                        if let (Some(sp), Some(ep)) = (d.start_position_id, d.end_position_id) {
+                            let pool = app.pool.clone();
+                            let geo = Arc::clone(&app.geocoder);
+                            tokio::spawn(async move {
+                                let start_addr = lookup_pos_addr(&pool, &geo, sp).await;
+                                let end_addr = lookup_pos_addr(&pool, &geo, ep).await;
+                                let _ = update_drive_addresses(&pool, did, start_addr, end_addr).await;
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        warn!(car_id = car.id, drive_id = did, error = %e, "failed to clean stale open drive");
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(open_charges) = list_open_charging_processes(&app.pool, car.id).await {
+        for (cid, start_date, sample_count, last_date) in open_charges {
+            let ref_dt = last_date.unwrap_or(start_date);
+            let age = now_naive.signed_duration_since(ref_dt);
+            if sample_count > 0
+                && age < chrono::Duration::minutes(10)
+                && machine_state.active_charging_id.is_none()
+                && machine_state.active_drive_id.is_none()
+            {
+                machine_state.active_charging_id = Some(cid);
+                info!(car_id = car.id, charging_id = cid, sample_count, "queued recent open charge for online verification");
+            } else if let Err(e) = complete_charging_process(&app.pool, cid).await {
+                warn!(car_id = car.id, charging_id = cid, error = %e, "failed to close stale charging process");
+            } else {
+                let _ = recalculate_efficiency(&app.pool, car.id).await;
+            }
+        }
+    }
 
     let mut next_fetch_at = if app.config.disable_tesla_api {
         tokio::time::Instant::now() + Duration::from_secs(86_400 * 365)
@@ -296,6 +705,7 @@ async fn run_vehicle_actor(
     }
 
     // Publish initial summary (and MQTT initial retained snapshot if online)
+    let mut hydrated_consumed = false;
     app.summaries
         .write()
         .await
@@ -314,9 +724,7 @@ async fn run_vehicle_actor(
                     if let Err(e) = batcher.flush().await {
                         error!(car_id = car.id, error = %e, "shutdown position flush error");
                     }
-                    if let Some(h) = stream_task.take() {
-                        h.abort();
-                    }
+                    stop_stream_handle(stream_task.take());
                     break;
                 }
             }
@@ -334,14 +742,46 @@ async fn run_vehicle_actor(
                 {
                     warn!(car_id = car.id, error = %e, "periodic position batch flush failed");
                 }
+                while let Some(&did) = pending_close_drives.front() {
+                    if let Err(e) = batcher.flush().await {
+                        warn!(car_id = car.id, drive_id = did, error = %e, "retry flush before close_drive failed");
+                        break;
+                    }
+                    match close_drive(&app.pool, did).await {
+                        Ok(CloseDriveOutcome::Closed(d)) => {
+                            info!(car_id = car.id, drive_id = did, distance_km = ?d.distance, "closed drive");
+                            pending_close_drives.pop_front();
+                            if let (Some(sp), Some(ep)) = (d.start_position_id, d.end_position_id) {
+                                let pool = app.pool.clone();
+                                let geo = Arc::clone(&app.geocoder);
+                                tokio::spawn(async move {
+                                    let start_addr = lookup_pos_addr(&pool, &geo, sp).await;
+                                    let end_addr = lookup_pos_addr(&pool, &geo, ep).await;
+                                    let _ = update_drive_addresses(&pool, did, start_addr, end_addr).await;
+                                });
+                            }
+                        }
+                        Ok(CloseDriveOutcome::Deleted) => {
+                            info!(car_id = car.id, drive_id = did, "deleted short or empty drive");
+                            pending_close_drives.pop_front();
+                        }
+                        Err(e) => {
+                            warn!(car_id = car.id, drive_id = did, error = %e, "retry close_drive failed; keeping queued");
+                            break;
+                        }
+                    }
+                }
             }
             Some(ev) = stream_rx.recv() => {
                 match ev {
+                    StreamEvent::Connected => {
+                        pending_events.push(InputEvent::StreamConnected);
+                    }
                     StreamEvent::Frame(f) => {
                         let snap = StreamSnapshot {
                             timestamp_ms: f.timestamp_ms,
-                            speed_kmh: f.speed_mph.map(|m| (m * 1.60934).round() as i16),
-                            odometer_km: f.odometer_mi.map(|m| m * 1.60934),
+                            speed_kmh: f.speed_mph.map(|m| miles_to_km(m).round() as i16),
+                            odometer_km: f.odometer_mi.map(miles_to_km),
                             soc: f.soc,
                             elevation_m: f.elevation_m,
                             heading: f.heading.or(f.est_heading),
@@ -349,29 +789,34 @@ async fn run_vehicle_actor(
                             longitude: f.est_lng,
                             power_kw: f.power_kw,
                             shift_state: f.shift_state.clone(),
-                            rated_range_km: f.range_mi.map(|m| m * 1.60934),
-                            est_range_km: f.est_range_mi.map(|m| m * 1.60934),
+                            rated_range_km: f.range_mi.map(miles_to_km),
+                            est_range_km: f.est_range_mi.map(miles_to_km),
                         };
                         summary.latitude = snap.latitude.or(summary.latitude);
                         summary.longitude = snap.longitude.or(summary.longitude);
+                        summary.heading = snap.heading.or(summary.heading);
                         summary.speed = snap.speed_kmh.or(summary.speed);
                         summary.power = snap.power_kw.or(summary.power);
                         summary.battery_level = snap.soc.or(summary.battery_level);
                         summary.elevation = snap.elevation_m.or(summary.elevation);
                         summary.odometer = snap.odometer_km.or(summary.odometer);
-                        if let Some(ref mut d) = last_data {
-                            d.drive.latitude = snap.latitude.or(d.drive.latitude);
-                            d.drive.longitude = snap.longitude.or(d.drive.longitude);
-                            d.drive.speed_kmh = snap.speed_kmh.or(d.drive.speed_kmh);
-                            d.drive.power_kw = snap.power_kw.or(d.drive.power_kw);
-                            d.drive.timestamp_ms = Some(snap.timestamp_ms);
-                            d.odometer_km = snap.odometer_km.or(d.odometer_km);
-                            d.charge.battery_level = snap.soc.or(d.charge.battery_level);
+                        summary.shift_state = snap.shift_state.clone().or(summary.shift_state);
+                        summary.rated_battery_range_km = snap.rated_range_km.or(summary.rated_battery_range_km);
+                        summary.est_battery_range_km = snap.est_range_km.or(summary.est_battery_range_km);
+                        if let (Some(lat), Some(lon)) = (summary.latitude, summary.longitude) {
+                            let gfs = app.geofences.read().await;
+                            summary.geofence = match_geofence(&gfs, lat, lon).map(|g| g.name.clone());
                         }
                         pending_events.push(InputEvent::StreamFrame(snap));
                     }
-                    StreamEvent::Inactive => {
+                    StreamEvent::VehicleOffline => {
+                        pending_events.push(InputEvent::StreamVehicleOffline);
+                    }
+                    StreamEvent::Stopped => {
                         stream_task = None;
+                        pending_events.push(InputEvent::StreamStopped);
+                    }
+                    StreamEvent::Inactive => {
                         pending_events.push(InputEvent::StreamInactive);
                     }
                     StreamEvent::Error(err) => {
@@ -383,7 +828,45 @@ async fn run_vehicle_actor(
                 match cmd {
                     CarActorCmd::SuspendLogging => pending_events.push(InputEvent::SuspendLogging),
                     CarActorCmd::ResumeLogging => pending_events.push(InputEvent::ResumeLogging),
-                    CarActorCmd::UpdateSettings(s) => settings = s,
+                    CarActorCmd::UpdateSettings(new_settings) => {
+                        let was_streaming = settings.use_streaming_api;
+                        settings = new_settings;
+                        if was_streaming && !settings.use_streaming_api {
+                            stop_stream_handle(stream_task.take());
+                            pending_events.push(InputEvent::StreamStopped);
+                        } else if !was_streaming
+                            && settings.use_streaming_api
+                            && !app.config.disable_tesla_api
+                            && stream_task.is_none()
+                            && matches!(
+                                machine_state.phase,
+                                VehiclePhase::Online | VehiclePhase::Driving | VehiclePhase::Suspended
+                            )
+                            && let Some(binding) = app.car_bindings.read().await.get(&car.id).cloned()
+                        {
+                            let tag = if app.config.tesla_wss_use_vin {
+                                car.vin.clone()
+                            } else {
+                                car.vid.to_string()
+                            };
+                            let (stop_tx, stop_rx) = watch::channel(false);
+                            machine_state.stream_connected = true;
+                            let jh = tokio::spawn(run_stream_supervisor(
+                                Arc::clone(&app),
+                                car.id,
+                                binding.account_id,
+                                tag,
+                                stream_tx.clone(),
+                                stop_rx,
+                            ));
+                            stream_task = Some((stop_tx, jh));
+                        }
+                    }
+                    CarActorCmd::Stop => {
+                        let _ = batcher.flush().await;
+                        stop_stream_handle(stream_task.take());
+                        break;
+                    }
                 }
             }
         }
@@ -397,16 +880,19 @@ async fn run_vehicle_actor(
             let prev_phase = machine_state.phase;
             let (next_state, effects) = transition(machine_state, ev, now_ms(), &settings);
             machine_state = next_state;
+            summary.healthy = machine_state.healthy;
             if machine_state.phase != VehiclePhase::Start {
-                let target_ms = if prev_phase == VehiclePhase::Start
-                    && hydrated_state.as_deref() == Some(phase_name(machine_state.phase))
-                {
-                    hydrated_since_ms.unwrap_or_else(|| Utc::now().timestamp_millis())
-                } else {
+                let phase_changed = prev_phase != machine_state.phase;
+                if phase_changed || !hydrated_consumed {
+                    let target_ms = if !hydrated_consumed
+                        && hydrated_state.as_deref() == Some(machine_state.phase.as_summary_str())
+                    {
+                        hydrated_since_ms.unwrap_or_else(|| Utc::now().timestamp_millis())
+                    } else {
+                        Utc::now().timestamp_millis()
+                    };
+                    hydrated_consumed = true;
                     hydrated_state = None;
-                    Utc::now().timestamp_millis()
-                };
-                if prev_phase != machine_state.phase || hydrated_state.is_none() {
                     summary.apply_state(&machine_state, target_ms);
                 }
             }
@@ -419,95 +905,202 @@ async fn run_vehicle_actor(
                     }
                     Effect::PollVehicleSummary => {
                         // Safety: NEVER calls vehicle_data!
-                        match app.get_valid_access_token().await {
-                            Ok(tok) => match app.owner_api.get_vehicle(&tok, car.eid).await {
-                                Ok(v) => {
-                                    if let Some(ref name) = v.display_name {
-                                        summary.display_name = Some(name.clone());
-                                    }
-                                    pending_events.push(InputEvent::VehicleSummary {
-                                        api_state: v.state,
-                                        display_name: v.display_name,
-                                    });
-                                }
-                                Err(e) => {
-                                    pending_events.push(map_api_err(e));
-                                }
-                            },
-                            Err(_) => {
-                                next_fetch_at =
-                                    tokio::time::Instant::now() + Duration::from_secs(60);
-                            }
+                        if app.config.disable_tesla_api {
+                            next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(86_400 * 365);
+                            continue;
                         }
-                    }
-                    Effect::FetchVehicleData => {
-                        match app.get_valid_access_token().await {
-                            Ok(tok) => match app.owner_api.get_vehicle_data(&tok, car.eid).await {
-                                Ok(v) => {
-                                    if v.state != "online" {
+                        let binding = app.car_bindings.read().await.get(&car.id).cloned();
+                        let Some(binding) = binding else {
+                            next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(60);
+                            continue;
+                        };
+                        match app.get_valid_access_token_for_account(binding.account_id, false).await {
+                            Ok(tok) => {
+                                let res = match app.owner_api.get_vehicle(&tok, binding.remote_eid).await {
+                                    Err(ApiError::Unauthorized) => {
+                                        match app.get_valid_access_token_for_account(binding.account_id, true).await {
+                                            Ok(rtok) => app.owner_api.get_vehicle(&rtok, binding.remote_eid).await,
+                                            Err(e) => Err(e),
+                                        }
+                                    }
+                                    other => other,
+                                };
+                                match res {
+                                    Ok(v) => {
+                                        consecutive_401s = 0;
+                                        if let Some(ref name) = v.display_name {
+                                            summary.display_name = Some(name.clone());
+                                        }
                                         pending_events.push(InputEvent::VehicleSummary {
                                             api_state: v.state,
                                             display_name: v.display_name,
                                         });
-                                    } else {
-                                        let snap = api_vehicle_to_snapshot(&v);
-                                        summary.apply_vehicle_data(&snap);
-                                        if let (Some(lat), Some(lon)) =
-                                            (summary.latitude, summary.longitude)
-                                        {
-                                            let gfs = app.geofences.read().await;
-                                            summary.geofence =
-                                                match_geofence(&gfs, lat, lon).map(|g| g.name.clone());
-                                            summary.elevation = app.srtm.elevation(lat, lon);
+                                    }
+                                    Err(ApiError::Unauthorized) => {
+                                        consecutive_401s = consecutive_401s.saturating_add(1);
+                                        if consecutive_401s >= 5 {
+                                            app.mark_account_auth_failed(binding.account_id, "401 Unauthorized").await;
+                                            pending_events.push(map_api_err(ApiError::Unauthorized));
+                                        } else {
+                                            next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(30);
                                         }
-                                        last_data = Some(snap.clone());
-                                        pending_events.push(InputEvent::VehicleData(Box::new(snap)));
+                                    }
+                                    Err(e) => {
+                                        pending_events.push(map_api_err(e));
                                     }
                                 }
-                                Err(ApiError::VehicleUnavailable) => {
-                                    match app.owner_api.get_vehicle(&tok, car.eid).await {
-                                        Ok(v) => pending_events.push(InputEvent::VehicleSummary {
-                                            api_state: v.state,
-                                            display_name: v.display_name,
-                                        }),
-                                        Err(e) => pending_events.push(map_api_err(e)),
-                                    }
+                            }
+                            Err(ApiError::Unauthorized) => {
+                                consecutive_401s = consecutive_401s.saturating_add(1);
+                                if consecutive_401s >= 5 {
+                                    app.mark_account_auth_failed(binding.account_id, "Token refresh failed (401)").await;
+                                    pending_events.push(map_api_err(ApiError::Unauthorized));
+                                } else {
+                                    next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(30);
                                 }
-                                Err(e) => {
-                                    pending_events.push(map_api_err(e));
-                                }
-                            },
+                            }
                             Err(_) => {
-                                next_fetch_at =
-                                    tokio::time::Instant::now() + Duration::from_secs(60);
+                                next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(60);
+                            }
+                        }
+                    }
+                    Effect::FetchVehicleData => {
+                        if app.config.disable_tesla_api {
+                            next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(86_400 * 365);
+                            continue;
+                        }
+                        let binding = app.car_bindings.read().await.get(&car.id).cloned();
+                        let Some(binding) = binding else {
+                            next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(60);
+                            continue;
+                        };
+                        match app.get_valid_access_token_for_account(binding.account_id, false).await {
+                            Ok(tok) => {
+                                let mut used_tok = tok.clone();
+                                let mut res = app.owner_api.get_vehicle_data(&tok, binding.remote_eid).await;
+                                if matches!(res, Err(ApiError::Unauthorized)) {
+                                    match app.get_valid_access_token_for_account(binding.account_id, true).await {
+                                        Ok(rtok) => {
+                                            used_tok = rtok.clone();
+                                            res = app.owner_api.get_vehicle_data(&rtok, binding.remote_eid).await;
+                                        }
+                                        Err(e) => res = Err(e),
+                                    }
+                                }
+                                match res {
+                                    Ok(v) => {
+                                        consecutive_401s = 0;
+                                        if v.state != "online" {
+                                            pending_events.push(InputEvent::VehicleSummary {
+                                                api_state: v.state,
+                                                display_name: v.display_name,
+                                            });
+                                        } else if v.drive_state.is_none()
+                                            || v.charge_state.is_none()
+                                            || v.climate_state.is_none()
+                                            || v.vehicle_state.is_none()
+                                        {
+                                            warn!(car_id = car.id, "ignoring partial online vehicle_data without required telemetry blocks");
+                                            pending_events.push(InputEvent::IncompleteVehicleData);
+                                        } else {
+                                            let snap = api_vehicle_to_snapshot(&v);
+                                            summary.apply_vehicle_data(&snap);
+                                            if let (Some(lat), Some(lon)) =
+                                                (summary.latitude, summary.longitude)
+                                            {
+                                                let gfs = app.geofences.read().await;
+                                                summary.geofence =
+                                                    match_geofence(&gfs, lat, lon).map(|g| g.name.clone());
+                                                if !settings.use_streaming_api
+                                                    || !machine_state.stream_connected
+                                                    || summary.elevation.is_none()
+                                                {
+                                                    summary.elevation = app.srtm.elevation(lat, lon);
+                                                }
+                                            }
+                                            last_data = Some(snap.clone());
+                                            pending_events.push(InputEvent::VehicleData(Box::new(snap)));
+                                        }
+                                    }
+                                    Err(ApiError::VehicleUnavailable) => {
+                                        match app.owner_api.get_vehicle(&used_tok, binding.remote_eid).await {
+                                            Ok(v) => {
+                                                consecutive_401s = 0;
+                                                pending_events.push(InputEvent::VehicleSummary {
+                                                    api_state: v.state,
+                                                    display_name: v.display_name,
+                                                });
+                                            }
+                                            Err(ApiError::Unauthorized) => {
+                                                consecutive_401s = consecutive_401s.saturating_add(1);
+                                                if consecutive_401s >= 5 {
+                                                    app.mark_account_auth_failed(binding.account_id, "401 Unauthorized").await;
+                                                    pending_events.push(map_api_err(ApiError::Unauthorized));
+                                                } else {
+                                                    next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(30);
+                                                }
+                                            }
+                                            Err(e) => pending_events.push(map_api_err(e)),
+                                        }
+                                    }
+                                    Err(ApiError::Unauthorized) => {
+                                        consecutive_401s = consecutive_401s.saturating_add(1);
+                                        if consecutive_401s >= 5 {
+                                            app.mark_account_auth_failed(binding.account_id, "401 Unauthorized").await;
+                                            pending_events.push(map_api_err(ApiError::Unauthorized));
+                                        } else {
+                                            next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(30);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        pending_events.push(map_api_err(e));
+                                    }
+                                }
+                            }
+                            Err(ApiError::Unauthorized) => {
+                                consecutive_401s = consecutive_401s.saturating_add(1);
+                                if consecutive_401s >= 5 {
+                                    app.mark_account_auth_failed(binding.account_id, "Token refresh failed (401)").await;
+                                    pending_events.push(map_api_err(ApiError::Unauthorized));
+                                } else {
+                                    next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(30);
+                                }
+                            }
+                            Err(_) => {
+                                next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(60);
                             }
                         }
                     }
                     Effect::ConnectStream => {
                         if stream_task.is_none()
-                            && let Ok(tok) = app.get_valid_access_token().await
+                            && settings.use_streaming_api
+                            && !app.config.disable_tesla_api
                         {
-                            let tag = if app.config.tesla_wss_use_vin {
-                                car.vin.clone()
-                            } else {
-                                car.vid.to_string()
-                            };
-                            let tx_clone = stream_tx.clone();
-                            stream_task = Some(tokio::spawn(async move {
-                                let _ = run_stream_session(
-                                    "wss://streaming.tesla.com/streaming/",
-                                    tok,
+                            if let Some(binding) = app.car_bindings.read().await.get(&car.id).cloned() {
+                                let tag = if app.config.tesla_wss_use_vin {
+                                    car.vin.clone()
+                                } else {
+                                    car.vid.to_string()
+                                };
+                                let (stop_tx, stop_rx) = watch::channel(false);
+                                machine_state.stream_connected = true;
+                                let jh = tokio::spawn(run_stream_supervisor(
+                                    Arc::clone(&app),
+                                    car.id,
+                                    binding.account_id,
                                     tag,
-                                    tx_clone,
-                                )
-                                .await;
-                            }));
+                                    stream_tx.clone(),
+                                    stop_rx,
+                                ));
+                                stream_task = Some((stop_tx, jh));
+                            } else {
+                                machine_state.stream_connected = false;
+                            }
                         }
                     }
                     Effect::DisconnectStream => {
-                        if let Some(h) = stream_task.take() {
-                            h.abort();
-                        }
+                        stop_stream_handle(stream_task.take());
+                        machine_state.stream_connected = false;
                     }
                     Effect::RecordDbState { status, ts_ms } => {
                         let db_st = match status {
@@ -518,17 +1111,52 @@ async fn run_vehicle_actor(
                         let dt = ts_ms_to_naive(ts_ms);
                         let _ = start_state(&app.pool, car.id, db_st, dt).await;
                     }
-                    Effect::StartDrive { ts_ms } => {
+                    Effect::StartDrive { ts_ms, initial_frame } => {
                         let dt = ts_ms_to_naive(ts_ms);
-                        if let Ok(did) = start_drive(&app.pool, car.id, dt).await {
-                            machine_state.active_drive_id = Some(did);
-                            if let Some(pos) = build_position(car.id, Some(did), &last_data, &app.srtm) {
-                                let _ = batcher.enqueue(pos).await;
+                        let use_srtm = !(settings.use_streaming_api && machine_state.stream_connected);
+                        match start_drive(&app.pool, car.id, dt).await {
+                            Ok(did) => {
+                                info!(
+                                    car_id = car.id,
+                                    drive_id = did,
+                                    source = if initial_frame.is_some() { "stream" } else { "rest" },
+                                    "started drive"
+                                );
+                                machine_state.active_drive_id = Some(did);
+                                if let Some(frame) = initial_frame {
+                                    if let Some(pos) = build_stream_position(car.id, Some(did), &frame) {
+                                        let _ = batcher.enqueue(pos).await;
+                                    }
+                                } else if let Some(pos) =
+                                    build_position(car.id, Some(did), &last_data, &app.srtm, use_srtm)
+                                {
+                                    let _ = batcher.enqueue(pos).await;
+                                } else if last_data.is_some() {
+                                    warn!(car_id = car.id, drive_id = did, "skipping initial drive position: vehicle_data has no coordinates");
+                                }
+                            }
+                            Err(e) => {
+                                warn!(car_id = car.id, error = %e, "start_drive failed; reverting Driving phase to retry");
+                                machine_state.phase = VehiclePhase::Online;
+                                machine_state.active_drive_id = None;
+                                next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(5);
                             }
                         }
                     }
                     Effect::RecordPosition { drive_id } => {
-                        if let Some(pos) = build_position(car.id, drive_id, &last_data, &app.srtm) {
+                        let use_srtm = !(drive_id.is_some()
+                            && settings.use_streaming_api
+                            && machine_state.stream_connected);
+                        if let Some(pos) =
+                            build_position(car.id, drive_id, &last_data, &app.srtm, use_srtm)
+                        {
+                            let _ = batcher.enqueue(pos).await;
+                        } else if last_data.is_some() {
+                            warn!(car_id = car.id, ?drive_id, "skipping position record: vehicle_data has no coordinates");
+                        }
+                    }
+                    Effect::RecordStreamPosition { drive_id, frame } => {
+                        if let Some(pos) = build_stream_position(car.id, drive_id, &frame) {
                             let _ = batcher.enqueue(pos).await;
                         }
                     }
@@ -536,26 +1164,47 @@ async fn run_vehicle_actor(
                         let _ = batcher.flush().await;
                     }
                     Effect::CloseDrive { drive_id } => {
-                        let _ = batcher.flush().await;
-                        if let Ok(CloseDriveOutcome::Closed(d)) = close_drive(&app.pool, drive_id).await
-                            && let (Some(sp), Some(ep)) = (d.start_position_id, d.end_position_id)
-                        {
-                            let pool = app.pool.clone();
-                            let geo = Arc::clone(&app.geocoder);
-                            tokio::spawn(async move {
-                                let start_addr = lookup_pos_addr(&pool, &geo, sp).await;
-                                let end_addr = lookup_pos_addr(&pool, &geo, ep).await;
-                                let _ = update_drive_addresses(&pool, drive_id, start_addr, end_addr).await;
-                            });
+                        if let Err(e) = batcher.flush().await {
+                            warn!(car_id = car.id, drive_id, error = %e, "flush before close_drive failed; queuing close retry");
+                            if !pending_close_drives.contains(&drive_id) {
+                                pending_close_drives.push_back(drive_id);
+                            }
+                        } else {
+                            match close_drive(&app.pool, drive_id).await {
+                                Ok(CloseDriveOutcome::Closed(d)) => {
+                                    info!(car_id = car.id, drive_id, distance_km = ?d.distance, "closed drive");
+                                    if let (Some(sp), Some(ep)) = (d.start_position_id, d.end_position_id) {
+                                        let pool = app.pool.clone();
+                                        let geo = Arc::clone(&app.geocoder);
+                                        tokio::spawn(async move {
+                                            let start_addr = lookup_pos_addr(&pool, &geo, sp).await;
+                                            let end_addr = lookup_pos_addr(&pool, &geo, ep).await;
+                                            let _ = update_drive_addresses(&pool, drive_id, start_addr, end_addr).await;
+                                        });
+                                    }
+                                }
+                                Ok(CloseDriveOutcome::Deleted) => {
+                                    info!(car_id = car.id, drive_id, "deleted short or empty drive");
+                                }
+                                Err(e) => {
+                                    warn!(car_id = car.id, drive_id, error = %e, "close_drive failed; queuing close retry");
+                                    if !pending_close_drives.contains(&drive_id) {
+                                        pending_close_drives.push_back(drive_id);
+                                    }
+                                }
+                            }
                         }
                     }
                     Effect::StartCharging { ts_ms } => {
+                        last_charge_ts_ms = None;
                         let _ = batcher.flush().await;
-                        if let Some(pos) = build_position(car.id, None, &last_data, &app.srtm)
+                        let use_srtm = !(settings.use_streaming_api && machine_state.stream_connected);
+                        if let Some(pos) =
+                            build_position(car.id, None, &last_data, &app.srtm, use_srtm)
                             && let Ok(pos_id) = batcher.insert_immediate(pos.clone()).await
                         {
-                            let lat_f = pos.latitude.to_string().parse::<f64>().unwrap_or(0.0);
-                            let lon_f = pos.longitude.to_string().parse::<f64>().unwrap_or(0.0);
+                            let lat_f = pos.latitude.to_f64().unwrap_or(0.0);
+                            let lon_f = pos.longitude.to_f64().unwrap_or(0.0);
                             let gf_id = {
                                 let gfs = app.geofences.read().await;
                                 match_geofence(&gfs, lat_f, lon_f).map(|g| g.id)
@@ -570,7 +1219,10 @@ async fn run_vehicle_actor(
                                 if let Some(ref d) = last_data
                                     && let Some(nc) = build_charge(d)
                                 {
-                                    let _ = insert_charge(&app.pool, cp.id, &nc).await;
+                                    let sample_ts = d.charge.timestamp_ms.or(d.timestamp_ms);
+                                    if insert_charge(&app.pool, cp.id, &nc).await.is_ok() {
+                                        last_charge_ts_ms = sample_ts;
+                                    }
                                 }
                             }
                         }
@@ -579,15 +1231,24 @@ async fn run_vehicle_actor(
                         if let Some(ref d) = last_data
                             && let Some(nc) = build_charge(d)
                         {
-                            let _ = insert_charge(&app.pool, charging_id, &nc).await;
+                            let sample_ts = d.charge.timestamp_ms.or(d.timestamp_ms);
+                            if (sample_ts.is_none() || sample_ts != last_charge_ts_ms)
+                                && insert_charge(&app.pool, charging_id, &nc).await.is_ok()
+                            {
+                                last_charge_ts_ms = sample_ts;
+                            }
                         }
                     }
                     Effect::CompleteCharging { charging_id } => {
                         if let Some(ref d) = last_data
                             && let Some(nc) = build_charge(d)
                         {
-                            let _ = insert_charge(&app.pool, charging_id, &nc).await;
+                            let sample_ts = d.charge.timestamp_ms.or(d.timestamp_ms);
+                            if sample_ts.is_none() || sample_ts != last_charge_ts_ms {
+                                let _ = insert_charge(&app.pool, charging_id, &nc).await;
+                            }
                         }
+                        last_charge_ts_ms = None;
                         if complete_charging_process(&app.pool, charging_id).await.is_ok() {
                             let _ = recalculate_efficiency(&app.pool, car.id).await;
                         }
@@ -597,9 +1258,13 @@ async fn run_vehicle_actor(
                         end_snapshot,
                     } => {
                         let _ = batcher.flush().await;
-                        let pos_id_opt = if let Some(pos) =
-                            build_position(car.id, None, &Some(*start_snapshot.clone()), &app.srtm)
-                        {
+                        let pos_id_opt = if let Some(pos) = build_position(
+                            car.id,
+                            None,
+                            &Some(*start_snapshot.clone()),
+                            &app.srtm,
+                            true,
+                        ) {
                             batcher.insert_immediate(pos).await.ok()
                         } else {
                             None
@@ -622,7 +1287,7 @@ async fn run_vehicle_actor(
                                 lon_f,
                                 pos_dt,
                                 &start_snapshot,
-                                &app.srtm,
+                                Some(&app.srtm),
                             ) {
                                 batcher
                                     .insert_immediate(pos)
@@ -720,9 +1385,152 @@ async fn run_vehicle_actor(
             }
         }
 
-        // Prevent unbounded sleep if vehicle was just put into a transient fetch
-        if machine_state.phase == VehiclePhase::Start && pending_events.is_empty() {
-            // normal wait
+        // Stop polling immediately if unauthorized fused `healthy = false`
+        if !machine_state.healthy {
+            next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(86_400 * 365);
+        }
+    }
+}
+
+async fn sleep_or_stop(stop_rx: &mut watch::Receiver<bool>, secs: u64) -> bool {
+    if *stop_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = stop_rx.changed() => *stop_rx.borrow(),
+        _ = tokio::time::sleep(Duration::from_secs(secs)) => false,
+    }
+}
+
+async fn run_stream_supervisor(
+    app: Arc<AppState>,
+    car_id: i16,
+    account_id: i32,
+    tag: String,
+    tx: mpsc::Sender<StreamEvent>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut force_refresh = false;
+    let mut had_any_data = false;
+    let mut consecutive_failures: u32 = 0;
+    let mut consecutive_timeouts: u32 = 0;
+
+    loop {
+        if tx.is_closed() || *stop_rx.borrow() {
+            break;
+        }
+        let tok = match app
+            .get_valid_access_token_for_account(account_id, force_refresh)
+            .await
+        {
+            Ok(t) => t,
+            Err(ApiError::Unauthorized) => {
+                app.mark_account_auth_failed(account_id, "401 Unauthorized (streaming)")
+                    .await;
+                let _ = tx.send(StreamEvent::Stopped).await;
+                break;
+            }
+            Err(e) => {
+                consecutive_failures += 1;
+                let backoff = (1u64 << consecutive_failures.min(5)).min(30);
+                warn!(
+                    car_id,
+                    error = %e,
+                    backoff_sec = backoff,
+                    "stream token fetch failed"
+                );
+                if sleep_or_stop(&mut stop_rx, backoff).await {
+                    break;
+                }
+                continue;
+            }
+        };
+        force_refresh = false;
+        let stream_url = stream_url_for_token(&tok);
+        let init_timeout = if consecutive_timeouts == 0 {
+            10
+        } else {
+            (10u64 + (1u64 << consecutive_timeouts.min(5))).min(30)
+        };
+
+        match run_stream_session(
+            stream_url,
+            tok,
+            tag.clone(),
+            tx.clone(),
+            stop_rx.clone(),
+            init_timeout,
+        )
+        .await
+        {
+            Ok(StreamSessionEnd::Closed) => break,
+            Ok(StreamSessionEnd::TooManyDisconnects) => {
+                consecutive_failures = 0;
+                consecutive_timeouts = 0;
+                if sleep_or_stop(&mut stop_rx, 5).await {
+                    break;
+                }
+            }
+            Ok(StreamSessionEnd::TokenExpired) => {
+                force_refresh = true;
+                consecutive_failures = 0;
+                consecutive_timeouts = 0;
+                if sleep_or_stop(&mut stop_rx, 1).await {
+                    break;
+                }
+            }
+            Ok(StreamSessionEnd::Timeout { had_data }) => {
+                consecutive_failures = 0;
+                if had_data {
+                    had_any_data = true;
+                    consecutive_timeouts = 0;
+                } else {
+                    consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                    if had_any_data && consecutive_timeouts % 10 == 5 {
+                        let _ = tx.send(StreamEvent::Inactive).await;
+                    }
+                }
+                let wait = if !had_data && consecutive_timeouts >= 4 {
+                    15
+                } else {
+                    1
+                };
+                if sleep_or_stop(&mut stop_rx, wait).await {
+                    break;
+                }
+            }
+            Ok(StreamSessionEnd::Reconnect { reason, had_data }) => {
+                debug!(car_id, %reason, had_data, "reconnecting tesla stream");
+                if had_data {
+                    had_any_data = true;
+                    consecutive_timeouts = 0;
+                    consecutive_failures = 0;
+                } else {
+                    consecutive_failures += 1;
+                }
+                let backoff = if had_data {
+                    1
+                } else {
+                    (1u64 << consecutive_failures.min(4)).min(15)
+                };
+                if sleep_or_stop(&mut stop_rx, backoff).await {
+                    break;
+                }
+            }
+            Err(e) => {
+                consecutive_timeouts = 0;
+                consecutive_failures += 1;
+                let backoff = (1u64 << consecutive_failures.min(5)).min(30);
+                warn!(
+                    car_id,
+                    error = %e,
+                    backoff_sec = backoff,
+                    "tesla stream connect error"
+                );
+                if sleep_or_stop(&mut stop_rx, backoff).await {
+                    break;
+                }
+            }
         }
     }
 }
@@ -771,25 +1579,15 @@ fn ts_ms_to_naive(ts_ms: Option<i64>) -> NaiveDateTime {
 }
 
 fn to_dec(val: Option<f64>, scale: u32) -> Option<Decimal> {
-    val.and_then(|v| {
-        if !v.is_finite() {
-            return None;
-        }
-        let s = format!("{v:.*}", scale as usize);
-        Decimal::from_str(&s).ok().or_else(|| Decimal::from_f64(v))
-    })
+    val.and_then(|v| v.is_finite().then(|| Decimal::from_f64(v).map(|d| d.round_dp(scale))).flatten())
 }
 
-fn phase_name(phase: VehiclePhase) -> &'static str {
-    match phase {
-        VehiclePhase::Start | VehiclePhase::Online => "online",
-        VehiclePhase::Driving => "driving",
-        VehiclePhase::Charging => "charging",
-        VehiclePhase::Updating => "updating",
-        VehiclePhase::Suspended => "suspended",
-        VehiclePhase::Asleep => "asleep",
-        VehiclePhase::Offline => "offline",
-    }
+fn is_valid_coord(lat: f64, lon: f64) -> bool {
+    lat.is_finite()
+        && lon.is_finite()
+        && lat.abs() <= 90.0
+        && lon.abs() <= 180.0
+        && !(lat.abs() < 1e-6 && lon.abs() < 1e-6)
 }
 
 fn build_position_at(
@@ -799,10 +1597,13 @@ fn build_position_at(
     lon: Option<f64>,
     date: NaiveDateTime,
     d: &VehicleDataSnapshot,
-    srtm: &SrtmReader,
+    srtm: Option<&SrtmReader>,
 ) -> Option<NewPosition> {
     let lat = lat?;
     let lon = lon?;
+    if !is_valid_coord(lat, lon) {
+        return None;
+    }
     Some(NewPosition {
         date,
         latitude: to_dec(Some(lat), 6)?,
@@ -813,7 +1614,7 @@ fn build_position_at(
         ideal_battery_range_km: to_dec(d.charge.ideal_battery_range_km, 2),
         battery_level: d.charge.battery_level,
         outside_temp: to_dec(d.outside_temp, 1),
-        elevation: srtm.elevation(lat, lon),
+        elevation: srtm.and_then(|s| s.elevation(lat, lon)),
         fan_status: d.fan_status,
         driver_temp_setting: to_dec(d.driver_temp_setting, 1),
         passenger_temp_setting: to_dec(d.passenger_temp_setting, 1),
@@ -841,17 +1642,71 @@ fn build_position(
     drive_id: Option<i32>,
     snap_opt: &Option<VehicleDataSnapshot>,
     srtm: &SrtmReader,
+    use_srtm: bool,
 ) -> Option<NewPosition> {
     let d = snap_opt.as_ref()?;
     let date = ts_ms_to_naive(d.drive.timestamp_ms.or(d.timestamp_ms));
-    build_position_at(car_id, drive_id, d.drive.latitude, d.drive.longitude, date, d, srtm)
+    build_position_at(
+        car_id,
+        drive_id,
+        d.drive.latitude,
+        d.drive.longitude,
+        date,
+        d,
+        use_srtm.then_some(srtm),
+    )
+}
+
+fn build_stream_position(
+    car_id: i16,
+    drive_id: Option<i32>,
+    f: &StreamSnapshot,
+) -> Option<NewPosition> {
+    let lat_f = f.latitude?;
+    let lon_f = f.longitude?;
+    if !is_valid_coord(lat_f, lon_f) {
+        return None;
+    }
+    let lat = to_dec(Some(lat_f), 6)?;
+    let lon = to_dec(Some(lon_f), 6)?;
+    Some(NewPosition {
+        date: ts_ms_to_naive(Some(f.timestamp_ms)),
+        latitude: lat,
+        longitude: lon,
+        speed: f.speed_kmh,
+        power: f.power_kw,
+        odometer: f.odometer_km,
+        ideal_battery_range_km: None,
+        battery_level: f.soc,
+        outside_temp: None,
+        elevation: f.elevation_m,
+        fan_status: None,
+        driver_temp_setting: None,
+        passenger_temp_setting: None,
+        is_climate_on: None,
+        is_rear_defroster_on: None,
+        is_front_defroster_on: None,
+        car_id,
+        drive_id,
+        inside_temp: None,
+        battery_heater: None,
+        battery_heater_on: None,
+        battery_heater_no_power: None,
+        est_battery_range_km: None,
+        rated_battery_range_km: None,
+        usable_battery_level: None,
+        tpms_pressure_fl: None,
+        tpms_pressure_fr: None,
+        tpms_pressure_rl: None,
+        tpms_pressure_rr: None,
+    })
 }
 
 fn build_charge(d: &VehicleDataSnapshot) -> Option<NewCharge> {
     let added = to_dec(d.charge.charge_energy_added.or(Some(0.0)), 2)?;
     let ideal = to_dec(d.charge.ideal_battery_range_km.or(Some(0.0)), 2)?;
     Some(NewCharge {
-        date: ts_ms_to_naive(d.timestamp_ms),
+        date: ts_ms_to_naive(d.charge.timestamp_ms.or(d.timestamp_ms)),
         battery_heater_on: d.charge.battery_heater_on,
         battery_level: d.charge.battery_level,
         usable_battery_level: d.charge.usable_battery_level,
@@ -874,11 +1729,88 @@ fn build_charge(d: &VehicleDataSnapshot) -> Option<NewCharge> {
     })
 }
 
+fn out_of_china(lat: f64, lon: f64) -> bool {
+    !(72.004..=137.8347).contains(&lon) || !(0.8293..=55.8271).contains(&lat)
+}
+
+fn transform_gcj_lat(x: f64, y: f64) -> f64 {
+    let pi = std::f64::consts::PI;
+    let mut ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * x.abs().sqrt();
+    ret += (20.0 * (6.0 * x * pi).sin() + 20.0 * (2.0 * x * pi).sin()) * 2.0 / 3.0;
+    ret += (20.0 * (y * pi).sin() + 40.0 * (y / 3.0 * pi).sin()) * 2.0 / 3.0;
+    ret += (160.0 * (y / 12.0 * pi).sin() + 320.0 * (y * pi / 30.0).sin()) * 2.0 / 3.0;
+    ret
+}
+
+fn transform_gcj_lon(x: f64, y: f64) -> f64 {
+    let pi = std::f64::consts::PI;
+    let mut ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * x.abs().sqrt();
+    ret += (20.0 * (6.0 * x * pi).sin() + 20.0 * (2.0 * x * pi).sin()) * 2.0 / 3.0;
+    ret += (20.0 * (x * pi).sin() + 40.0 * (x / 3.0 * pi).sin()) * 2.0 / 3.0;
+    ret += (150.0 * (x / 12.0 * pi).sin() + 300.0 * (x / 30.0 * pi).sin()) * 2.0 / 3.0;
+    ret
+}
+
+fn wgs84_to_gcj02(lat: f64, lon: f64) -> (f64, f64) {
+    if out_of_china(lat, lon) {
+        return (lat, lon);
+    }
+    const A: f64 = 6378245.0;
+    const EE: f64 = 0.006_693_421_622_965_943;
+    let pi = std::f64::consts::PI;
+    let d_lat = transform_gcj_lat(lon - 105.0, lat - 35.0);
+    let d_lon = transform_gcj_lon(lon - 105.0, lat - 35.0);
+    let rad_lat = lat / 180.0 * pi;
+    let mut magic = rad_lat.sin();
+    magic = 1.0 - EE * magic * magic;
+    let sqrt_magic = magic.sqrt();
+    let d_lat_deg = (d_lat * 180.0) / (((A * (1.0 - EE)) / (magic * sqrt_magic)) * pi);
+    let d_lon_deg = (d_lon * 180.0) / ((A / sqrt_magic) * rad_lat.cos() * pi);
+    (lat + d_lat_deg, lon + d_lon_deg)
+}
+
+fn gcj02_to_wgs84(lat: f64, lon: f64) -> (f64, f64) {
+    if out_of_china(lat, lon) {
+        return (lat, lon);
+    }
+    let mut wlat = lat;
+    let mut wlon = lon;
+    for _ in 0..3 {
+        let (glat, glon) = wgs84_to_gcj02(wlat, wlon);
+        wlat += lat - glat;
+        wlon += lon - glon;
+    }
+    (wlat, wlon)
+}
+
+/// Resolves WGS-84 drive coordinates, preferring `latitude`/`longitude` and falling back
+/// to `native_latitude`/`native_longitude` (converting GCJ-02 to WGS-84 when needed).
+fn resolve_drive_coords(d: &ApiDriveState) -> (Option<f64>, Option<f64>) {
+    if let (Some(lat), Some(lon)) = (d.latitude, d.longitude) {
+        return (Some(lat), Some(lon));
+    }
+    if let (Some(nlat), Some(nlon)) = (d.native_latitude, d.native_longitude) {
+        match d.native_type.as_deref() {
+            Some("wgs") | None => return (Some(nlat), Some(nlon)),
+            Some("gcj") => {
+                let (wlat, wlon) = gcj02_to_wgs84(nlat, nlon);
+                return (Some(wlat), Some(wlon));
+            }
+            other => {
+                warn!(native_type = ?other, "unsupported native_type without latitude/longitude");
+                return (None, None);
+            }
+        }
+    }
+    (None, None)
+}
+
 fn api_vehicle_to_snapshot(v: &ApiVehicle) -> VehicleDataSnapshot {
     let ds = v.drive_state.as_ref();
     let cs = v.charge_state.as_ref();
     let cl = v.climate_state.as_ref();
     let vs = v.vehicle_state.as_ref();
+    let (drive_lat, drive_lon) = ds.map_or((None, None), resolve_drive_coords);
 
     let doors_open = vs.is_some_and(|s| {
         s.df.unwrap_or(0) > 0
@@ -894,9 +1826,12 @@ fn api_vehicle_to_snapshot(v: &ApiVehicle) -> VehicleDataSnapshot {
     });
 
     VehicleDataSnapshot {
-        display_name: v.display_name.clone(),
+        display_name: vs
+            .and_then(|s| s.vehicle_name.clone())
+            .filter(|n| !n.is_empty())
+            .or_else(|| v.display_name.clone()),
         timestamp_ms: ds.and_then(|d| d.timestamp).or_else(|| vs.and_then(|s| s.timestamp)),
-        odometer_km: vs.and_then(|s| s.odometer).map(|m| m * 1.60934),
+        odometer_km: vs.and_then(|s| s.odometer).map(miles_to_km),
         outside_temp: cl.and_then(|c| c.outside_temp),
         inside_temp: cl.and_then(|c| c.inside_temp),
         is_climate_on: cl.and_then(|c| c.is_climate_on),
@@ -941,9 +1876,9 @@ fn api_vehicle_to_snapshot(v: &ApiVehicle) -> VehicleDataSnapshot {
         tpms_soft_warning_rr: vs.and_then(|s| s.tpms_soft_warning_rr),
         drive: DriveSnapshot {
             timestamp_ms: ds.and_then(|d| d.timestamp),
-            latitude: ds.and_then(|d| d.latitude),
-            longitude: ds.and_then(|d| d.longitude),
-            speed_kmh: ds.and_then(|d| d.speed).map(|m| (m * 1.60934).round() as i16),
+            latitude: drive_lat,
+            longitude: drive_lon,
+            speed_kmh: ds.and_then(|d| d.speed).map(|m| miles_to_km(m).round() as i16),
             power_kw: ds.and_then(|d| d.power).map(|p| p.round() as i16),
             heading: ds.and_then(|d| d.heading),
             shift_state: ds.and_then(|d| d.shift_state.clone()),
@@ -956,12 +1891,13 @@ fn api_vehicle_to_snapshot(v: &ApiVehicle) -> VehicleDataSnapshot {
             active_route_traffic_minutes_delay: ds.and_then(|d| d.active_route_traffic_minutes_delay),
         },
         charge: ChargeSnapshot {
+            timestamp_ms: cs.and_then(|c| c.timestamp),
             charging_state: cs.and_then(|c| c.charging_state.clone()),
             battery_level: cs.and_then(|c| c.battery_level),
             usable_battery_level: cs.and_then(|c| c.usable_battery_level),
-            ideal_battery_range_km: cs.and_then(|c| c.ideal_battery_range).map(|m| m * 1.60934),
-            est_battery_range_km: cs.and_then(|c| c.est_battery_range).map(|m| m * 1.60934),
-            rated_battery_range_km: cs.and_then(|c| c.battery_range).map(|m| m * 1.60934),
+            ideal_battery_range_km: cs.and_then(|c| c.ideal_battery_range).map(miles_to_km),
+            est_battery_range_km: cs.and_then(|c| c.est_battery_range).map(miles_to_km),
+            rated_battery_range_km: cs.and_then(|c| c.battery_range).map(miles_to_km),
             charge_energy_added: cs.and_then(|c| c.charge_energy_added),
             charger_power: cs.and_then(|c| c.charger_power).map(|p| p.round() as i16),
             charger_actual_current: cs.and_then(|c| c.charger_actual_current),
@@ -981,5 +1917,36 @@ fn api_vehicle_to_snapshot(v: &ApiVehicle) -> VehicleDataSnapshot {
             scheduled_charging_start_time: cs.and_then(|c| c.scheduled_charging_start_time),
             time_to_full_charge: cs.and_then(|c| c.time_to_full_charge),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_drive_coords_prefers_wgs_and_converts_gcj() {
+        let mut ds = ApiDriveState {
+            latitude: Some(24.4805),
+            longitude: Some(118.1833),
+            native_latitude: Some(24.4777),
+            native_longitude: Some(118.1881),
+            native_type: Some("gcj".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_drive_coords(&ds), (Some(24.4805), Some(118.1833)));
+
+        ds.latitude = None;
+        ds.longitude = None;
+        ds.native_type = Some("wgs".to_owned());
+        assert_eq!(resolve_drive_coords(&ds), (Some(24.4777), Some(118.1881)));
+
+        ds.native_type = Some("gcj".to_owned());
+        let (glat, glon) = wgs84_to_gcj02(24.4805, 118.1833);
+        ds.native_latitude = Some(glat);
+        ds.native_longitude = Some(glon);
+        let (wlat, wlon) = resolve_drive_coords(&ds);
+        assert!((wlat.unwrap() - 24.4805).abs() < 1e-5);
+        assert!((wlon.unwrap() - 118.1833).abs() < 1e-5);
     }
 }

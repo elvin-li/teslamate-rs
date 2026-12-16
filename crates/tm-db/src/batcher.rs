@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 
 use crate::error::Result;
 
-pub const BATCH_CAPACITY: usize = 32;
+pub const MAX_QUEUE_CAPACITY: usize = 2048;
 pub const FLUSH_THRESHOLD_ROWS: usize = 15;
 pub const FLUSH_MAX_AGE: Duration = Duration::from_secs(5);
 
@@ -47,7 +47,7 @@ pub struct NewPosition {
 }
 
 /// Micro-batch write coalescer for `public.positions`.
-/// Holds up to 32 rows in memory and atomically flushes via PostgreSQL `UNNEST`
+/// Holds up to 2048 rows in memory and atomically flushes via PostgreSQL `UNNEST`
 /// whenever:
 /// 1. Buffered rows >= 15
 /// 2. Oldest buffered row age >= 5 seconds
@@ -60,11 +60,21 @@ pub struct PositionBatcher {
     flushed_rows: AtomicU64,
 }
 
+fn is_poison_db_error(err: &crate::error::DbError) -> bool {
+    let crate::error::DbError::Sqlx(sqlx::Error::Database(db_err)) = err else {
+        return false;
+    };
+    matches!(
+        db_err.code().as_deref(),
+        Some("23503" | "22003" | "23502" | "22P02")
+    )
+}
+
 impl PositionBatcher {
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
-            queue: VecDeque::with_capacity(BATCH_CAPACITY),
+            queue: VecDeque::with_capacity(64),
             first_enqueued_at: None,
             tx_count: AtomicU64::new(0),
             flushed_rows: AtomicU64::new(0),
@@ -98,8 +108,7 @@ impl PositionBatcher {
     /// Returns the number of rows flushed (0 if still buffered).
     pub async fn enqueue(&mut self, pos: NewPosition) -> Result<usize> {
         let now = Instant::now();
-        if self.queue.len() >= BATCH_CAPACITY {
-            // Bounded capacity safeguard: flush current batch before pushing.
+        if self.queue.len() >= MAX_QUEUE_CAPACITY {
             self.flush().await?;
         }
         if self.queue.is_empty() {
@@ -125,7 +134,8 @@ impl PositionBatcher {
         Ok(ids[0])
     }
 
-    /// Flushes all buffered positions in one atomic PostgreSQL `UNNEST` transaction.
+    /// Flushes all buffered positions in one atomic PostgreSQL `UNNEST` transaction,
+    /// isolating poison constraint rows individually so valid GPS points are never lost.
     pub async fn flush(&mut self) -> Result<usize> {
         if self.queue.is_empty() {
             return Ok(0);
@@ -134,9 +144,41 @@ impl PositionBatcher {
         self.first_enqueued_at = None;
         let count = batch.len();
         if let Err(err) = self.flush_slice(&batch).await {
-            // Re-queue on transient error so zero points are silently dropped.
+            if is_poison_db_error(&err) {
+                warn!(error = %err, rows = count, "position batch hit constraint error; falling back to per-row insert");
+                let mut inserted = 0usize;
+                let mut iter = batch.into_iter().enumerate();
+                let mut failed_remaining: Vec<NewPosition> = Vec::new();
+                while let Some((_, item)) = iter.next() {
+                    match self.flush_slice(std::slice::from_ref(&item)).await {
+                        Ok(ids) => inserted += ids.len(),
+                        Err(row_err) if is_poison_db_error(&row_err) => {
+                            warn!(
+                                error = %row_err,
+                                car_id = item.car_id,
+                                drive_id = ?item.drive_id,
+                                "skipping invalid position row"
+                            );
+                        }
+                        Err(row_err) => {
+                            failed_remaining.push(item);
+                            failed_remaining.extend(iter.map(|(_, p)| p));
+                            for rem in failed_remaining.into_iter().rev() {
+                                if self.queue.len() < MAX_QUEUE_CAPACITY {
+                                    self.queue.push_front(rem);
+                                }
+                            }
+                            if !self.queue.is_empty() {
+                                self.first_enqueued_at = Some(Instant::now());
+                            }
+                            return Err(row_err);
+                        }
+                    }
+                }
+                return Ok(inserted);
+            }
             for item in batch.into_iter().rev() {
-                if self.queue.len() < BATCH_CAPACITY {
+                if self.queue.len() < MAX_QUEUE_CAPACITY {
                     self.queue.push_front(item);
                 }
             }

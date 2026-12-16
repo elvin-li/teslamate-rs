@@ -128,6 +128,7 @@ const ZH_UI: Record<string, string> = {
   'range.7d': '7天',
   'range.30d': '30天',
   'range.90d': '90天',
+  'range.6M': '6个月',
   'range.1y': '1年',
   'range.all': '全部',
 
@@ -180,12 +181,12 @@ const ZH_UI: Record<string, string> = {
   'set.theme_sys': '主题：跟随系统',
   'set.theme_dark': '主题：深色模式',
   'set.theme_light': '主题：浅色模式',
-  'set.style_default': '极光星曜 · Tesla 石墨蓝',
-  'set.style_midnight': '深海曜夜 · 赛博青蓝',
-  'set.style_emerald': '极简森翠 · 纯电青绿',
-  'set.style_crimson': '竞速绯红 · Plaid 赛道',
-  'set.style_nord': '北欧霜蓝 · Nordic Frost',
-  'set.style_amber': '暖金座舱 · GT 琥珀',
+  'set.style_default': '极光石墨 · Tesla 默认',
+  'set.style_midnight': '曜石深蓝 · Obsidian Slate',
+  'set.style_emerald': '松林森翠 · Pine Sage',
+  'set.style_crimson': '赛道酒红 · Burgundy Track',
+  'set.style_nord': '极地雾灰 · Nordic Glacier',
+  'set.style_amber': '沙丘暖铜 · Warm Bronze',
   'set.appearance': '主题配色与界面布局配置',
   'set.palette': '主题配色方案',
   'set.density': '信息布局密度',
@@ -232,6 +233,34 @@ const ZH_UI: Record<string, string> = {
   'auth.refresh_list': '刷新文件列表',
   'auth.import_selected': '开始导入选中文件',
   'auth.tz': 'CSV 所在时区',
+  'acc.title': 'Tesla 多账号授权管理 (Cloak AES.GCM.V1)',
+  'acc.count': '已接入 {n} 个账号（中国区 / 国际区自动适配）',
+  'acc.add_btn': '+ 添加 Tesla 账号',
+  'acc.add_title': '新增 Tesla OAuth 授权账号',
+  'acc.label_ph': '账号备注（例如：主账号 / 家人 / 公司车）',
+  'acc.region_auto': '自动识别区服 (CN / Global)',
+  'acc.region_cn': '中国大陆 (CN)',
+  'acc.region_global': '海外 / 国际 (Global)',
+  'acc.set_primary_opt': '设为默认主账号（自动同步兼容 private.tokens）',
+  'acc.badge_cn': '中国区 CN',
+  'acc.badge_global': '国际 Global',
+  'acc.primary': '主账号',
+  'acc.enabled': '已启用',
+  'acc.sync_cars': '同步车辆',
+  'acc.make_primary': '设为主账号',
+  'acc.enable': '启用',
+  'acc.disable': '停用',
+  'acc.expires': 'Access Token 到期',
+  'acc.last_sync': '上次同步',
+  'acc.pinned': '手动指定',
+  'acc.car_routing_title': '共享车辆首选账号路由',
+  'acc.route_auto': '自动选择（优先主账号，异常自动切换）',
+  'acc.added': '已保存并加密新 Tesla 账号。',
+  'acc.tokens_updated': '账号授权令牌已更新。',
+  'acc.refreshed': '已刷新该账号 Access Token。',
+  'acc.synced': '同步完成：检测到 {n} 辆关联车辆。',
+  'acc.deleted': '已删除该账号配置。',
+  'acc.delete_confirm': '确认删除 Tesla 账号「{name}」及其授权令牌？',
   'cloud.saved': '已保存',
   'cloud.oauth_client': 'OAuth Client ID',
   'cloud.client_secret': 'Client Secret',
@@ -479,6 +508,7 @@ const EN_UI: Record<string, string> = {
   'range.7d': '7d',
   'range.30d': '30d',
   'range.90d': '90d',
+  'range.6M': '6M',
   'range.1y': '1y',
   'range.all': 'All',
 
@@ -507,6 +537,34 @@ const EN_UI: Record<string, string> = {
   'geo.empty': 'No geo-fences defined.',
   'geo.confirm_del': 'Delete geo-fence "{name}"?',
   'geo.req_name': 'Geofence name is required.',
+  'acc.title': 'Tesla Multi-Account OAuth Manager',
+  'acc.count': '{n} account(s) configured (auto CN / Global routing)',
+  'acc.add_btn': '+ Add Account',
+  'acc.add_title': 'Add Tesla OAuth Account',
+  'acc.label_ph': 'Account label (e.g. Primary / Family)',
+  'acc.region_auto': 'Auto-detect region (CN / Global)',
+  'acc.region_cn': 'China (CN)',
+  'acc.region_global': 'Global',
+  'acc.set_primary_opt': 'Set as primary account (syncs with legacy private.tokens)',
+  'acc.badge_cn': 'CN',
+  'acc.badge_global': 'Global',
+  'acc.primary': 'Primary',
+  'acc.enabled': 'Enabled',
+  'acc.sync_cars': 'Sync Vehicles',
+  'acc.make_primary': 'Set Primary',
+  'acc.enable': 'Enable',
+  'acc.disable': 'Disable',
+  'acc.expires': 'Access Token Expires',
+  'acc.last_sync': 'Last Sync',
+  'acc.pinned': 'Pinned',
+  'acc.car_routing_title': 'Vehicle-to-Account Override',
+  'acc.route_auto': 'Auto (primary first + failover)',
+  'acc.added': 'New Tesla account encrypted & saved.',
+  'acc.tokens_updated': 'Account tokens updated.',
+  'acc.refreshed': 'Account access token refreshed.',
+  'acc.synced': 'Sync complete: found {n} vehicle(s).',
+  'acc.deleted': 'Account removed.',
+  'acc.delete_confirm': 'Delete Tesla account "{name}"?',
 
   'set.tab_general': 'General & Vehicle',
   'set.tab_auth': 'Tesla Account & Import',
@@ -529,12 +587,12 @@ const EN_UI: Record<string, string> = {
   'set.theme_sys': 'Theme: System',
   'set.theme_dark': 'Theme: Dark',
   'set.theme_light': 'Theme: Light',
-  'set.style_default': 'Aurora Graphite · Tesla',
-  'set.style_midnight': 'Cyber Midnight · Blue',
-  'set.style_emerald': 'Electric Emerald · Green',
-  'set.style_crimson': 'Performance Plaid · Red',
-  'set.style_nord': 'Nordic Frost · Slate',
-  'set.style_amber': 'GT Cockpit Amber · Gold',
+  'set.style_default': 'Aurora Graphite · Default',
+  'set.style_midnight': 'Obsidian Slate · Blue',
+  'set.style_emerald': 'Pine Sage · Green',
+  'set.style_crimson': 'Burgundy Track · Red',
+  'set.style_nord': 'Nordic Glacier · Slate',
+  'set.style_amber': 'Warm Bronze · Gold',
   'set.appearance': 'Color Theme & Layout Preferences',
   'set.palette': 'Color Palette',
   'set.density': 'Layout Density',
@@ -685,6 +743,8 @@ export function t(lang: Lang, key: string, params?: Record<string, string | numb
 
 export function translateVehicleState(lang: Lang, state: string): { label: string; cls: string } {
   switch (state) {
+    case 'online':
+      return { label: t(lang, 'state.online'), cls: 'has-text-success' };
     case 'driving':
       return { label: t(lang, 'state.driving'), cls: 'has-text-warning' };
     case 'charging':
@@ -831,9 +891,18 @@ const GRAFANA_LABELS_ZH: Record<string, string> = {
   Cities: '到访城市',
   Addresses: '详细地址',
   'Days in selected city': '所选城市每日明细',
-  Drive: '行程列表',
+  Drive: '行程遥测曲线',
   Drives: '行程记录',
   Charges: '充电记录',
+  Locations: '常访地点统计',
+  'Front Left': '左前',
+  'Front Right': '右前',
+  'Rear Left': '左后',
+  'Rear Right': '右后',
+  Climate: '空调状态',
+  'Fan status': '风扇档位',
+  Inside: '车内',
+  Outside: '车外',
   'Geo-fences': '地理围栏统计',
   Stats: '统计摘要',
   States: '车辆状态历史',
@@ -871,14 +940,19 @@ const GRAFANA_LABELS_ZH: Record<string, string> = {
   'Range (ideal)': '理想续航',
   'Max range (new)': '新车满电续航',
   'Max range (now)': '当前满电续航',
-  'Total Energy added:': '累计充入：',
-  'Total Energy used:': '累计消耗：',
-  'Total Energy consumed (net):': '净消耗：',
-  'Total Distance logged:': '记录总里程：',
-  'Total Duration:': '累计时长：',
-  'Total Charging Cost:': '总充电费：',
-  'Ø Duration:': '平均耗时：',
-  'Ø Consumption (net):': '平均净能耗：',
+  'Total Energy added (DC)': '直流累计充入',
+  'Total Energy added (AC)': '交流累计充入',
+  'Total Energy consumed (gross)': '累计表显耗电',
+  'Total Cost': '总费用',
+  'Estimated Range': '预估续航',
+  'Total Energy added:': '累计充入',
+  'Total Energy used:': '累计消耗',
+  'Total Energy consumed (net):': '净消耗',
+  'Total Distance logged:': '记录总里程',
+  'Total Duration:': '累计时长',
+  'Total Charging Cost:': '总充电费',
+  'Ø Duration:': '平均耗时',
+  'Ø Consumption (net):': '平均净能耗',
   'Period Average': '周期均值',
   Date: '时间',
   Time: '时间',
@@ -904,6 +978,12 @@ const GRAFANA_LABELS_ZH: Record<string, string> = {
   'Usable SOC': '可用电量',
   'Battery Heater': '电池加热',
   'Usable Battery Level': '可用电池电量',
+  usable_battery_level: '可用电量',
+  battery_level: '表显电量',
+  kwh: '当前储电量',
+  kWh: '可用电量',
+  AC: '交流 AC',
+  DC: '直流 DC',
   'Driver setpoint (reported)': '主驾设定温度',
   'Outside (charging)': '充电期间车外温度',
   'Avg Inside': '平均车内温度',
@@ -1003,7 +1083,7 @@ const GRAFANA_LABELS_ZH: Record<string, string> = {
   'Last visit': '最近到访',
   Type: '类型',
   Geofence: '地理围栏',
-  Location: '地点关键字',
+  Location: '地点',
   Address: '地址',
   'Address Filter': '地址筛选',
   'Exclude locations': '排除地点',
@@ -1015,7 +1095,7 @@ const GRAFANA_LABELS_ZH: Record<string, string> = {
   'Speed >=': '速度 >=',
   'min. Idle Time (h)': '最小停放时长 (h)',
   'min. distance per drive': '单次最小里程',
-  'Bucket Width': '分桶宽度',
+  'Bucket Width': '采样间隔',
   'High Precision': '高精度模式',
   'Include Moving Average / Percentiles': '包含滑动均值 / 分位数',
   'Moving Average / Percentiles Width': '滑动窗口宽度',
@@ -1036,7 +1116,10 @@ const GRAFANA_LABELS_ZH: Record<string, string> = {
   'Distance driven': '行驶距离',
   'Elevation Summary': '海拔变化汇总',
   'Energy recovered': '动能回收电量',
-  'Consumption (net)': '净消耗电量',
+  'Consumption (net)': '净能耗',
+  'Consumption (gross)': '总能耗',
+  'charging (AC)': '交流 AC',
+  'charging (DC)': '直流 DC',
   online: '在线',
   asleep: '休眠中',
   charging: '充电中',
@@ -1060,18 +1143,62 @@ export function translateGrafanaLabel(lang: Lang, raw: string): string {
     if (baseZh !== base) return `${baseZh} ${unit}`;
   }
 
-  // Handle "30 Day Moving Average (7200 buckets)" / Median / Percentile
-  const maMatch = /^(\d+)\s+Day Moving\s+(Average|Median|[\d.]+%\s+Percentile)(?:\s+\((\d+)\s+buckets\))?$/i.exec(trimmed);
+  // Handle "30 Day Moving Average (2h buckets)" or legacy numeric seconds "(7200 buckets)"
+  const maMatch =
+    /^(\d+)\s+Day Moving\s+(Average|Median|[\d.]+%\s+Percentile)(?:\s+\(([^)]+?)\s+buckets\))?$/i.exec(
+      trimmed
+    );
   if (maMatch) {
     const days = maMatch[1];
     const kind =
       maMatch[2].toLowerCase() === 'average'
-        ? '滑动均值'
+        ? '均线'
         : maMatch[2].toLowerCase() === 'median'
-        ? '滑动中位数'
+        ? '中位数线'
         : maMatch[2].replace(/\s*Percentile/i, ' 分位数');
-    const bkt = maMatch[3] ? `（${maMatch[3]} 分桶）` : '';
-    return `${days} 天${kind}${bkt}`;
+    let bkt = '';
+    if (maMatch[3]) {
+      const rawB = maMatch[3].trim().toLowerCase();
+      const secMap: Record<string, string> = {
+        '1800': '30分钟',
+        '3600': '1小时',
+        '7200': '2小时',
+        '14400': '4小时',
+        '21600': '6小时',
+        '43200': '12小时',
+        '86400': '1天',
+        '30m': '30分钟',
+        '1h': '1小时',
+        '2h': '2小时',
+        '4h': '4小时',
+        '6h': '6小时',
+        '12h': '12小时',
+        '1d': '1天',
+      };
+      const readable = secMap[rawB] || (/^\d+$/.test(rawB) ? `${Math.round(Number(rawB) / 3600)}小时` : rawB);
+      bkt = `（每${readable}）`;
+    }
+    return `${days}天${kind}${bkt}`;
+  }
+
+  // Handle English month labels e.g. "2026 December" / "2026 May"
+  const monthNames: Record<string, number> = {
+    january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
+    july: 7, august: 8, september: 9, october: 10, november: 11, december: 12,
+  };
+  const mYm = /^(\d{4})\s+([A-Za-z]+)$/.exec(trimmed);
+  if (mYm && monthNames[mYm[2].toLowerCase()]) {
+    return `${mYm[1]}年${monthNames[mYm[2].toLowerCase()]}月`;
+  }
+  const mWk = /^(\d{4})\s+Week\s+(\d+)$/i.exec(trimmed);
+  if (mWk) {
+    return `${mWk[1]}年第${mWk[2]}周`;
+  }
+  if (/\b(?:year|years|mon|mons|day|days)\b/i.test(trimmed) && /\d/.test(trimmed)) {
+    return trimmed
+      .replace(/(\d+)\s+years?/gi, '$1年')
+      .replace(/(\d+)\s+mons?/gi, '$1个月')
+      .replace(/(\d+)\s+days?/gi, '$1天');
   }
 
   if (trimmed.startsWith('Projected Range (')) {
@@ -1145,6 +1272,8 @@ const GRAFANA_OPTIONS_ZH: Record<string, string> = {
 
 export function translateGrafanaOption(lang: Lang, raw: string): string {
   if (lang !== 'zh' || !raw) return raw;
+  const iv = /^(\d+\/\d+)\s+of\s+interval$/i.exec(raw.trim());
+  if (iv) return `窗口 ${iv[1]}`;
   return GRAFANA_OPTIONS_ZH[raw] || translateGrafanaLabel(lang, raw);
 }
 
@@ -1164,4 +1293,24 @@ export function translateTimeFromBadge(lang: Lang, tf?: string | null): string {
     '10y': '全部历史',
   };
   return map[r] || tf;
+}
+
+const DESC_PHRASES_ZH: [RegExp, string][] = [
+  [/\*\*Usable \(now\)\*\* is the estimated current battery capacity.*$/is, '**当前可用 (Usable now)** 为基于最近 10 次较长充电推算的当前电池容量；**新车满容 (Usable new)** 为启用记录以来的初始估算容量。可在「设置」中手动填写已知新车可用容量以提高衰减推算精度。'],
+  [/"Logged" is the distance traveled that is saved on TeslaMate database\..*$/is, '「已记录里程」为写入数据库的累计行程距离，「行驶里程」为车辆真实总里程增量；两者差值代表因离线、重启或无信号等原因未能完整采集的路段。'],
+  [/If there are too many incomplete charges.*$/is, '若存在未正常结束且长期挂起的充电记录，可在「设置 → 高级」中一键补全或清理。'],
+  [/If there are too many incomplete drives.*$/is, '若存在未正常结束且长期挂起的行程记录，可在「设置 → 高级」中一键闭合或清理。'],
+  [/From here you can check if you have\s+incomplete data of \*\*Drives\*\*/is, '在此可排查是否存在未正常结束的**行程记录**（缺少结束时间）。若存在未闭合记录，可在「设置 → 高级 → 数据维护」中一键修复，或参考官方 [手动修复数据指南](https://docs.teslamate.org/docs/maintenance/manually_fixing_data)。'],
+  [/From here you can check if you have\s+incomplete data of \*\*Charges\*\*/is, '在此可排查是否存在未正常结束的**充电记录**（缺少结束时间）。若存在未闭合记录，可在「设置 → 高级 → 数据维护」中一键修复，或参考官方 [手动修复数据指南](https://docs.teslamate.org/docs/maintenance/manually_fixing_data)。'],
+  [/enable tracking planning and execution statistics/is, '如需开启 SQL 规划与执行统计，请参考官方 [pg_stat_statements 启用文档](https://docs.teslamate.org/docs/development#enable-pg_stat_statements-to-collect-query-statistics)。'],
+  [/Based on the actual consumption divided by.*$/is, '按实际耗电量与净电池能量变化计算行驶能效。'],
+  [/The battery capacity is estimated based on.*$/is, '电池可用容量根据单次较长充电过程充入电量与续航变化动态估算。'],
+];
+
+export function translatePanelDescription(lang: Lang, raw: string): string {
+  if (lang !== 'zh' || !raw) return raw;
+  for (const [re, zh] of DESC_PHRASES_ZH) {
+    if (re.test(raw)) return zh;
+  }
+  return raw;
 }

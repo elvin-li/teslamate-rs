@@ -1,15 +1,6 @@
 use rust_decimal::prelude::ToPrimitive;
+pub use tm_core::units::haversine_meters;
 use tm_db::types::GeofenceRow;
-
-const EARTH_RADIUS_M: f64 = 6_371_000.0;
-
-pub fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let dlat = (lat2 - lat1).to_radians();
-    let dlon = (lon2 - lon1).to_radians();
-    let a = (dlat / 2.0).sin().powi(2)
-        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon / 2.0).sin().powi(2);
-    2.0 * EARTH_RADIUS_M * a.sqrt().asin()
-}
 
 /// Finds the nearest geofence containing `(lat, lon)` (matching upstream `earth_distance < radius`).
 pub fn match_geofence<'a>(

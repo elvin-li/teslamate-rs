@@ -214,7 +214,7 @@ pub fn summary_to_messages(
     }
 
     raw.push(("state", summary.state.clone(), true));
-    // `healthy` is NEVER retained (upstream PR #4817) and always published.
+    // `healthy` is never retained and always published immediately.
     raw.push(("healthy", summary.healthy.to_string(), false));
     if summary.since_unix_ms > 0
         && let Some(dt) = chrono::DateTime::from_timestamp_millis(summary.since_unix_ms)
@@ -378,7 +378,7 @@ pub fn summary_to_messages(
     out
 }
 
-/// Spawns the `rumqttc` MQTT client loop (aligned with upstream PR #5955) with:
+/// Spawns the `rumqttc` MQTT client loop with:
 /// - Topic dirty-check publishing
 /// - Retained `healthy` cleanup on connect
 /// - Offline bounded queue
@@ -432,7 +432,7 @@ pub fn spawn_mqtt_client(
                             dirty.clear();
                             discovery_dirty.clear();
                             let _ = client.subscribe(&sub_topic, QoS::AtLeastOnce).await;
-                            // Clear previously retained `healthy` topics per upstream PR #4817
+                            // Clear stale retained `healthy` topics upon connect
                             for &cid in &car_ids {
                                 let t = build_topic(cfg.namespace.as_deref(), cid, "healthy");
                                 let _ = client.publish(t, QoS::AtLeastOnce, true, "").await;

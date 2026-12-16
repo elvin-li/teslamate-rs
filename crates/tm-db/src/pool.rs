@@ -41,7 +41,7 @@ impl Default for DbConfig {
             socket_dir: None,
             pool_size: 3,
             timeout_ms: 60_000,
-            idle_timeout_secs: 60,
+            idle_timeout_secs: 180,
             ssl: SslConfig::Disable,
         }
     }
@@ -85,7 +85,7 @@ pub fn build_connect_options(cfg: &DbConfig) -> Result<PgConnectOptions> {
 /// Creates a scale-to-zero PostgreSQL connection pool:
 /// - `min_connections(0)` allows dropping to 0 active connections during vehicle sleep
 /// - `max_connections(pool_size)` defaults to 3
-/// - `idle_timeout(60s)` releases idle connections promptly
+/// - `idle_timeout(180s)` releases idle connections promptly
 pub async fn create_pool(cfg: &DbConfig) -> Result<PgPool> {
     let opts = build_connect_options(cfg)?;
     let pool = PgPoolOptions::new()
@@ -93,7 +93,7 @@ pub async fn create_pool(cfg: &DbConfig) -> Result<PgPool> {
         .max_connections(cfg.pool_size.max(1))
         .idle_timeout(Some(Duration::from_secs(cfg.idle_timeout_secs)))
         .acquire_timeout(Duration::from_millis(cfg.timeout_ms))
-        .test_before_acquire(true)
+        .test_before_acquire(false)
         .connect_with(opts)
         .await?;
     Ok(pool)

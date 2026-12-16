@@ -22,10 +22,11 @@ use tm_db::queries::{
     get_terrain_elevation_drives, list_geofences,
 };
 use tm_db::types::{LengthUnit, PressureUnit, TemperatureUnit};
+use tm_db::accounts::ensure_multi_account_schema;
 use tm_db::{create_pool, run_migrations};
 use tm_io::{OsmGeocoder, SrtmError, SrtmReader, spawn_mqtt_client};
 
-use crate::actor::{AppState, spawn_car_actors};
+use crate::actor::{AppState, start_vehicle_supervisor};
 use crate::cloud_backup::CloudBackupProgress;
 use crate::config::AppConfig;
 use crate::grafana_store::GrafanaStore;
@@ -58,6 +59,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
 
     // Native Ecto schema_migrations runner (never creates _sqlx_migrations)
     run_migrations(&pool).await?;
+    ensure_multi_account_schema(&pool).await?;
 
     let vault = cfg
         .encryption_key
@@ -71,7 +73,8 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(35))
         .build()?;
     let owner_api = OwnerApiClient::new(http.clone(), None);
     let geocoder = Arc::new(OsmGeocoder::new(http.clone()));
@@ -142,7 +145,10 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         ws_tx,
         mqtt_tx,
         car_cmds: Arc::new(RwLock::new(HashMap::new())),
-        token_lock: tokio::sync::Mutex::new(()),
+        account_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        token_cache: Arc::new(RwLock::new(HashMap::new())),
+        car_bindings: Arc::new(RwLock::new(HashMap::new())),
+        actor_handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         shutdown_tx: shutdown_tx.clone(),
         import_running: Arc::new(AtomicBool::new(false)),
         import_message: Arc::new(RwLock::new(None)),
@@ -180,7 +186,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let actor_handles = spawn_car_actors(Arc::clone(&state), mqtt_cmd_rx).await;
+    let actor_handles = start_vehicle_supervisor(Arc::clone(&state), mqtt_cmd_rx).await;
 
     let hk_state = Arc::clone(&state);
     let mut hk_shut = shutdown_rx.clone();
@@ -218,10 +224,11 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
 
-    // Ensure all vehicle actors finish flushing PositionBatcher to PostgreSQL
+    // Ensure all dynamically spawned vehicle actors finish flushing PositionBatcher to PostgreSQL
+    state.shutdown_all_actors().await;
     for h in actor_handles {
         if let Err(e) = h.await {
-            error!(error = %e, "vehicle actor join error during shutdown");
+            error!(error = %e, "supervisor task join error during shutdown");
         }
     }
     if let Some(h) = mqtt_handle {

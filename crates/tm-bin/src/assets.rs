@@ -1,3 +1,5 @@
+use std::io::Read;
+
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::Response;
@@ -49,7 +51,7 @@ pub async fn serve_static(uri: Uri, req_headers: HeaderMap) -> Response {
     let cache_ctrl = if asset.immutable {
         "public, max-age=31536000, immutable"
     } else {
-        "no-cache"
+        "no-store, must-revalidate"
     };
 
     let mut builder = Response::builder()
@@ -63,7 +65,10 @@ pub async fn serve_static(uri: Uri, req_headers: HeaderMap) -> Response {
         builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
         builder.body(Body::from(asset.br)).unwrap()
     } else {
-        builder.body(Body::from(asset.raw)).unwrap()
+        let mut raw = Vec::new();
+        let mut dec = brotli::Decompressor::new(asset.br, 4096);
+        let _ = dec.read_to_end(&mut raw);
+        builder.body(Body::from(raw)).unwrap()
     }
 }
 

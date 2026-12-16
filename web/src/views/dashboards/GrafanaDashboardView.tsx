@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   api,
   GlobalSettings,
@@ -11,49 +11,112 @@ import {
 import { Lang, t, translateGrafanaLabel, translateGrafanaOption } from '../../lib/i18n';
 import { GrafanaPanelRenderer } from '../../components/GrafanaPanelRenderer';
 
+const EMPTY_VAR_TEXTS: Record<string, string> = {};
+
 interface Props {
   uid: string;
   carId: number;
   carName: string;
   settings: GlobalSettings;
   timeRange: TimeRangeQuery;
+  initialVars?: Record<string, string>;
   lang: Lang;
   onDashLoaded?: (defaultTimeFrom: string) => void;
   onOpenDrive: (id: number) => void;
   onOpenCharge: (id: number) => void;
-  onOpenDashboard: (uid: string) => void;
+  onOpenDashboard: (
+    uid: string,
+    opts?: { vars?: Record<string, string>; timeRange?: TimeRangeQuery }
+  ) => void;
   onOpenGeofenceLink?: (href: string) => void;
+}
+
+function parseRangeBoundMs(raw: string, endOfDay: boolean): number | undefined {
+  const s = raw.trim();
+  if (!s) return undefined;
+  if (/^\d{10,13}$/.test(s)) {
+    const n = Number(s);
+    return s.length <= 10 ? n * 1000 : n;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const dt = new Date(`${s}T${endOfDay ? '23:59:59.999' : '00:00:00'}`);
+    return Number.isFinite(dt.getTime()) ? dt.getTime() : undefined;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) {
+    const dt = new Date(endOfDay ? `${s}:59.999` : `${s}:00`);
+    return Number.isFinite(dt.getTime()) ? dt.getTime() : undefined;
+  }
+  const dt = new Date(s);
+  return Number.isFinite(dt.getTime()) ? dt.getTime() : undefined;
 }
 
 function resolveRangeMs(tr: TimeRangeQuery, defaultFrom: string): { from_ms?: number; to_ms?: number } {
   const now = Date.now();
   if (tr.from || tr.to) {
-    const fMs = tr.from ? new Date(`${tr.from}T00:00:00`).getTime() : undefined;
-    const tMs = tr.to ? new Date(`${tr.to}T23:59:59.999`).getTime() : now;
+    const fMs = tr.from ? parseRangeBoundMs(tr.from, false) : undefined;
+    const tMs = tr.to ? parseRangeBoundMs(tr.to, true) : now;
     return {
-      from_ms: fMs != null && Number.isFinite(fMs) ? fMs : undefined,
-      to_ms: tMs != null && Number.isFinite(tMs) ? tMs : now,
+      from_ms: fMs,
+      to_ms: tMs ?? now,
     };
   }
   const r = (tr.range || defaultFrom.replace(/^now-/, '')).trim();
   if (r === 'all') {
-    return { from_ms: now - 10 * 365 * 86400_000, to_ms: now };
+    return { from_ms: Date.UTC(2012, 0, 1), to_ms: now };
   }
-  const m = /^(\d+)([hdMy])$/.exec(r);
+  const m = /^(\d+)([smhdwMy])$/.exec(r);
   if (m) {
     const n = Number(m[1]);
     const u = m[2];
     const mult =
-      u === 'h'
+      u === 's'
+        ? 1000
+        : u === 'm'
+        ? 60_000
+        : u === 'h'
         ? 3600_000
         : u === 'd'
         ? 86400_000
+        : u === 'w'
+        ? 7 * 86400_000
         : u === 'M'
         ? 30 * 86400_000
         : 365 * 86400_000;
     return { from_ms: now - n * mult, to_ms: now };
   }
   return {};
+}
+
+function fmtUtcIsoBound(raw: string | undefined, endOfDay: boolean): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const d = new Date(`${trimmed}T${endOfDay ? '23:59:59.999' : '00:00:00'}`);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : trimmed;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(trimmed)) {
+    const suffix = trimmed.length === 16 ? (endOfDay ? ':59.999' : ':00') : '';
+    const d = new Date(`${trimmed}${suffix}`);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : trimmed;
+  }
+  return trimmed;
+}
+
+function fmtLocalPickerDate(raw?: string | null): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  const normalized =
+    trimmed.length >= 10 && !trimmed.endsWith('Z') && !/[+-]\d\d:?\d\d$/.test(trimmed)
+      ? `${trimmed.replace(' ', 'T')}Z`
+      : trimmed;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return trimmed.slice(0, 16).replace('T', ' ');
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
 }
 
 interface PositionedPanel {
@@ -76,27 +139,41 @@ function computeNormalizedPositions(panels: NormalizedPanel[]): PositionedPanel[
     const x = Math.max(0, Math.min(23, p.grid_pos?.x ?? 0));
     const w = Math.min(24 - x, Math.max(1, p.grid_pos?.w ?? 12));
     const y = Math.max(0, p.grid_pos?.y ?? 0);
-    const h = Math.max(2, p.grid_pos?.h ?? 6);
+    const minH = p.panel_type === 'bargauge' ? 4 : p.panel_type === 'text' ? 3 : 2;
+    const h = Math.max(minH, p.grid_pos?.h ?? 6);
     return { p, x, w, y, h };
   });
 
-  const bounds = Array.from(new Set(raw.flatMap((r) => [r.y, r.y + r.h]))).sort((a, b) => a - b);
+  const CHART_TYPES = new Set(['timeseries', 'xychart', 'barchart', 'candlestick', 'heatmap']);
+  const normalized = raw.map((r) => {
+    if (CHART_TYPES.has(r.p.panel_type) && r.w >= 18 && r.h > 13) {
+      const hasSideSibling = raw.some(
+        (other) => other !== r && other.y < r.y + r.h && other.y + other.h > r.y
+      );
+      if (!hasSideSibling) {
+        return { ...r, h: 12 };
+      }
+    }
+    return r;
+  });
+
+  const bounds = Array.from(new Set(normalized.flatMap((r) => [r.y, r.y + r.h]))).sort((a, b) => a - b);
   const yMap = new Map<number, number>();
   let cur = 0;
   yMap.set(bounds[0], 0);
   for (let i = 0; i < bounds.length - 1; i++) {
     const a = bounds[i];
     const b = bounds[i + 1];
-    const occupied = raw.some((r) => r.y < b && r.y + r.h > a);
+    const occupied = normalized.some((r) => r.y < b && r.y + r.h > a);
     cur += occupied ? b - a : 0;
     yMap.set(b, cur);
   }
 
-  return raw.map((r) => {
+  return normalized.map((r) => {
     const startRow = (yMap.get(r.y) ?? 0) + 1;
     const endRow = (yMap.get(r.y + r.h) ?? startRow + r.h) + 1;
     const span = Math.max(2, endRow - startRow);
-    const heightPx = span * 28 + Math.max(0, span - 1) * 12;
+    const heightPx = span * 22 + Math.max(0, span - 1) * 8;
     return {
       panel: r.p,
       gridStyle: {
@@ -114,6 +191,7 @@ export function GrafanaDashboardView({
   carName,
   settings,
   timeRange,
+  initialVars,
   lang,
   onDashLoaded,
   onOpenDrive,
@@ -122,31 +200,46 @@ export function GrafanaDashboardView({
   onOpenGeofenceLink,
 }: Props) {
   const [dash, setDash] = useState<NormalizedDashboard | null>(null);
-  const [vars, setVars] = useState<Record<string, string>>({});
+  const [vars, setVars] = useState<Record<string, string>>(() => ({ ...(initialVars || {}), car_id: String(carId) }));
+  const [draftVars, setDraftVars] = useState<Record<string, string>>({});
   const [qres, setQres] = useState<GrafanaQueryResponse | null>(null);
   const [collapsedRows, setCollapsedRows] = useState<Record<number, boolean>>({});
   const [loading, setLoading] = useState(true);
+  const [querying, setQuerying] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const isDriveDetail = uid === 'zm7wN6Zgz';
   const isChargeDetail = uid === 'BHhxFeZRz';
   const isDetailDash = isDriveDetail || isChargeDetail;
+  const curDetailKey = isDetailDash
+    ? `${uid}|${dash?.uid ?? ''}|${dash?.time_from ?? ''}|${carId}|${timeRange.range ?? ''}|${timeRange.from ?? ''}|${timeRange.to ?? ''}|${timeRange.nonce ?? ''}|${settings.unit_of_length}`
+    : '';
   const [detailOptions, setDetailOptions] = useState<{ id: string; label: string }[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
-  const [detailLoaded, setDetailLoaded] = useState(!isDetailDash);
+  const [loadedDetailKey, setLoadedDetailKey] = useState<string>('');
+  const lastSingleDriveIdRef = useRef<string>('');
+  const detailLoaded = !isDetailDash || loadedDetailKey === curDetailKey;
+
+  useEffect(() => {
+    if (isDriveDetail && vars.drive_id && vars.drive_id !== 'all') {
+      lastSingleDriveIdRef.current = vars.drive_id;
+    }
+  }, [isDriveDetail, vars.drive_id]);
 
   useEffect(() => {
     let alive = true;
     setLoading(true);
     setErr(null);
     setQres(null);
+    setDraftVars({});
     setDetailOptions([]);
-    setDetailLoaded(!(uid === 'zm7wN6Zgz' || uid === 'BHhxFeZRz'));
+    setLoadedDetailKey('');
     grafanaApi
       .get(uid)
       .then((d) => {
         if (!alive) return;
         setDash(d);
-        onDashLoaded?.(d.time_from);
+        const effDefaultFrom = uid === 'zm7wN6Zgz' ? 'now-30d' : d.time_from;
+        onDashLoaded?.(effDefaultFrom);
         const initCollapsed: Record<number, boolean> = {};
         const initVars: Record<string, string> = { car_id: String(carId) };
         for (const p of d.panels) {
@@ -157,6 +250,11 @@ export function GrafanaDashboardView({
         for (const tv of d.templating) {
           if (tv.hide !== 2 && tv.name !== 'car_id' && tv.current != null) {
             initVars[tv.name] = tv.current;
+          }
+        }
+        if (initialVars) {
+          for (const [k, v] of Object.entries(initialVars)) {
+            if (v != null && v !== '') initVars[k] = v;
           }
         }
         setCollapsedRows(initCollapsed);
@@ -170,31 +268,44 @@ export function GrafanaDashboardView({
   }, [uid]);
 
   useEffect(() => {
+    if (!initialVars) return;
+    setVars((prev) => ({ ...prev, ...initialVars, car_id: String(carId) }));
+  }, [JSON.stringify(initialVars)]);
+
+  useEffect(() => {
     setVars((prev) => (prev.car_id === String(carId) ? prev : { ...prev, car_id: String(carId) }));
   }, [carId]);
 
   useEffect(() => {
     if (!isDetailDash) {
       setDetailOptions([]);
-      setDetailLoaded(true);
+      setLoadedDetailKey('');
+      return;
+    }
+    if (!dash || dash.uid !== uid) {
       return;
     }
     let alive = true;
+    const reqKey = curDetailKey;
     setDetailLoading(true);
-    setDetailLoaded(false);
     const varKey = isDriveDetail ? 'drive_id' : 'charging_process_id';
-    const rangeArg = timeRange.from || timeRange.to ? undefined : (timeRange.range || '30d');
+    const defaultRange = isDriveDetail
+      ? '30d'
+      : (dash.time_from || '').replace(/^now-/, '').trim() || '30d';
+    const rangeArg = timeRange.from || timeRange.to ? undefined : (timeRange.range || defaultRange);
+    const fromArg = fmtUtcIsoBound(timeRange.from, false);
+    const toArg = fmtUtcIsoBound(timeRange.to, true);
 
     const loader = isDriveDetail
       ? api
-          .drives(carId, {
-            from: timeRange.from,
-            to: timeRange.to,
+          .drivesPicker(carId, {
+            from: fromArg,
+            to: toArg,
             range: rangeArg,
           })
           .then((rows) =>
-            rows.slice(0, 300).map((d) => {
-              const dt = (d.start_date || '').slice(0, 16).replace('T', ' ');
+            rows.map((d) => {
+              const dt = fmtLocalPickerDate(d.start_date);
               const distNum = d.distance != null ? Number(d.distance) : NaN;
               const dist = Number.isFinite(distNum)
                 ? `${distNum.toFixed(1)} ${settings.unit_of_length}`
@@ -207,10 +318,10 @@ export function GrafanaDashboardView({
             })
           )
       : api
-          .charges(carId, timeRange.from, timeRange.to, rangeArg)
+          .charges(carId, fromArg, toArg, rangeArg)
           .then((res) =>
-            (res.items || []).slice(0, 300).map((c) => {
-              const dt = (c.start_date || '').slice(0, 16).replace('T', ' ');
+            (res.items || []).map((c) => {
+              const dt = fmtLocalPickerDate(c.start_date);
               const kwhNum = c.charge_energy_added != null ? Number(c.charge_energy_added) : NaN;
               const kwh = Number.isFinite(kwhNum) ? `+${kwhNum.toFixed(1)} kWh` : '—';
               const loc = c.location ? ` · ${c.location.slice(0, 18)}` : '';
@@ -224,9 +335,14 @@ export function GrafanaDashboardView({
         setDetailOptions(items);
         setVars((prev) => {
           const next = { ...prev };
-          if (items.length > 0) {
-            if (!next[varKey] || !items.some((it) => it.id === next[varKey])) {
+          const wanted = initialVars?.[varKey] || next[varKey];
+          if (isDriveDetail && wanted === 'all') {
+            next[varKey] = 'all';
+          } else if (items.length > 0) {
+            if (!wanted || !items.some((it) => it.id === wanted)) {
               next[varKey] = items[0].id;
+            } else {
+              next[varKey] = wanted;
             }
           } else {
             delete next[varKey];
@@ -236,12 +352,12 @@ export function GrafanaDashboardView({
         if (items.length === 0) {
           setQres(null);
         }
-        setDetailLoaded(true);
+        setLoadedDetailKey(reqKey);
       })
       .catch(() => {
         if (alive) {
           setDetailOptions([]);
-          setDetailLoaded(true);
+          setLoadedDetailKey(reqKey);
         }
       })
       .finally(() => {
@@ -251,13 +367,21 @@ export function GrafanaDashboardView({
     return () => {
       alive = false;
     };
-  }, [uid, carId, timeRange.range, timeRange.from, timeRange.to, settings.unit_of_length]);
+  }, [uid, dash?.uid, dash?.time_from, carId, timeRange.range, timeRange.from, timeRange.to, timeRange.nonce, settings.unit_of_length, curDetailKey]);
+
+  const currentRangeMs = useMemo(
+    () => (dash ? resolveRangeMs(timeRange, isDriveDetail ? 'now-30d' : dash.time_from) : {}),
+    [dash, isDriveDetail, timeRange.range, timeRange.from, timeRange.to, timeRange.nonce]
+  );
 
   useEffect(() => {
-    if (!dash) return;
-    if (isDetailDash && (!detailLoaded || detailOptions.length === 0)) return;
+    if (!dash || dash.uid !== uid) return;
+    if (isDetailDash && (loadedDetailKey !== curDetailKey || detailOptions.length === 0)) {
+      setQuerying(false);
+      return;
+    }
     let alive = true;
-    const { from_ms, to_ms } = resolveRangeMs(timeRange, dash.time_from);
+    const { from_ms, to_ms } = currentRangeMs;
     const mergedVars: Record<string, string> = { ...vars, car_id: String(carId) };
     if (isDetailDash) {
       const varKey = isDriveDetail ? 'drive_id' : 'charging_process_id';
@@ -265,6 +389,7 @@ export function GrafanaDashboardView({
         mergedVars[varKey] = detailOptions[0].id;
       }
     }
+    setQuerying(true);
     grafanaApi
       .query(uid, { from_ms, to_ms, vars: mergedVars })
       .then((r) => {
@@ -273,7 +398,8 @@ export function GrafanaDashboardView({
           setQres(r);
         }
       })
-      .catch((e) => alive && setErr(String(e)));
+      .catch((e) => alive && setErr(String(e)))
+      .finally(() => alive && setQuerying(false));
     return () => {
       alive = false;
     };
@@ -281,10 +407,10 @@ export function GrafanaDashboardView({
     dash,
     uid,
     carId,
-    timeRange.range,
-    timeRange.from,
-    timeRange.to,
-    detailLoaded,
+    currentRangeMs.from_ms,
+    currentRangeMs.to_ms,
+    loadedDetailKey,
+    curDetailKey,
     detailOptions.length,
     JSON.stringify(vars),
   ]);
@@ -357,16 +483,48 @@ export function GrafanaDashboardView({
   );
   const visiblePanelCount = sections.reduce((acc, s) => acc + s.panels.length, 0);
   const detailVarKey = isDriveDetail ? 'drive_id' : 'charging_process_id';
+  const isAggregateDriveMode = isDriveDetail && vars.drive_id === 'all';
   const curDetailIdx = detailOptions.findIndex((o) => o.id === vars[detailVarKey]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
       {(visibleTemplateVars.length > 0 || isDetailDash) ? (
         <div
-          class="box py-2 px-3 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center"
+          class="box py-2 px-3 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center gf-toolbar"
           style={{ gap: '0.5rem', marginBottom: 0 }}
         >
           <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.65rem' }}>
+            {isDriveDetail && (
+              <div class="gf-mode-switch" role="tablist" aria-label={lang === 'zh' ? '行程分析模式' : 'Drive mode'}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!isAggregateDriveMode}
+                  class={`gf-mode-tab ${!isAggregateDriveMode ? 'is-active' : ''}`}
+                  onClick={() => {
+                    const fallbackId =
+                      (lastSingleDriveIdRef.current &&
+                      detailOptions.some((o) => o.id === lastSingleDriveIdRef.current)
+                        ? lastSingleDriveIdRef.current
+                        : detailOptions[0]?.id) || '';
+                    if (fallbackId) {
+                      setVars((prev) => ({ ...prev, drive_id: fallbackId }));
+                    }
+                  }}
+                >
+                  {lang === 'zh' ? '单次行程' : 'Single Drive'}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isAggregateDriveMode}
+                  class={`gf-mode-tab ${isAggregateDriveMode ? 'is-active' : ''}`}
+                  onClick={() => setVars((prev) => ({ ...prev, drive_id: 'all' }))}
+                >
+                  {lang === 'zh' ? '时段合并合计' : 'Period Aggregate'}
+                </button>
+              </div>
+            )}
             {isDetailDash && (
               <div class="field is-grouped is-align-items-center mb-0">
                 <label class="label is-small mb-0 mr-1">
@@ -378,58 +536,80 @@ export function GrafanaDashboardView({
                     ? `Drive (${detailOptions.length}):`
                     : `Charge (${detailOptions.length}):`}
                 </label>
-                <button
-                  type="button"
-                  class="button is-small mr-1"
-                  disabled={detailLoading || curDetailIdx <= 0}
-                  onClick={() => {
-                    if (curDetailIdx > 0) {
-                      setVars((prev) => ({ ...prev, [detailVarKey]: detailOptions[curDetailIdx - 1].id }));
-                    }
-                  }}
-                >
-                  ‹
-                </button>
-                <div class="select is-small">
-                  <select
-                    disabled={detailLoading || detailOptions.length === 0}
-                    value={vars[detailVarKey] || detailOptions[0]?.id || ''}
-                    onChange={(e) =>
-                      setVars((prev) => ({
-                        ...prev,
-                        [detailVarKey]: (e.target as HTMLSelectElement).value,
-                      }))
-                    }
+                {isAggregateDriveMode ? (
+                  <span class="tag is-link is-light is-size-7 is-tabular">
+                    {lang === 'zh'
+                      ? `已合并所选时间段全部 ${detailOptions.length} 次行程`
+                      : `Aggregating ${detailOptions.length} drives in range`}
+                  </span>
+                ) : (
+                <div class="is-flex is-align-items-center gf-detail-row" style={{ gap: '0.3rem', flex: '1 1 220px', maxWidth: '100%', minWidth: 0 }}>
+                  <button
+                    type="button"
+                    class="button is-small mb-0"
+                    disabled={detailLoading || curDetailIdx <= 0}
+                    onClick={() => {
+                      if (curDetailIdx > 0) {
+                        setVars((prev) => ({ ...prev, [detailVarKey]: detailOptions[curDetailIdx - 1].id }));
+                      }
+                    }}
                   >
-                    {detailOptions.length === 0 ? (
-                      <option value="">
-                        {detailLoading
-                          ? t(lang, 'common.loading')
-                          : lang === 'zh'
-                          ? '该时间段无记录'
-                          : 'No records'}
-                      </option>
-                    ) : (
-                      detailOptions.map((o) => (
-                        <option key={o.id} value={o.id}>
-                          {o.label}
+                    ‹
+                  </button>
+                  <div class={`gf-detail-picker ${detailLoading || detailOptions.length === 0 ? 'is-disabled' : ''}`}>
+                    <select
+                      disabled={detailLoading || detailOptions.length === 0}
+                      value={vars[detailVarKey] || detailOptions[0]?.id || ''}
+                      onChange={(e) =>
+                        setVars((prev) => ({
+                          ...prev,
+                          [detailVarKey]: (e.target as HTMLSelectElement).value,
+                        }))
+                      }
+                    >
+                      {detailOptions.length === 0 ? (
+                        <option value="">
+                          {detailLoading
+                            ? t(lang, 'common.loading')
+                            : lang === 'zh'
+                            ? '该时间段无记录'
+                            : 'No records'}
                         </option>
-                      ))
-                    )}
-                  </select>
+                      ) : (
+                        detailOptions.map((o) => (
+                          <option key={o.id} value={o.id}>
+                            {o.label}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                    <svg
+                      class="gf-detail-chevron"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M4 6l4 4 4-4" />
+                    </svg>
+                  </div>
+                  <button
+                    type="button"
+                    class="button is-small mb-0"
+                    disabled={detailLoading || curDetailIdx < 0 || curDetailIdx >= detailOptions.length - 1}
+                    onClick={() => {
+                      if (curDetailIdx >= 0 && curDetailIdx < detailOptions.length - 1) {
+                        setVars((prev) => ({ ...prev, [detailVarKey]: detailOptions[curDetailIdx + 1].id }));
+                      }
+                    }}
+                  >
+                    ›
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  class="button is-small ml-1"
-                  disabled={detailLoading || curDetailIdx < 0 || curDetailIdx >= detailOptions.length - 1}
-                  onClick={() => {
-                    if (curDetailIdx >= 0 && curDetailIdx < detailOptions.length - 1) {
-                      setVars((prev) => ({ ...prev, [detailVarKey]: detailOptions[curDetailIdx + 1].id }));
-                    }
-                  }}
-                >
-                  ›
-                </button>
+                )}
               </div>
             )}
             {visibleTemplateVars.map((tv) => {
@@ -480,19 +660,29 @@ export function GrafanaDashboardView({
                       type="text"
                       class="input is-small"
                       style={{ width: '110px' }}
-                      value={vars[tv.name] ?? tv.current ?? ''}
-                      onBlur={(e) =>
-                        setVars((prev) => ({
-                          ...prev,
-                          [tv.name]: (e.target as HTMLInputElement).value,
-                        }))
-                      }
+                      value={draftVars[tv.name] ?? vars[tv.name] ?? tv.current ?? ''}
+                      onInput={(e) => {
+                        const val = (e.target as HTMLInputElement).value;
+                        setDraftVars((prev) => ({ ...prev, [tv.name]: val }));
+                      }}
+                      onBlur={(e) => {
+                        const val = (e.target as HTMLInputElement).value;
+                        setDraftVars((prev) => {
+                          const next = { ...prev };
+                          delete next[tv.name];
+                          return next;
+                        });
+                        setVars((prev) => ({ ...prev, [tv.name]: val }));
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
-                          setVars((prev) => ({
-                            ...prev,
-                            [tv.name]: (e.target as HTMLInputElement).value,
-                          }));
+                          const val = (e.target as HTMLInputElement).value;
+                          setDraftVars((prev) => {
+                            const next = { ...prev };
+                            delete next[tv.name];
+                            return next;
+                          });
+                          setVars((prev) => ({ ...prev, [tv.name]: val }));
                         }
                       }}
                     />
@@ -503,7 +693,9 @@ export function GrafanaDashboardView({
           </div>
 
           <div class="is-size-7 has-text-grey is-tabular">
-            {qres ? (
+            {querying ? (
+              <span>{t(lang, 'common.querying')}</span>
+            ) : qres ? (
               <span>
                 {visiblePanelCount} {t(lang, 'common.panels')} · {qres.elapsed_ms} ms
                 {qres.cached ? ` · ${t(lang, 'common.cached')}` : ''}
@@ -515,7 +707,9 @@ export function GrafanaDashboardView({
         </div>
       ) : (
         <div class="is-flex is-justify-content-flex-end is-size-7 has-text-grey is-tabular px-1">
-          {qres ? (
+          {querying ? (
+            <span>{t(lang, 'common.querying')}</span>
+          ) : qres ? (
             <span>
               {visiblePanelCount} {t(lang, 'common.panels')} · {qres.elapsed_ms} ms
               {qres.cached ? ` · ${t(lang, 'common.cached')}` : ''}
@@ -566,8 +760,11 @@ export function GrafanaDashboardView({
                       key={`panel-${panel.id}`}
                       panel={panel}
                       result={qres?.panels[String(panel.id)]}
+                      allPanelResults={qres?.panels}
                       settings={settings}
                       vars={qres?.resolved_vars || vars}
+                      varTexts={qres?.resolved_var_texts || EMPTY_VAR_TEXTS}
+                      timeRangeMs={currentRangeMs}
                       dashUid={uid}
                       lang={lang}
                       gridStyle={gridStyle}

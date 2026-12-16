@@ -31,6 +31,8 @@ export interface CarInfo {
     trim_badging: string | null;
     marketing_name: string | null;
     exterior_color: string | null;
+    wheel_type?: string | null;
+    spoiler_type?: string | null;
   };
   settings: CarSettings;
 }
@@ -97,6 +99,14 @@ export interface Geofence {
   cost_per_unit: number | null;
   session_fee: number | null;
   billing_type: 'per_kwh' | 'per_minute';
+}
+
+export interface DrivePickerRow {
+  drive_id: number;
+  start_date: string;
+  distance: number | null;
+  start_address: string | null;
+  end_address: string | null;
 }
 
 export interface DriveRow {
@@ -394,12 +404,37 @@ export interface TokenStatus {
   updated_at: string | null;
 }
 
+export interface TeslaAccountCarLink {
+  car_id: number;
+  car_name: string | null;
+  vin: string | null;
+  remote_eid: number;
+  manual_override: boolean;
+  active: boolean;
+  last_seen_at: string;
+}
+
+export interface TeslaAccountSummary {
+  id: number;
+  label: string;
+  region: 'cn' | 'global' | string;
+  enabled: boolean;
+  is_primary: boolean;
+  has_tokens: boolean;
+  access_expires_unix: number | null;
+  last_synced_at: string | null;
+  last_error: string | null;
+  updated_at: string;
+  cars: TeslaAccountCarLink[];
+}
+
 export interface BootstrapData {
   settings: GlobalSettings;
   cars: CarInfo[];
   geofences: Geofence[];
   summaries: Record<string, VehicleSummary>;
   token_status: TokenStatus;
+  accounts?: TeslaAccountSummary[];
 }
 
 export function apiUrl(path: string): string {
@@ -441,7 +476,14 @@ export const api = {
     req<CarSettings>(`/api/cars/${carId}/settings`, { method: 'PATCH', body: JSON.stringify(patch) }),
   drives: (
     carId: number,
-    params: { from?: string; to?: string; range?: string; geofence_id?: string; q?: string }
+    params: {
+      from?: string;
+      to?: string;
+      range?: string;
+      geofence_id?: string;
+      q?: string;
+      include_reduced_range?: boolean;
+    }
   ) => {
     const qs = new URLSearchParams({ car_id: String(carId) });
     if (params.from) qs.set('from', params.from);
@@ -449,7 +491,18 @@ export const api = {
     if (params.range) qs.set('range', params.range);
     if (params.geofence_id) qs.set('geofence_id', params.geofence_id);
     if (params.q) qs.set('q', params.q);
+    if (params.include_reduced_range === false) qs.set('include_reduced_range', 'false');
     return req<DriveRow[]>(`/api/drives?${qs}`);
+  },
+  drivesPicker: (
+    carId: number,
+    params: { from?: string; to?: string; range?: string }
+  ) => {
+    const qs = new URLSearchParams({ car_id: String(carId) });
+    if (params.from) qs.set('from', params.from);
+    if (params.to) qs.set('to', params.to);
+    if (params.range) qs.set('range', params.range);
+    return req<DrivePickerRow[]>(`/api/drives/picker?${qs}`);
   },
   driveDetail: (driveId: number) => req<ColumnarDriveTelemetry>(`/api/drives/${driveId}`),
   charges: (carId: number, from?: string, to?: string, range?: string) => {
@@ -463,8 +516,6 @@ export const api = {
   patchChargeCost: (chargeId: number, body: { cost?: number; cost_per_kwh?: number }) =>
     req<{ cost: number }>(`/api/charges/${chargeId}`, { method: 'PATCH', body: JSON.stringify(body) }),
   batteryHealth: (carId: number) => req<BatteryHealthReport>(`/api/battery-health?car_id=${carId}`),
-  efficiency: (carId: number) => req<EfficiencyTempBin[]>(`/api/efficiency?car_id=${carId}`),
-  vampireDrain: (carId: number) => req<VampireDrainRow[]>(`/api/vampire-drain?car_id=${carId}`),
   createGeofence: (g: Omit<Geofence, 'id'>) =>
     req<Geofence>('/api/geofences', { method: 'POST', body: JSON.stringify(g) }),
   updateGeofence: (id: number, g: Omit<Geofence, 'id'>) =>
@@ -473,24 +524,40 @@ export const api = {
     req<{ ok: boolean }>(`/api/geofences/${id}`, { method: 'DELETE' }),
   updateSettings: (patch: Partial<GlobalSettings>) =>
     req<GlobalSettings>('/api/settings', { method: 'PATCH', body: JSON.stringify(patch) }),
-  saveTokens: (access_token: string, refresh_token: string) =>
-    req<TokenStatus>('/api/tokens', { method: 'POST', body: JSON.stringify({ access_token, refresh_token }) }),
-  refreshTokens: () => req<TokenStatus>('/api/tokens/refresh', { method: 'POST' }),
-  clearTokens: () => req<TokenStatus>('/api/tokens', { method: 'DELETE' }),
 };
 
-export function fetchTimeline(
-  carId: number,
-  date: string,
-  tzOffsetMins = localTzOffsetMins()
-): Promise<DayTimeline> {
-  const qs = new URLSearchParams({
-    car_id: String(carId),
-    date,
-    tz_offset: String(tzOffsetMins),
-  });
-  return req<DayTimeline>(`/api/timeline?${qs}`);
-}
+export const accountsApi = {
+  list: () => req<TeslaAccountSummary[]>('/api/accounts'),
+  create: (body: {
+    label?: string;
+    region?: string;
+    access_token: string;
+    refresh_token: string;
+    is_primary?: boolean;
+  }) => req<TeslaAccountSummary>('/api/accounts', { method: 'POST', body: JSON.stringify(body) }),
+  update: (
+    id: number,
+    patch: {
+      label?: string;
+      region?: string;
+      access_token?: string;
+      refresh_token?: string;
+      enabled?: boolean;
+      is_primary?: boolean;
+    }
+  ) => req<TeslaAccountSummary>(`/api/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  delete: (id: number) => req<TeslaAccountSummary[]>(`/api/accounts/${id}`, { method: 'DELETE' }),
+  refresh: (id: number) => req<TeslaAccountSummary>(`/api/accounts/${id}/refresh`, { method: 'POST' }),
+  sync: (id: number) =>
+    req<{ ok: boolean; synced_cars: number; accounts: TeslaAccountSummary[] }>(`/api/accounts/${id}/sync`, {
+      method: 'POST',
+    }),
+  assignCarAccount: (carId: number, accountId: number | null) =>
+    req<TeslaAccountSummary[]>(`/api/cars/${carId}/account`, {
+      method: 'PUT',
+      body: JSON.stringify({ account_id: accountId }),
+    }),
+};
 
 export function fetchMonthlyReport(
   carId: number,
@@ -524,12 +591,18 @@ export function fetchDriveSpeedBands(driveId: number): Promise<DriveSpeedBandsRe
 
 export function fetchFrequentPlaces(
   carId: number,
-  range: '30d' | '1y' | 'all' = 'all'
+  range: '7d' | '30d' | '90d' | '6M' | '1y' | 'all' = 'all',
+  month?: string
 ): Promise<FrequentPlace[]> {
   const qs = new URLSearchParams({
     car_id: String(carId),
-    range,
   });
+  if (month) {
+    qs.set('month', month);
+    qs.set('tz_offset', String(localTzOffsetMins()));
+  } else {
+    qs.set('range', range);
+  }
   return req<FrequentPlace[]>(`/api/places?${qs}`);
 }
 
@@ -681,7 +754,7 @@ export const dataApi = {
 export function fmtLen(km: number | null | undefined, unit: 'km' | 'mi', dec = 1): string {
   if (km == null || Number.isNaN(km)) return '—';
   const v = unit === 'mi' ? km / 1.60934 : km;
-  return `${v.toFixed(dec)} ${unit}`;
+  return `${v.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })} ${unit}`;
 }
 
 export function fmtTemp(c: number | null | undefined, unit: 'C' | 'F'): string {
@@ -700,12 +773,13 @@ export function fmtPress(bar: number | null | undefined, unit: 'bar' | 'psi'): s
 // Complete Grafana-parity Dashboards API
 // ============================================================================
 
-export type RangePreset = '6h' | '24h' | '7d' | '30d' | '90d' | '1y' | 'all' | 'custom';
+export type RangePreset = '6h' | '24h' | '7d' | '30d' | '90d' | '6M' | '1y' | 'all' | 'custom';
 
 export interface TimeRangeQuery {
   range?: string;
   from?: string;
   to?: string;
+  nonce?: number;
 }
 
 export interface OverviewPoint {
@@ -1102,57 +1176,8 @@ export interface IncompleteResponse {
   charges: IncompleteItem[];
 }
 
-function buildRangeQs(carId: number, tr?: TimeRangeQuery, extra?: Record<string, string | number | undefined>): string {
-  const qs = new URLSearchParams({ car_id: String(carId) });
-  if (tr?.range) qs.set('range', tr.range);
-  if (tr?.from) qs.set('from', tr.from);
-  if (tr?.to) qs.set('to', tr.to);
-  if (extra) {
-    for (const [k, v] of Object.entries(extra)) {
-      if (v !== undefined && v !== '') qs.set(k, String(v));
-    }
-  }
-  return qs.toString();
-}
-
 export const dashboardsApi = {
   incomplete: (carId: number) => req<IncompleteResponse>(`/api/incomplete?car_id=${carId}`),
-  overview: (carId: number, tr?: TimeRangeQuery) =>
-    req<OverviewDashboard>(`/api/dashboards/overview?${buildRangeQs(carId, tr)}`),
-  driveStats: (carId: number, tr?: TimeRangeQuery) =>
-    req<DriveStatsDashboard>(`/api/dashboards/drive-stats?${buildRangeQs(carId, tr)}`),
-  chargingStats: (carId: number, tr?: TimeRangeQuery) =>
-    req<ChargingStatsDashboard>(
-      `/api/dashboards/charging-stats?${buildRangeQs(carId, tr, { tz_offset: localTzOffsetMins() })}`
-    ),
-  efficiency: (carId: number, tr?: TimeRangeQuery) =>
-    req<EfficiencyDashboard>(`/api/dashboards/efficiency?${buildRangeQs(carId, tr)}`),
-  batteryHealth: (carId: number) =>
-    req<BatteryHealthDashboard>(`/api/dashboards/battery-health?car_id=${carId}`),
-  trip: (carId: number, tr?: TimeRangeQuery) =>
-    req<TripDashboard>(`/api/dashboards/trip?${buildRangeQs(carId, tr)}`),
-  chargeLevel: (carId: number, tr?: TimeRangeQuery) =>
-    req<OverviewPoint[]>(`/api/dashboards/charge-level?${buildRangeQs(carId, tr)}`),
-  mileage: (carId: number, tr?: TimeRangeQuery) =>
-    req<MileagePoint[]>(`/api/dashboards/mileage?${buildRangeQs(carId, tr)}`),
-  projectedRange: (carId: number, tr?: TimeRangeQuery) =>
-    req<ProjectedRangePoint[]>(`/api/dashboards/projected-range?${buildRangeQs(carId, tr)}`),
-  states: (carId: number, tr?: TimeRangeQuery) =>
-    req<StatesDashboard>(`/api/dashboards/states?${buildRangeQs(carId, tr)}`),
-  statistics: (carId: number, period: 'day' | 'week' | 'month' | 'year' = 'month') =>
-    req<StatisticsRow[]>(`/api/dashboards/statistics?car_id=${carId}&period=${period}`),
-  temperatures: (carId: number, tr?: TimeRangeQuery) =>
-    req<TemperaturesDashboard>(`/api/dashboards/temperatures?${buildRangeQs(carId, tr)}`),
-  timeline: (carId: number, tr?: TimeRangeQuery) =>
-    req<TimelineEventRow[]>(`/api/dashboards/timeline?${buildRangeQs(carId, tr)}`),
-  locations: (carId: number, tr?: TimeRangeQuery) =>
-    req<LocationsDashboard>(`/api/dashboards/locations?${buildRangeQs(carId, tr)}`),
-  visited: (carId: number, tr?: TimeRangeQuery, city?: string) =>
-    req<VisitedDashboard>(`/api/dashboards/visited?${buildRangeQs(carId, tr, { city })}`),
-  updates: (carId: number) =>
-    req<UpdatesDashboard>(`/api/dashboards/updates?car_id=${carId}`),
-  databaseInfo: (carId: number) =>
-    req<DatabaseInfoDashboard>(`/api/dashboards/database-info?car_id=${carId}`),
 };
 
 // ============================================================================
@@ -1246,6 +1271,7 @@ export interface GrafanaQueryResponse {
   from_ms: number;
   to_ms: number;
   resolved_vars: Record<string, string>;
+  resolved_var_texts?: Record<string, string>;
   panels: Record<string, PanelQueryResult>;
   elapsed_ms: number;
   cached: boolean;

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import {
+  accountsApi,
   api,
   BootstrapData,
   CarSettings,
@@ -68,9 +69,17 @@ export function SettingsView({
   const currentCar = bootstrap.cars.find((c) => c.car.id === selectedCarId) || bootstrap.cars[0];
   const [cs, setCs] = useState<CarSettings | null>(currentCar?.settings || null);
 
-  // Account & Import
-  const [accessToken, setAccessToken] = useState('');
-  const [refreshToken, setRefreshToken] = useState('');
+  // Multi-account & Import
+  const accounts = bootstrap.accounts || [];
+  const [showAddAcc, setShowAddAcc] = useState(() => (bootstrap.accounts?.length ?? 0) === 0);
+  const [newAccLabel, setNewAccLabel] = useState('');
+  const [newAccRegion, setNewAccRegion] = useState<'auto' | 'cn' | 'global'>('auto');
+  const [newAccAccess, setNewAccAccess] = useState('');
+  const [newAccRefresh, setNewAccRefresh] = useState('');
+  const [newAccPrimary, setNewAccPrimary] = useState(() => (bootstrap.accounts?.length ?? 0) === 0);
+  const [editingAccId, setEditingAccId] = useState<number | null>(null);
+  const [editAccAccess, setEditAccAccess] = useState('');
+  const [editAccRefresh, setEditAccRefresh] = useState('');
   const [imp, setImp] = useState<ImportStatusResponse | null>(null);
 
   // Advanced: Grafana Engine
@@ -182,16 +191,46 @@ export function SettingsView({
     }
   }
 
-  async function submitTokens(e: Event) {
+  async function submitNewAccount(e: Event) {
     e.preventDefault();
     setBusy(true);
     setMsg(null);
     try {
-      await api.saveTokens(accessToken.trim(), refreshToken.trim());
-      setAccessToken('');
-      setRefreshToken('');
+      await accountsApi.create({
+        label: newAccLabel.trim() || undefined,
+        region: newAccRegion,
+        access_token: newAccAccess.trim(),
+        refresh_token: newAccRefresh.trim(),
+        is_primary: newAccPrimary,
+      });
+      setNewAccLabel('');
+      setNewAccRegion('auto');
+      setNewAccAccess('');
+      setNewAccRefresh('');
+      setShowAddAcc(false);
       await onUpdated();
-      setMsg('Tesla API tokens encrypted & stored.');
+      setMsg(t(lang, 'acc.added'));
+    } catch (er: any) {
+      setMsg(er?.message || String(er));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitEditAccountTokens(e: Event, accId: number) {
+    e.preventDefault();
+    setBusy(true);
+    setMsg(null);
+    try {
+      await accountsApi.update(accId, {
+        access_token: editAccAccess.trim() || undefined,
+        refresh_token: editAccRefresh.trim(),
+      });
+      setEditingAccId(null);
+      setEditAccAccess('');
+      setEditAccRefresh('');
+      await onUpdated();
+      setMsg(t(lang, 'acc.tokens_updated'));
     } catch (er: any) {
       setMsg(er?.message || String(er));
     } finally {
@@ -640,89 +679,335 @@ export function SettingsView({
 
       {tab === 'account' && (
         <div class="columns">
-          <div class="column is-6">
+          <div class="column is-7">
             <div class="box">
-              <h2 class="title is-5 mb-2">{t(lang, 'auth.title')}</h2>
-              <p class="is-size-7 mb-3">
-                {bootstrap.token_status.has_tokens ? (
-                  <strong class="has-text-success">{t(lang, 'auth.signed_in')}</strong>
-                ) : (
-                  <strong class="has-text-danger">{t(lang, 'auth.not_signed_in')}</strong>
-                )}{' '}
-                · {t(lang, 'auth.vault_status')}:{' '}
-                <strong class={bootstrap.token_status.encryption_configured ? 'has-text-success' : 'has-text-warning'}>
-                  {bootstrap.token_status.encryption_configured ? t(lang, 'auth.encrypted') : t(lang, 'auth.unconfigured')}
-                </strong>
-              </p>
+              <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
+                <div>
+                  <h2 class="title is-5 mb-1">{t(lang, 'acc.title')}</h2>
+                  <p class="is-size-7 has-text-grey">
+                    {t(lang, 'auth.vault_status')}:{' '}
+                    <strong class={bootstrap.token_status.encryption_configured ? 'has-text-success' : 'has-text-warning'}>
+                      {bootstrap.token_status.encryption_configured ? t(lang, 'auth.encrypted') : t(lang, 'auth.unconfigured')}
+                    </strong>{' '}
+                    · {t(lang, 'acc.count', { n: accounts.length })}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  class="button is-small is-link"
+                  onClick={() => setShowAddAcc((v) => !v)}
+                >
+                  {showAddAcc ? t(lang, 'common.cancel') : t(lang, 'acc.add_btn')}
+                </button>
+              </div>
 
-              <form onSubmit={submitTokens}>
-                <div class="field">
-                  <input
-                    type="password"
-                    required
-                    class="input is-small is-tabular"
-                    placeholder={t(lang, 'auth.paste_access')}
-                    value={accessToken}
-                    onInput={(e) => setAccessToken((e.target as HTMLInputElement).value)}
-                  />
+              {showAddAcc && (
+                <form class="box py-3 px-3 mb-3" onSubmit={submitNewAccount}>
+                  <h3 class="title is-6 mb-2">{t(lang, 'acc.add_title')}</h3>
+                  <div class="columns is-mobile mb-2">
+                    <div class="column is-7 py-1">
+                      <input
+                        type="text"
+                        class="input is-small"
+                        placeholder={t(lang, 'acc.label_ph')}
+                        value={newAccLabel}
+                        onInput={(e) => setNewAccLabel((e.target as HTMLInputElement).value)}
+                      />
+                    </div>
+                    <div class="column is-5 py-1">
+                      <div class="select is-small is-fullwidth">
+                        <select
+                          value={newAccRegion}
+                          onChange={(e) => setNewAccRegion((e.target as HTMLSelectElement).value as any)}
+                        >
+                          <option value="auto">{t(lang, 'acc.region_auto')}</option>
+                          <option value="cn">{t(lang, 'acc.region_cn')}</option>
+                          <option value="global">{t(lang, 'acc.region_global')}</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="field mb-2">
+                    <input
+                      type="password"
+                      class="input is-small is-tabular"
+                      placeholder={t(lang, 'auth.paste_access')}
+                      value={newAccAccess}
+                      onInput={(e) => setNewAccAccess((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="field mb-2">
+                    <input
+                      type="password"
+                      required
+                      class="input is-small is-tabular"
+                      placeholder={t(lang, 'auth.paste_refresh')}
+                      value={newAccRefresh}
+                      onInput={(e) => setNewAccRefresh((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="is-flex is-justify-content-space-between is-align-items-center">
+                    <label class="checkbox is-size-7">
+                      <input
+                        type="checkbox"
+                        class="mr-1"
+                        checked={newAccPrimary}
+                        onChange={(e) => setNewAccPrimary((e.target as HTMLInputElement).checked)}
+                      />
+                      {t(lang, 'acc.set_primary_opt')}
+                    </label>
+                    <button type="submit" disabled={busy} class="button is-small is-link">
+                      {t(lang, 'auth.save_btn')}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {accounts.length === 0 ? (
+                <div class="notification is-warning is-light is-size-7 py-2 mb-0">
+                  {t(lang, 'auth.not_signed_in')}
                 </div>
-                <div class="field">
-                  <input
-                    type="password"
-                    required
-                    class="input is-small is-tabular"
-                    placeholder={t(lang, 'auth.paste_refresh')}
-                    value={refreshToken}
-                    onInput={(e) => setRefreshToken((e.target as HTMLInputElement).value)}
-                  />
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                  {accounts.map((acc) => {
+                    const expStr = acc.access_expires_unix
+                      ? new Date(acc.access_expires_unix * 1000).toLocaleString()
+                      : '—';
+                    const isExpired =
+                      acc.access_expires_unix != null && acc.access_expires_unix * 1000 < Date.now();
+                    return (
+                      <div key={acc.id} class="box py-3 px-3 mb-0">
+                        <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-2" style={{ gap: '0.4rem' }}>
+                          <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.4rem' }}>
+                            <strong>{acc.label}</strong>
+                            <span class={`tag is-light ${acc.region === 'cn' ? 'is-info' : 'is-link'}`}>
+                              {acc.region === 'cn' ? t(lang, 'acc.badge_cn') : t(lang, 'acc.badge_global')}
+                            </span>
+                            {acc.is_primary && (
+                              <span class="tag is-success is-light">{t(lang, 'acc.primary')}</span>
+                            )}
+                            <span class={`tag is-light ${acc.enabled ? 'is-success' : 'is-warning'}`}>
+                              {acc.enabled ? t(lang, 'acc.enabled') : t(lang, 'common.disabled')}
+                            </span>
+                          </div>
+                          <div class="buttons are-small mb-0">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              class="button is-small mb-0"
+                              onClick={async () => {
+                                setBusy(true);
+                                setMsg(null);
+                                try {
+                                  await accountsApi.refresh(acc.id);
+                                  await onUpdated();
+                                  setMsg(t(lang, 'acc.refreshed'));
+                                } catch (e: any) {
+                                  setMsg(e?.message || String(e));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              {t(lang, 'auth.refresh_now')}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy || !acc.enabled}
+                              class="button is-small is-link is-light mb-0"
+                              onClick={async () => {
+                                setBusy(true);
+                                setMsg(null);
+                                try {
+                                  const res = await accountsApi.sync(acc.id);
+                                  await onUpdated();
+                                  setMsg(t(lang, 'acc.synced', { n: res.synced_cars }));
+                                } catch (e: any) {
+                                  setMsg(e?.message || String(e));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              {t(lang, 'acc.sync_cars')}
+                            </button>
+                            {!acc.is_primary && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                class="button is-small mb-0"
+                                onClick={async () => {
+                                  setBusy(true);
+                                  try {
+                                    await accountsApi.update(acc.id, { is_primary: true });
+                                    await onUpdated();
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                              >
+                                {t(lang, 'acc.make_primary')}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busy}
+                              class="button is-small mb-0"
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  await accountsApi.update(acc.id, { enabled: !acc.enabled });
+                                  await onUpdated();
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              {acc.enabled ? t(lang, 'acc.disable') : t(lang, 'acc.enable')}
+                            </button>
+                            <button
+                              type="button"
+                              class="button is-small mb-0"
+                              onClick={() => {
+                                setEditingAccId((cur) => (cur === acc.id ? null : acc.id));
+                                setEditAccAccess('');
+                                setEditAccRefresh('');
+                              }}
+                            >
+                              {t(lang, 'common.edit')}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              class="button is-small is-danger is-light mb-0"
+                              onClick={async () => {
+                                if (!confirm(t(lang, 'acc.delete_confirm', { name: acc.label }))) return;
+                                setBusy(true);
+                                try {
+                                  await accountsApi.delete(acc.id);
+                                  await onUpdated();
+                                  setMsg(t(lang, 'acc.deleted'));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              {t(lang, 'common.delete')}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div class="is-size-7 has-text-grey is-tabular mb-1">
+                          {t(lang, 'acc.expires')}:{' '}
+                          <span class={isExpired ? 'has-text-warning' : ''}>{expStr}</span>
+                          {acc.last_synced_at && (
+                            <>
+                              {' '}
+                              · {t(lang, 'acc.last_sync')}: {new Date(acc.last_synced_at).toLocaleString()}
+                            </>
+                          )}
+                        </div>
+                        {acc.last_error && (
+                          <div class="is-size-7 has-text-danger mb-1">{acc.last_error}</div>
+                        )}
+
+                        {acc.cars.length > 0 && (
+                          <div class="tags mb-0 mt-1">
+                            {acc.cars.map((c) => (
+                              <span
+                                key={c.car_id}
+                                class={`tag is-light ${c.active ? 'is-info' : ''}`}
+                                title={c.vin || undefined}
+                              >
+                                {c.car_name || c.vin || `#${c.car_id}`}
+                                {c.manual_override ? ` (${t(lang, 'acc.pinned')})` : c.active ? ` ✓` : ''}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {editingAccId === acc.id && (
+                          <form class="mt-2 pt-2" style={{ borderTop: '1px solid var(--tm-border)' }} onSubmit={(e) => submitEditAccountTokens(e, acc.id)}>
+                            <div class="field mb-2">
+                              <input
+                                type="password"
+                                class="input is-small is-tabular"
+                                placeholder={t(lang, 'auth.paste_access')}
+                                value={editAccAccess}
+                                onInput={(e) => setEditAccAccess((e.target as HTMLInputElement).value)}
+                              />
+                            </div>
+                            <div class="field has-addons mb-0">
+                              <div class="control is-expanded">
+                                <input
+                                  type="password"
+                                  required
+                                  class="input is-small is-tabular"
+                                  placeholder={t(lang, 'auth.paste_refresh')}
+                                  value={editAccRefresh}
+                                  onInput={(e) => setEditAccRefresh((e.target as HTMLInputElement).value)}
+                                />
+                              </div>
+                              <div class="control">
+                                <button type="submit" disabled={busy} class="button is-small is-link">
+                                  {t(lang, 'common.save')}
+                                </button>
+                              </div>
+                            </div>
+                          </form>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
-                <div class="buttons">
-                  <button type="submit" disabled={busy} class="button is-small is-link">
-                    {t(lang, 'auth.save_btn')}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy || !bootstrap.token_status.has_tokens}
-                    class="button is-small"
-                    onClick={async () => {
-                      setBusy(true);
-                      try {
-                        await api.refreshTokens();
-                        await onUpdated();
-                        setMsg(lang === 'zh' ? '已刷新访问令牌。' : 'Access token refreshed.');
-                      } catch (e: any) {
-                        setMsg(e?.message || String(e));
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
-                  >
-                    {t(lang, 'auth.refresh_now')}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy || !bootstrap.token_status.has_tokens}
-                    class="button is-small is-danger is-light"
-                    onClick={async () => {
-                      if (!confirm(t(lang, 'auth.sign_out_confirm'))) return;
-                      setBusy(true);
-                      try {
-                        await api.clearTokens();
-                        await onUpdated();
-                        setMsg(lang === 'zh' ? '已清除存储的令牌。' : 'Tokens cleared.');
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
-                  >
-                    {t(lang, 'auth.sign_out')}
-                  </button>
+              )}
+
+              {accounts.length > 1 && bootstrap.cars.length > 0 && (
+                <div class="mt-4 pt-3" style={{ borderTop: '1px solid var(--tm-border)' }}>
+                  <h3 class="title is-6 mb-2">{t(lang, 'acc.car_routing_title')}</h3>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                    {bootstrap.cars.map((c) => {
+                      const overrideLink = accounts
+                        .flatMap((a) => a.cars.map((l) => ({ acc: a, link: l })))
+                        .find((x) => x.link.car_id === c.car.id && x.link.manual_override);
+                      return (
+                        <div key={c.car.id} class="is-flex is-justify-content-space-between is-align-items-center is-size-7">
+                          <span>
+                            <strong>{c.car.name || c.car.vin}</strong>{' '}
+                            <span class="has-text-grey">({c.car.vin.slice(-6)})</span>
+                          </span>
+                          <div class="select is-small">
+                            <select
+                              value={overrideLink ? String(overrideLink.acc.id) : ''}
+                              onChange={async (e) => {
+                                const raw = (e.target as HTMLSelectElement).value;
+                                setBusy(true);
+                                try {
+                                  await accountsApi.assignCarAccount(c.car.id, raw ? Number(raw) : null);
+                                  await onUpdated();
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              <option value="">{t(lang, 'acc.route_auto')}</option>
+                              {accounts.map((a) => (
+                                <option key={a.id} value={String(a.id)}>
+                                  {a.label} ({a.region === 'cn' ? 'CN' : 'Global'})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </form>
+              )}
             </div>
           </div>
 
-          <div class="column is-6">
+          <div class="column is-5">
             <div class="box">
               <h2 class="title is-5 mb-2">{t(lang, 'auth.import_title')}</h2>
               {!imp ? (

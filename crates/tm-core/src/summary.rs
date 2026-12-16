@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::types::{VehicleDataSnapshot, VehiclePhase, VehicleState};
+use crate::types::{VehicleDataSnapshot, VehicleState};
 
 /// Complete vehicle telemetry & state snapshot broadcast to MQTT and `/ws/live`.
 /// Field names match upstream `TeslaMate.Mqtt.PubSub.VehicleSubscriber` `@simple_values`.
@@ -90,16 +90,7 @@ pub struct VehicleSummary {
 
 impl VehicleSummary {
     pub fn apply_state(&mut self, st: &VehicleState, now_unix_ms: i64) {
-        self.state = match st.phase {
-            VehiclePhase::Start | VehiclePhase::Online => "online",
-            VehiclePhase::Driving => "driving",
-            VehiclePhase::Charging => "charging",
-            VehiclePhase::Updating => "updating",
-            VehiclePhase::Suspended => "suspended",
-            VehiclePhase::Asleep => "asleep",
-            VehiclePhase::Offline => "offline",
-        }
-        .to_owned();
+        self.state = st.phase.as_summary_str().to_owned();
         self.healthy = st.healthy;
         self.since_unix_ms = now_unix_ms;
     }

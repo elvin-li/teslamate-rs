@@ -1,4 +1,3 @@
--- Port of the "Drive" panel SQL aligned with upstream PR #5881 (drives.sql).
 SELECT *
 FROM (
   WITH data AS (
@@ -17,6 +16,7 @@ FROM (
       TO_CHAR((duration_min * INTERVAL '1 minute'), 'HH24:MI') AS duration_str,
       drives.id AS drive_id,
       start_date,
+      end_date,
       COALESCE(start_geofence.name, CONCAT_WS(', ', COALESCE(start_address.name, nullif(CONCAT_WS(' ', start_address.road, start_address.house_number), '')), COALESCE(start_address.city, start_address.neighbourhood))) AS start_address,
       COALESCE(end_geofence.name, CONCAT_WS(', ', COALESCE(end_address.name, nullif(CONCAT_WS(' ', end_address.road, end_address.house_number), '')), COALESCE(end_address.city, end_address.neighbourhood))) AS end_address,
       duration_min,
@@ -49,13 +49,15 @@ FROM (
   ),
   reduced_range_info AS (
     SELECT
-      drive_id,
-      CASE
-        WHEN sum(CASE WHEN battery_level - usable_battery_level > 0 THEN 1 ELSE 0 END)::numeric / count(*) > 0.25 THEN true
-        ELSE false
-      END AS reduced_range
+      p.drive_id,
+      (sum(CASE WHEN p.battery_level - p.usable_battery_level > 0 THEN 1 ELSE 0 END) * 4 > count(*)) AS reduced_range
     FROM public.positions p
-    WHERE date BETWEEN $2 AND $3 AND car_id = $1 AND p.ideal_battery_range_km IS NOT NULL
+    JOIN data d ON p.drive_id = d.drive_id
+    WHERE $14::boolean
+      AND p.car_id = $1
+      AND p.date >= (SELECT min(start_date) - INTERVAL '1 hour' FROM data)
+      AND p.date <= (SELECT COALESCE(max(end_date), NOW() AT TIME ZONE 'UTC') + INTERVAL '1 hour' FROM data)
+      AND p.ideal_battery_range_km IS NOT NULL
     GROUP BY p.drive_id
   )
   SELECT

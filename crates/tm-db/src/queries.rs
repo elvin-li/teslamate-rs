@@ -178,12 +178,21 @@ pub async fn list_cars_with_settings(pool: &PgPool) -> Result<Vec<CarWithSetting
 }
 
 pub async fn upsert_car(pool: &PgPool, input: &CarUpsert) -> Result<CarWithSettings> {
+    upsert_car_discovered(pool, input, true).await
+}
+
+pub async fn upsert_car_discovered(
+    pool: &PgPool,
+    input: &CarUpsert,
+    allow_eid_update: bool,
+) -> Result<CarWithSettings> {
     let existing: Option<CarRow> = sqlx::query_as(
         "SELECT id, eid, vid, vin, name, model, efficiency, trim_badging,
                 marketing_name, exterior_color, spoiler_type, wheel_type,
                 display_priority, settings_id, inserted_at, updated_at
          FROM public.cars
          WHERE vin = $1 OR eid = $2 OR vid = $3
+         ORDER BY (vin = $1) DESC
          LIMIT 1",
     )
     .bind(&input.vin)
@@ -195,7 +204,7 @@ pub async fn upsert_car(pool: &PgPool, input: &CarUpsert) -> Result<CarWithSetti
     let car = if let Some(c) = existing {
         sqlx::query_as(
             "UPDATE public.cars
-             SET eid = $2,
+             SET eid = CASE WHEN $12 THEN $2 ELSE eid END,
                  vid = $3,
                  vin = $4,
                  name = COALESCE($5, name),
@@ -222,6 +231,7 @@ pub async fn upsert_car(pool: &PgPool, input: &CarUpsert) -> Result<CarWithSetti
         .bind(&input.exterior_color)
         .bind(&input.spoiler_type)
         .bind(&input.wheel_type)
+        .bind(allow_eid_update)
         .fetch_one(pool)
         .await?
     } else {
@@ -1595,6 +1605,78 @@ pub async fn finish_import_run(
     .fetch_one(pool)
     .await?;
     Ok(row)
+}
+
+/// Returns open (`end_date IS NULL`) drives for `car_id` with position count and latest position time.
+pub async fn list_open_drives(
+    pool: &PgPool,
+    car_id: i16,
+) -> Result<Vec<(i32, NaiveDateTime, i64, Option<NaiveDateTime>)>> {
+    let rows: Vec<(i32, NaiveDateTime, i64, Option<NaiveDateTime>)> = sqlx::query_as(
+        "SELECT d.id,
+                d.start_date,
+                COALESCE(pos.cnt, 0) AS pos_count,
+                pos.last_date
+         FROM public.drives d
+         LEFT JOIN LATERAL (
+             SELECT count(*)::bigint AS cnt, max(p.date) AS last_date
+             FROM public.positions p
+             WHERE p.car_id = d.car_id
+               AND p.date >= d.start_date - INTERVAL '1 day'
+               AND p.drive_id = d.id
+         ) pos ON true
+         WHERE d.car_id = $1
+           AND d.end_date IS NULL
+         ORDER BY d.id ASC",
+    )
+    .bind(car_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Returns open (`end_date IS NULL`) charging processes for `car_id` with sample count and latest sample time.
+pub async fn list_open_charging_processes(
+    pool: &PgPool,
+    car_id: i16,
+) -> Result<Vec<(i32, NaiveDateTime, i64, Option<NaiveDateTime>)>> {
+    let rows: Vec<(i32, NaiveDateTime, i64, Option<NaiveDateTime>)> = sqlx::query_as(
+        "SELECT cp.id,
+                cp.start_date,
+                count(c.id)::bigint AS sample_count,
+                max(c.date) AS last_date
+         FROM public.charging_processes cp
+         LEFT JOIN public.charges c ON c.charging_process_id = cp.id
+         WHERE cp.car_id = $1
+           AND cp.end_date IS NULL
+         GROUP BY cp.id, cp.start_date
+         ORDER BY cp.id ASC",
+    )
+    .bind(car_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Returns open drives (`end_date IS NULL`) for `car_id` that have either 0 positions
+/// or whose newest position is older than 15 minutes (orphaned across restarts).
+pub async fn list_stale_open_drive_ids(pool: &PgPool, car_id: i16) -> Result<Vec<i32>> {
+    let rows: Vec<(i32,)> = sqlx::query_as(
+        "SELECT d.id
+         FROM public.drives d
+         WHERE d.car_id = $1
+           AND d.end_date IS NULL
+           AND (
+             NOT EXISTS (SELECT 1 FROM public.positions p WHERE p.drive_id = d.id)
+             OR (SELECT MAX(p.date) FROM public.positions p WHERE p.drive_id = d.id)
+                < (NOW() AT TIME ZONE 'UTC') - INTERVAL '15 minutes'
+           )
+         ORDER BY d.id ASC",
+    )
+    .bind(car_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
 #[cfg(test)]

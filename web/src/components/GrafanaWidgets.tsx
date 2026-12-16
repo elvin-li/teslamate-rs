@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import L from 'leaflet';
 import type { OverviewStateSpan, TimeRangeQuery, VehicleSummary } from '../lib/api';
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../lib/coords';
@@ -24,24 +24,6 @@ export function TmLogoSvg({ height = 16 }: { height?: number }) {
   );
 }
 
-function StatusIcon({
-  title,
-  colorClass,
-  path,
-}: {
-  title: string;
-  colorClass?: string;
-  path: string;
-}) {
-  return (
-    <span class={`icon has-tooltip-top ${colorClass || ''}`} data-tooltip={title} title={title}>
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-label={title}>
-        <path d={path} />
-      </svg>
-    </span>
-  );
-}
-
 export function CarStatusIcons({ car, lang = 'en' }: { car: VehicleSummary; lang?: Lang }) {
   return (
     <div class="icons is-flex is-align-items-center" style={{ gap: '0.32rem', flexWrap: 'wrap' }}>
@@ -50,7 +32,7 @@ export function CarStatusIcons({ car, lang = 'en' }: { car: VehicleSummary; lang
           title={car.is_preconditioning ? t(lang, 'icon.preconditioning') : t(lang, 'icon.climate')}
           tone="info"
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
             <path d="M12 2v20M5.2 6l13.6 12M18.8 6L5.2 18" />
           </svg>
         </StatusPill>
@@ -58,7 +40,7 @@ export function CarStatusIcons({ car, lang = 'en' }: { car: VehicleSummary; lang
       {car.sentry_mode && (
         <StatusPill title={t(lang, 'icon.sentry')} tone="danger">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-            <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="2" />
+            <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" />
             <circle cx="12" cy="12" r="4" fill="#ef4444" />
             <circle cx="13.2" cy="10.8" r="1.2" fill="#ffffff" />
           </svg>
@@ -69,21 +51,21 @@ export function CarStatusIcons({ car, lang = 'en' }: { car: VehicleSummary; lang
           title={car.charge_port_door_open ? t(lang, 'icon.plugged_open') : t(lang, 'icon.plugged')}
           tone="success"
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M9 3v4m6-4v4M7 7h10v3.5a5 5 0 0 1-10 0V7Zm5 8.5V21" />
           </svg>
         </StatusPill>
       )}
       {car.doors_open && (
         <StatusPill title={t(lang, 'icon.doors_open')} tone="warning">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M6 20V5a2 2 0 0 1 2-2h6l4 4v13H6Zm10-7h.01" />
           </svg>
         </StatusPill>
       )}
       {car.windows_open && (
         <StatusPill title={t(lang, 'icon.windows_open')} tone="warning">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <rect x="4" y="4" width="16" height="16" rx="2" />
             <path d="M4 12h16M12 4v8" />
           </svg>
@@ -94,7 +76,7 @@ export function CarStatusIcons({ car, lang = 'en' }: { car: VehicleSummary; lang
           title={car.trunk_open ? t(lang, 'icon.trunk_open') : t(lang, 'icon.frunk_open')}
           tone="warning"
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M4 15h16l-2-5H6l-2 5Zm0 0v3m16-3v3M8 10V6l6-2" />
           </svg>
         </StatusPill>
@@ -104,7 +86,7 @@ export function CarStatusIcons({ car, lang = 'en' }: { car: VehicleSummary; lang
           title={car.locked ? t(lang, 'icon.locked') : t(lang, 'icon.unlocked')}
           tone={car.locked ? 'neutral' : 'warning'}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             {car.locked ? (
               <path d="M7 11V7a5 5 0 0 1 10 0v4M5 11h14v9H5v-9Z" />
             ) : (
@@ -118,14 +100,14 @@ export function CarStatusIcons({ car, lang = 'en' }: { car: VehicleSummary; lang
           title={`${t(lang, 'icon.update')}${car.update_version ? `: ${car.update_version}` : ''}`}
           tone="success"
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 4v10m0 0-4-4m4 4 4-4M5 18h14" />
           </svg>
         </StatusPill>
       )}
       {!car.healthy && (
         <StatusPill title={t(lang, 'icon.unhealthy')} tone="danger">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 9v4m0 4h.01M10.3 3.9 2.2 18a2 2 0 0 0 1.7 3h16.2a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
           </svg>
         </StatusPill>
@@ -159,13 +141,13 @@ export function StatPanel({
 }
 
 const STATE_COLORS: Record<string, string> = {
-  online: '#73bf69',
-  asleep: '#3274d9',
-  suspended: '#fade2a',
-  offline: '#8e8e9e',
-  driving: '#ff9830',
-  charging: '#f2495c',
-  updating: '#b877d9',
+  online: '#38bdf8',
+  asleep: '#64748b',
+  suspended: '#eab308',
+  offline: '#94a3b8',
+  driving: '#3b82f6',
+  charging: '#10b981',
+  updating: '#818cf8',
 };
 
 export function StateTimelinePanel({
@@ -189,7 +171,7 @@ export function StateTimelinePanel({
     const draw = () => {
       const parent = canvas.parentElement;
       const cssW = Math.max(240, parent?.clientWidth || canvas.clientWidth || 600);
-      const cssH = 26;
+      const cssH = 22;
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       canvas.width = Math.floor(cssW * dpr);
       canvas.height = Math.floor(cssH * dpr);
@@ -208,7 +190,7 @@ export function StateTimelinePanel({
         const x0 = ((s.start_ms - minMs) / total) * cssW;
         const x1 = ((s.end_ms - minMs) / total) * cssW;
         const w = Math.max(1.2, x1 - x0);
-        ctx.fillStyle = STATE_COLORS[s.state] || '#5794f2';
+        ctx.fillStyle = (s as any).color || STATE_COLORS[s.state] || '#5794f2';
         ctx.fillRect(x0, 0, w, cssH);
       }
     };
@@ -219,6 +201,20 @@ export function StateTimelinePanel({
     return () => ro.disconnect();
   }, [spans]);
 
+  const { minMs, maxMs, legendKeys } = useMemo(() => {
+    if (!spans.length) {
+      return { minMs: 0, maxMs: 1, legendKeys: Object.keys(STATE_COLORS) };
+    }
+    const min = spans[0].start_ms;
+    const max = Math.max(...spans.map((s) => s.end_ms), min + 1);
+    const presentStates = Array.from(new Set(spans.map((s) => s.state)));
+    return {
+      minMs: min,
+      maxMs: max,
+      legendKeys: presentStates.length ? presentStates : Object.keys(STATE_COLORS),
+    };
+  }, [spans]);
+
   if (!spans.length) {
     return (
       <div class="gf-panel" style={{ height: '100%' }}>
@@ -227,11 +223,6 @@ export function StateTimelinePanel({
       </div>
     );
   }
-
-  const minMs = spans[0].start_ms;
-  const maxMs = Math.max(...spans.map((s) => s.end_ms), minMs + 1);
-  const presentStates = Array.from(new Set(spans.map((s) => s.state)));
-  const legendKeys = presentStates.length ? presentStates : Object.keys(STATE_COLORS);
 
   function onMouseMove(e: MouseEvent) {
     const canvas = canvasRef.current;
@@ -266,7 +257,7 @@ export function StateTimelinePanel({
         </div>
       )}
       <div style={{ width: '100%' }}>
-        <div class="gf-state-ribbon" style={{ position: 'relative' }}>
+        <div class="gf-state-ribbon" style={{ position: 'relative', borderRadius: '4px', overflow: 'hidden' }}>
           <canvas
             ref={canvasRef}
             onMouseMove={onMouseMove}
@@ -281,15 +272,35 @@ export function StateTimelinePanel({
         </div>
       </div>
       <div class="is-flex is-flex-wrap-wrap mt-1 is-size-7" style={{ gap: '0.65rem' }}>
-        {legendKeys.map((k) => (
-          <span key={k} class="is-inline-flex is-align-items-center" style={{ gap: '0.3rem' }}>
-            <span style={{ width: '9px', height: '9px', background: STATE_COLORS[k] || '#5794f2', borderRadius: '2px', display: 'inline-block' }} />
-            <span>{translateVehicleState(lang, k).label}</span>
-          </span>
-        ))}
+        {legendKeys.map((k) => {
+          const hitColor = (spans.find((sp) => sp.state === k) as any)?.color;
+          return (
+            <span key={k} class="is-inline-flex is-align-items-center" style={{ gap: '0.3rem' }}>
+              <span style={{ width: '9px', height: '9px', background: hitColor || STATE_COLORS[k] || '#5794f2', borderRadius: '2px', display: 'inline-block' }} />
+              <span>{translateVehicleState(lang, k).label}</span>
+            </span>
+          );
+        })}
       </div>
     </div>
   );
+}
+
+function toLocalDatetimeInputValue(raw: string | undefined, endOfDay: boolean): string {
+  if (!raw) return '';
+  const s = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) return s;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return `${s}T${endOfDay ? '23:59' : '00:00'}`;
+  const d = /^\d{10,13}$/.test(s)
+    ? new Date(s.length <= 10 ? Number(s) * 1000 : Number(s))
+    : new Date(s);
+  if (Number.isNaN(d.getTime())) return s.slice(0, 16);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}T${hh}:${mi}`;
 }
 
 export function TimeRangeBar({
@@ -309,18 +320,25 @@ export function TimeRangeBar({
     { key: '7d', label: t(lang, 'range.7d') },
     { key: '30d', label: t(lang, 'range.30d') },
     { key: '90d', label: t(lang, 'range.90d') },
+    { key: '6M', label: t(lang, 'range.6M') },
     { key: '1y', label: t(lang, 'range.1y') },
     { key: 'all', label: t(lang, 'range.all') },
   ];
-  const [fromIn, setFromIn] = useState(value.from || '');
-  const [toIn, setToIn] = useState(value.to || '');
+  const [fromIn, setFromIn] = useState(() => toLocalDatetimeInputValue(value.from, false));
+  const [toIn, setToIn] = useState(() => toLocalDatetimeInputValue(value.to, true));
 
   useEffect(() => {
-    setFromIn(value.from || '');
-    setToIn(value.to || '');
+    setFromIn(toLocalDatetimeInputValue(value.from, false));
+    setToIn(toLocalDatetimeInputValue(value.to, true));
   }, [value.from, value.to]);
 
   const activeKey = value.range || defaultRangeKey || '30d';
+  const applyCustom = () => {
+    if (fromIn || toIn) {
+      onChange({ from: fromIn || undefined, to: toIn || undefined, nonce: Date.now() });
+    }
+  };
+  const hasCustom = Boolean(fromIn || toIn || value.from || value.to);
 
   return (
     <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.45rem' }}>
@@ -335,7 +353,7 @@ export function TimeRangeBar({
               onClick={() => {
                 setFromIn('');
                 setToIn('');
-                onChange({ range: p.key });
+                onChange({ range: p.key, nonce: Date.now() });
               }}
             >
               {p.label}
@@ -343,23 +361,33 @@ export function TimeRangeBar({
           );
         })}
       </div>
-      <div class="field has-addons mb-0">
+      <div class="field has-addons mb-0 tm-range-custom">
         <div class="control">
           <input
-            type="date"
-            class="input is-small"
+            type="datetime-local"
+            step={60}
+            class="input is-small tm-range-dt"
+            aria-label={lang === 'zh' ? '开始时间' : 'Start time'}
             value={fromIn}
             onInput={(e) => setFromIn((e.target as HTMLInputElement).value)}
             onChange={(e) => setFromIn((e.target as HTMLInputElement).value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') applyCustom();
+            }}
           />
         </div>
         <div class="control">
           <input
-            type="date"
-            class="input is-small"
+            type="datetime-local"
+            step={60}
+            class="input is-small tm-range-dt"
+            aria-label={lang === 'zh' ? '结束时间' : 'End time'}
             value={toIn}
             onInput={(e) => setToIn((e.target as HTMLInputElement).value)}
             onChange={(e) => setToIn((e.target as HTMLInputElement).value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') applyCustom();
+            }}
           />
         </div>
         <div class="control">
@@ -367,15 +395,27 @@ export function TimeRangeBar({
             type="button"
             disabled={!fromIn && !toIn}
             class="button is-small"
-            onClick={() => {
-              if (fromIn || toIn) {
-                onChange({ from: fromIn || undefined, to: toIn || undefined });
-              }
-            }}
+            onClick={applyCustom}
           >
             {t(lang, 'common.apply')}
           </button>
         </div>
+        {hasCustom && (
+          <div class="control">
+            <button
+              type="button"
+              class="button is-small"
+              title={lang === 'zh' ? '重置时间范围' : 'Reset range'}
+              onClick={() => {
+                setFromIn('');
+                setToIn('');
+                onChange({ range: defaultRangeKey || '30d', nonce: Date.now() });
+              }}
+            >
+              ×
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -426,6 +466,8 @@ export function OsmMap({
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
   const cursorMarkerRef = useRef<L.CircleMarker | null>(null);
   const canvasRendererRef = useRef<L.Canvas | null>(null);
+  const lastZoomPropRef = useRef(zoom);
+  const hasPositionedRef = useRef(false);
   const [gcj02, setGcj02] = useState(
     () =>
       initialGcj02 ||
@@ -597,28 +639,42 @@ export function OsmMap({
           weight: 2,
         }).addTo(lg);
       }
+      const targetZoom =
+        hasPositionedRef.current && lastZoomPropRef.current === zoom ? map.getZoom() : zoom;
       if (boundsPts.length === 0) {
-        map.setView(pt, zoom, { animate: false });
+        map.setView(pt, targetZoom, { animate: false });
+        hasPositionedRef.current = true;
+        lastZoomPropRef.current = zoom;
       }
     }
 
     if (boundsPts.length >= 2) {
       map.fitBounds(L.latLngBounds(boundsPts), { padding: [20, 20], maxZoom: 15, animate: false });
+      hasPositionedRef.current = true;
+      lastZoomPropRef.current = zoom;
     } else if (boundsPts.length === 1) {
-      map.setView(boundsPts[0], zoom, { animate: false });
+      const targetZoom =
+        hasPositionedRef.current && lastZoomPropRef.current === zoom ? map.getZoom() : zoom;
+      map.setView(boundsPts[0], targetZoom, { animate: false });
+      hasPositionedRef.current = true;
+      lastZoomPropRef.current = zoom;
     }
 
     const t = window.setTimeout(() => {
       if (mapRef.current === map) {
         try {
           map.invalidateSize({ animate: false });
+          const deferredZoom =
+            hasPositionedRef.current && lastZoomPropRef.current === zoom ? map.getZoom() : zoom;
           if (boundsPts.length >= 2) {
             map.fitBounds(L.latLngBounds(boundsPts), { padding: [20, 20], maxZoom: 15, animate: false });
           } else if (boundsPts.length === 1) {
-            map.setView(boundsPts[0], zoom, { animate: false });
+            map.setView(boundsPts[0], deferredZoom, { animate: false });
           } else if (center) {
-            map.setView(toMapCoord(center[0], center[1]), zoom, { animate: false });
+            map.setView(toMapCoord(center[0], center[1]), deferredZoom, { animate: false });
           }
+          hasPositionedRef.current = true;
+          lastZoomPropRef.current = zoom;
         } catch {
           // ignore
         }

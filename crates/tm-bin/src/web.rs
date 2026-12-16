@@ -12,30 +12,22 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
 use futures_util::stream;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde::{Deserialize, Serialize};
 use tm_core::CarSettings;
-use tm_crypto_api::oauth::{jwt_expiry_unix, refresh_access_token};
-use tm_db::analytics::{
-    DrivesFilter, get_battery_health_v2, get_charge_telemetry, get_charges_summary,
-    get_day_timeline, get_drive_speed_bands, get_drive_telemetry, get_efficiency_by_temp,
-    get_footprint, get_frequent_places, get_monthly_report, list_charges, list_drives,
-    list_vampire_drain, update_charge_cost,
+use tm_crypto_api::oauth::{jwt_expiry_unix, token_region};
+use tm_db::accounts::{
+    create_account, delete_account, get_account, list_accounts, list_car_account_bindings,
+    set_car_account_override, update_account,
 };
-use tm_db::dashboards::{
-    BatteryHealthDashboard, ChargingStatsDashboard, DatabaseInfoDashboard, DriveStatsDashboard,
-    EfficiencyDashboard, LocationsDashboard, MileagePoint, OverviewDashboard, OverviewPoint,
-    ProjectedRangePoint, StatesDashboard, StatisticsRow, TemperaturesDashboard, TimelineEventRow,
-    TripDashboard, UpdatesDashboard, VisitedDashboard, get_battery_health_dashboard,
-    get_charge_level_dashboard, get_charging_stats_dashboard, get_database_info_dashboard,
-    get_drive_stats_dashboard, get_efficiency_dashboard, get_locations_dashboard,
-    get_mileage_dashboard, get_overview_dashboard, get_projected_range_dashboard,
-    get_states_dashboard, get_statistics_dashboard, get_temperatures_dashboard,
-    get_timeline_table_dashboard, get_trip_dashboard, get_updates_dashboard,
-    get_visited_dashboard, list_incomplete_records,
+use tm_db::analytics::{
+    DrivesFilter, get_battery_health_v2, get_charge_telemetry, get_drive_speed_bands,
+    get_drive_telemetry, get_footprint, get_frequent_places, get_monthly_report, list_charges,
+    list_drives, list_drives_picker, list_incomplete_records, summarize_charge_rows,
+    update_charge_cost,
 };
 use tm_db::maintenance::{
     MaintenanceReport, MergeCarsResult, MergeChargesResult, MergeDrivesResult, delete_charges,
@@ -44,10 +36,10 @@ use tm_db::maintenance::{
 };
 use tm_db::queries::{
     CarSettingsPatch, GeofenceInput, SettingsPatch, create_geofence, create_or_resume_import_run,
-    delete_geofence, delete_tokens, finish_import_run, get_global_settings, get_latest_import_run,
-    get_tokens, list_cars_with_settings, list_completed_import_files, list_geofences,
+    delete_geofence, finish_import_run, get_global_settings, get_latest_import_run, get_tokens,
+    list_cars_with_settings, list_completed_import_files, list_geofences,
     mark_import_file_checkpoint, record_import_rejection, update_car_settings, update_geofence,
-    update_global_settings, upsert_tokens,
+    update_global_settings,
 };
 use tm_db::{NewPosition, PositionBatcher};
 use tm_io::{list_importable_csv_files, parse_teslafi_csv_reader};
@@ -77,15 +69,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/cars/{id}/resume", post(car_resume))
         .route("/api/cars/{id}/settings", patch(patch_car_settings))
         .route("/api/drives", get(drives_list))
+        .route("/api/drives/picker", get(drives_picker))
         .route("/api/drives/{id}", get(drive_detail))
         .route("/api/drives/{id}/speed-bands", get(drive_speed_bands))
         .route("/api/charges", get(charges_list))
         .route("/api/charges/{id}/curve", get(charge_curve))
         .route("/api/charges/{id}", patch(patch_charge_cost))
         .route("/api/battery-health", get(battery_health))
-        .route("/api/efficiency", get(efficiency))
-        .route("/api/vampire-drain", get(vampire_drain))
-        .route("/api/timeline", get(day_timeline))
         .route("/api/report", get(monthly_report))
         .route("/api/footprint", get(monthly_footprint))
         .route("/api/places", get(frequent_places))
@@ -104,29 +94,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/maintenance/repair-orphan-charges", post(maintenance_repair_orphan_charges))
         .route("/api/maintenance/merge-cars", post(maintenance_merge_cars))
         .route("/api/incomplete", get(incomplete_records))
-        .route("/api/dashboards/overview", get(dash_overview))
-        .route("/api/dashboards/drive-stats", get(dash_drive_stats))
-        .route("/api/dashboards/charging-stats", get(dash_charging_stats))
-        .route("/api/dashboards/efficiency", get(dash_efficiency))
-        .route("/api/dashboards/battery-health", get(dash_battery_health))
-        .route("/api/dashboards/trip", get(dash_trip))
-        .route("/api/dashboards/charge-level", get(dash_charge_level))
-        .route("/api/dashboards/mileage", get(dash_mileage))
-        .route("/api/dashboards/projected-range", get(dash_projected_range))
-        .route("/api/dashboards/states", get(dash_states))
-        .route("/api/dashboards/statistics", get(dash_statistics))
-        .route("/api/dashboards/temperatures", get(dash_temperatures))
-        .route("/api/dashboards/timeline", get(dash_timeline_table))
-        .route("/api/dashboards/locations", get(dash_locations))
-        .route("/api/dashboards/visited", get(dash_visited))
-        .route("/api/dashboards/updates", get(dash_updates))
-        .route("/api/dashboards/database-info", get(dash_database_info))
         .route("/api/geofences", post(post_geofence))
-        .route("/api/geofences/{id}", put(put_geofence))
-        .route("/api/geofences/{id}", delete(del_geofence))
+        .route("/api/geofences/{id}", put(put_geofence).delete(del_geofence))
         .route("/api/settings", patch(patch_settings))
-        .route("/api/tokens", post(post_tokens).delete(del_tokens))
-        .route("/api/tokens/refresh", post(post_refresh_tokens))
+        .route("/api/accounts", get(accounts_list).post(accounts_create))
+        .route("/api/accounts/{id}", patch(accounts_update).delete(accounts_delete))
+        .route("/api/accounts/{id}/refresh", post(accounts_refresh))
+        .route("/api/accounts/{id}/sync", post(accounts_sync))
+        .route("/api/cars/{id}/account", put(put_car_account))
         .route("/api/grafana/dashboards", get(grafana_dashboards_list))
         .route(
             "/api/grafana/dashboards/{uid}",
@@ -187,6 +162,86 @@ async fn build_token_status(state: &AppState) -> TokenStatusResp {
     }
 }
 
+#[derive(Serialize)]
+struct AccountCarLink {
+    car_id: i16,
+    car_name: Option<String>,
+    vin: Option<String>,
+    remote_eid: i64,
+    manual_override: bool,
+    active: bool,
+    last_seen_at: String,
+}
+
+#[derive(Serialize)]
+struct AccountSummary {
+    id: i32,
+    label: String,
+    region: String,
+    enabled: bool,
+    is_primary: bool,
+    has_tokens: bool,
+    access_expires_unix: Option<i64>,
+    last_synced_at: Option<String>,
+    last_error: Option<String>,
+    updated_at: String,
+    cars: Vec<AccountCarLink>,
+}
+
+async fn build_account_summaries(state: &AppState) -> Vec<AccountSummary> {
+    let accounts = list_accounts(&state.pool).await.unwrap_or_default();
+    let bindings = list_car_account_bindings(&state.pool).await.unwrap_or_default();
+    let cars = list_cars_with_settings(&state.pool).await.unwrap_or_default();
+    let active_map = state.car_bindings.read().await.clone();
+
+    let car_info: HashMap<i16, (Option<String>, Option<String>)> = cars
+        .into_iter()
+        .map(|c| (c.car.id, (c.car.name, Some(c.car.vin))))
+        .collect();
+
+    let mut out = Vec::with_capacity(accounts.len());
+    for acc in accounts {
+        let dec = state.decrypt_account_tokens(acc.id).await;
+        let cars_for_acc = bindings
+            .iter()
+            .filter(|b| b.account_id == acc.id)
+            .map(|b| {
+                let (car_name, vin) = car_info
+                    .get(&b.car_id)
+                    .cloned()
+                    .unwrap_or((None, None));
+                AccountCarLink {
+                    car_id: b.car_id,
+                    car_name,
+                    vin,
+                    remote_eid: b.remote_eid,
+                    manual_override: b.manual_override,
+                    active: active_map
+                        .get(&b.car_id)
+                        .is_some_and(|ab| ab.account_id == acc.id),
+                    last_seen_at: format!("{}Z", b.last_seen_at.format("%Y-%m-%dT%H:%M:%S")),
+                }
+            })
+            .collect();
+        out.push(AccountSummary {
+            id: acc.id,
+            label: acc.label,
+            region: acc.region,
+            enabled: acc.enabled,
+            is_primary: acc.is_primary,
+            has_tokens: acc.refresh.is_some(),
+            access_expires_unix: dec.and_then(|p| p.exp_unix),
+            last_synced_at: acc
+                .last_synced_at
+                .map(|t| format!("{}Z", t.format("%Y-%m-%dT%H:%M:%S"))),
+            last_error: acc.last_error,
+            updated_at: acc.updated_at.to_string(),
+            cars: cars_for_acc,
+        });
+    }
+    out
+}
+
 async fn bootstrap(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
     let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
     let cars = list_cars_with_settings(&state.pool).await.map_err(db_err)?;
@@ -197,6 +252,7 @@ async fn bootstrap(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Val
         .map(|(k, v)| (k.to_string(), v))
         .collect();
     let token_status = build_token_status(&state).await;
+    let accounts = build_account_summaries(&state).await;
 
     Ok(Json(serde_json::json!({
         "settings": settings,
@@ -204,6 +260,7 @@ async fn bootstrap(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Val
         "geofences": geofences,
         "summaries": summaries,
         "token_status": token_status,
+        "accounts": accounts,
     })))
 }
 
@@ -259,6 +316,9 @@ async fn patch_car_settings(
             }))
             .await;
     }
+    if patch.enabled.is_some() {
+        state.reconcile_vehicles(false).await;
+    }
     Ok(Json(updated))
 }
 
@@ -270,10 +330,14 @@ struct DrivesQuery {
     range: Option<String>,
     geofence_id: Option<i32>,
     q: Option<String>,
+    include_reduced_range: Option<bool>,
 }
 
 fn parse_dt_bound(s: &str, default_end: bool) -> Option<NaiveDateTime> {
     let trimmed = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.naive_utc());
+    }
     if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
         return Some(dt);
     }
@@ -287,7 +351,7 @@ fn parse_range(from: Option<&str>, to: Option<&str>) -> (NaiveDateTime, NaiveDat
     let now = Utc::now().naive_utc();
     let start = from
         .and_then(|s| parse_dt_bound(s, false))
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2015, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap());
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2008, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap());
     let end = to
         .and_then(|s| parse_dt_bound(s, true))
         .unwrap_or(now);
@@ -306,16 +370,30 @@ fn parse_list_bounds(
         let now = Utc::now().naive_utc();
         let start = match r {
             "6h" => now - chrono::Duration::hours(6),
+            "12h" => now - chrono::Duration::hours(12),
             "24h" => now - chrono::Duration::hours(24),
             "7d" => now - chrono::Duration::days(7),
             "30d" => now - chrono::Duration::days(30),
             "90d" => now - chrono::Duration::days(90),
+            "6M" => now - chrono::Duration::days(180),
             "1y" => now - chrono::Duration::days(365),
-            _ => NaiveDate::from_ymd_opt(2015, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap(),
+            _ => NaiveDate::from_ymd_opt(2008, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap(),
         };
         return (start, now);
     }
     parse_range(None, None)
+}
+
+async fn drives_picker(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DrivesQuery>,
+) -> ApiRes<Vec<tm_db::analytics::DrivePickerRow>> {
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
+    let rows = list_drives_picker(&state.pool, q.car_id, from, to, settings.unit_of_length)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(rows))
 }
 
 async fn drives_list(
@@ -340,6 +418,7 @@ async fn drives_list(
             efficiency_mode: "slope-adjusted".to_owned(),
             sort_by: None,
             sort_dir: None,
+            include_reduced_range: q.include_reduced_range.unwrap_or(true),
         },
     )
     .await
@@ -371,9 +450,7 @@ async fn charges_list(
     let items = list_charges(&state.pool, q.car_id, from, to)
         .await
         .map_err(db_err)?;
-    let summary = get_charges_summary(&state.pool, q.car_id, from, to)
-        .await
-        .map_err(db_err)?;
+    let summary = summarize_charge_rows(&items);
     Ok(Json(serde_json::json!({ "items": items, "summary": summary })))
 }
 
@@ -416,31 +493,6 @@ async fn battery_health(
         .await
         .map_err(db_err)?;
     Ok(Json(report))
-}
-
-#[derive(Deserialize)]
-struct TimelineQuery {
-    car_id: i16,
-    date: Option<String>,
-    tz_offset: Option<i32>,
-}
-
-async fn day_timeline(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<TimelineQuery>,
-) -> ApiRes<tm_db::analytics::DayTimeline> {
-    let tz_offset = q.tz_offset.unwrap_or(0);
-    let date = q
-        .date
-        .as_deref()
-        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-        .unwrap_or_else(|| {
-            (Utc::now().naive_utc() + chrono::Duration::minutes(i64::from(tz_offset))).date()
-        });
-    let res = get_day_timeline(&state.pool, q.car_id, date, tz_offset)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
 }
 
 #[derive(Deserialize)]
@@ -516,6 +568,9 @@ async fn drive_speed_bands(
 struct PlacesQuery {
     car_id: i16,
     range: Option<String>,
+    month: Option<String>,
+    tz_offset: Option<i32>,
+    limit: Option<usize>,
 }
 
 async fn frequent_places(
@@ -523,12 +578,21 @@ async fn frequent_places(
     Query(q): Query<PlacesQuery>,
 ) -> ApiRes<Vec<tm_db::analytics::FrequentPlace>> {
     let now = Utc::now().naive_utc();
-    let since = match q.range.as_deref() {
-        Some("30d") => Some(now - chrono::Duration::days(30)),
-        Some("1y") => Some(now - chrono::Duration::days(365)),
-        _ => None,
+    let since = if q.month.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+        let (_, from_utc, _) = resolve_month_bounds(q.month.as_deref(), q.tz_offset.unwrap_or(0));
+        Some(from_utc)
+    } else {
+        match q.range.as_deref() {
+            Some("7d") => Some(now - chrono::Duration::days(7)),
+            Some("30d") => Some(now - chrono::Duration::days(30)),
+            Some("90d") => Some(now - chrono::Duration::days(90)),
+            Some("6M") => Some(now - chrono::Duration::days(180)),
+            Some("1y") => Some(now - chrono::Duration::days(365)),
+            _ => None,
+        }
     };
-    let rows = get_frequent_places(&state.pool, q.car_id, since, 25)
+    let lim = q.limit.unwrap_or(25).clamp(1, 200) as i64;
+    let rows = get_frequent_places(&state.pool, q.car_id, since, lim)
         .await
         .map_err(db_err)?;
     Ok(Json(rows))
@@ -1052,42 +1116,8 @@ async fn maintenance_merge_cars(
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     state.grafana.cache.clear().await;
+    state.reconcile_vehicles(false).await;
     Ok(Json(res))
-}
-
-#[derive(Deserialize)]
-struct DashRangeQuery {
-    car_id: i16,
-    from: Option<String>,
-    to: Option<String>,
-    range: Option<String>,
-    tz_offset: Option<i32>,
-    period: Option<String>,
-    city: Option<String>,
-}
-
-fn parse_dash_bounds(q: &DashRangeQuery, default_days: i64) -> (NaiveDateTime, NaiveDateTime) {
-    let now = Utc::now().naive_utc();
-    if let (Some(f), Some(t)) = (
-        q.from.as_deref().filter(|s| !s.is_empty()),
-        q.to.as_deref().filter(|s| !s.is_empty()),
-    ) {
-        return parse_range(Some(f), Some(t));
-    }
-    let start = match q.range.as_deref() {
-        Some("6h") => now - chrono::Duration::hours(6),
-        Some("24h") => now - chrono::Duration::hours(24),
-        Some("7d") => now - chrono::Duration::days(7),
-        Some("30d") => now - chrono::Duration::days(30),
-        Some("90d") => now - chrono::Duration::days(90),
-        Some("1y") => now - chrono::Duration::days(365),
-        Some("all") => NaiveDate::from_ymd_opt(2015, 1, 1)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap(),
-        _ => now - chrono::Duration::days(default_days),
-    };
-    (start, now)
 }
 
 async fn incomplete_records(
@@ -1098,230 +1128,6 @@ async fn incomplete_records(
         .await
         .map_err(db_err)?;
     Ok(Json(serde_json::json!({ "drives": drives, "charges": charges })))
-}
-
-async fn dash_overview(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<OverviewDashboard> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let (from, to) = parse_dash_bounds(&q, 7);
-    let res = get_overview_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_drive_stats(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<DriveStatsDashboard> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let (from, to) = parse_dash_bounds(&q, 90);
-    let res = get_drive_stats_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_charging_stats(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<ChargingStatsDashboard> {
-    let (from, to) = parse_dash_bounds(&q, 90);
-    let tz = q.tz_offset.unwrap_or(0);
-    let res = get_charging_stats_dashboard(&state.pool, q.car_id, from, to, tz)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_efficiency(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<EfficiencyDashboard> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let (from, to) = parse_dash_bounds(&q, 3650);
-    let res = get_efficiency_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_battery_health(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<CarIdQuery>,
-) -> ApiRes<BatteryHealthDashboard> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let res = get_battery_health_dashboard(&state.pool, q.car_id, settings.preferred_range)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_trip(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<TripDashboard> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let (from, to) = parse_dash_bounds(&q, 7);
-    let res = get_trip_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_charge_level(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<Vec<OverviewPoint>> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let (from, to) = parse_dash_bounds(&q, 7);
-    let res = get_charge_level_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_mileage(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<Vec<MileagePoint>> {
-    let (from, to) = parse_dash_bounds(&q, 3650);
-    let res = get_mileage_dashboard(&state.pool, q.car_id, from, to)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_projected_range(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<Vec<ProjectedRangePoint>> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let (from, to) = parse_dash_bounds(&q, 90);
-    let res = get_projected_range_dashboard(&state.pool, q.car_id, from, to, settings.preferred_range)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_states(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<StatesDashboard> {
-    let (from, to) = parse_dash_bounds(&q, 7);
-    let res = get_states_dashboard(&state.pool, q.car_id, from, to)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_statistics(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<Vec<StatisticsRow>> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let period = q.period.as_deref().unwrap_or("month");
-    let res = get_statistics_dashboard(&state.pool, q.car_id, period, settings.preferred_range)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_temperatures(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<TemperaturesDashboard> {
-    let (from, to) = parse_dash_bounds(&q, 30);
-    let res = get_temperatures_dashboard(&state.pool, q.car_id, from, to)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_timeline_table(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<Vec<TimelineEventRow>> {
-    let (from, to) = parse_dash_bounds(&q, 30);
-    let res = get_timeline_table_dashboard(&state.pool, q.car_id, from, to)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_locations(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<LocationsDashboard> {
-    let (from, to) = parse_dash_bounds(&q, 3650);
-    let res = get_locations_dashboard(&state.pool, q.car_id, from, to)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_visited(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DashRangeQuery>,
-) -> ApiRes<VisitedDashboard> {
-    let (from, to) = parse_dash_bounds(&q, 3650);
-    let res = get_visited_dashboard(&state.pool, q.car_id, from, to, q.city.as_deref())
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_updates(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<CarIdQuery>,
-) -> ApiRes<UpdatesDashboard> {
-    let res = get_updates_dashboard(&state.pool, q.car_id)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn dash_database_info(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<CarIdQuery>,
-) -> ApiRes<DatabaseInfoDashboard> {
-    let res = get_database_info_dashboard(&state.pool, q.car_id)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(res))
-}
-
-async fn efficiency(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<CarIdQuery>,
-) -> ApiRes<Vec<tm_db::analytics::EfficiencyTempBin>> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let bins = get_efficiency_by_temp(&state.pool, q.car_id, settings.preferred_range)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(bins))
-}
-
-async fn vampire_drain(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<CarIdQuery>,
-) -> ApiRes<Vec<tm_db::analytics::VampireDrainRow>> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let (from, to) = parse_range(None, None);
-    let rows = list_vampire_drain(
-        &state.pool,
-        q.car_id,
-        from,
-        to,
-        6.0,
-        settings.preferred_range,
-        settings.unit_of_length,
-    )
-    .await
-    .map_err(db_err)?;
-    Ok(Json(rows))
 }
 
 async fn post_geofence(
@@ -1366,50 +1172,240 @@ async fn patch_settings(
 }
 
 #[derive(Deserialize)]
-struct SaveTokensBody {
+struct CreateAccountBody {
+    label: Option<String>,
+    region: Option<String>,
     access_token: String,
     refresh_token: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    is_primary: bool,
 }
 
-async fn post_tokens(
+#[derive(Deserialize)]
+struct UpdateAccountBody {
+    label: Option<String>,
+    region: Option<String>,
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    enabled: Option<bool>,
+    is_primary: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CarAccountBody {
+    account_id: Option<i32>,
+}
+
+fn normalize_region_input(region: Option<&str>, access: &str, refresh: &str) -> String {
+    match region.map(str::trim).filter(|s| !s.is_empty() && *s != "auto") {
+        Some("cn") => "cn".to_owned(),
+        Some("global") => "global".to_owned(),
+        _ => token_region(access, refresh).to_owned(),
+    }
+}
+
+async fn accounts_list(State(state): State<Arc<AppState>>) -> ApiRes<Vec<AccountSummary>> {
+    Ok(Json(build_account_summaries(&state).await))
+}
+
+async fn accounts_create(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<SaveTokensBody>,
-) -> ApiRes<TokenStatusResp> {
+    Json(body): Json<CreateAccountBody>,
+) -> ApiRes<AccountSummary> {
     let vault = state.vault.as_ref().ok_or((
         StatusCode::BAD_REQUEST,
         "ENCRYPTION_KEY is not configured".to_owned(),
     ))?;
-    let enc_acc = vault.encrypt(&body.access_token).map_err(db_err)?;
-    let enc_ref = vault.encrypt(&body.refresh_token).map_err(db_err)?;
-    upsert_tokens(&state.pool, &enc_acc, &enc_ref)
+    let acc_tok = body.access_token.trim();
+    let ref_tok = body.refresh_token.trim();
+    if ref_tok.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "refresh_token is required".to_owned()));
+    }
+    let region = normalize_region_input(body.region.as_deref(), acc_tok, ref_tok);
+    let label = body
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Account")
+        .to_owned();
+    let enc_acc = vault.encrypt(acc_tok).map_err(db_err)?;
+    let enc_ref = vault.encrypt(ref_tok).map_err(db_err)?;
+
+    let created = create_account(
+        &state.pool,
+        &label,
+        &region,
+        &enc_acc,
+        &enc_ref,
+        body.enabled,
+        body.is_primary,
+    )
+    .await
+    .map_err(db_err)?;
+
+    state.invalidate_account_cache(created.id).await;
+    state.reconcile_vehicles(true).await;
+
+    build_account_summaries(&state)
         .await
-        .map_err(db_err)?;
-    Ok(Json(build_token_status(&state).await))
+        .into_iter()
+        .find(|a| a.id == created.id)
+        .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "created account missing".to_owned()))
+        .map(Json)
 }
 
-async fn post_refresh_tokens(State(state): State<Arc<AppState>>) -> ApiRes<TokenStatusResp> {
-    let vault = state.vault.as_ref().ok_or((
-        StatusCode::BAD_REQUEST,
-        "ENCRYPTION_KEY is not configured".to_owned(),
-    ))?;
-    let (acc, refr) = state
-        .load_decrypted_tokens()
+async fn accounts_update(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+    Json(body): Json<UpdateAccountBody>,
+) -> ApiRes<AccountSummary> {
+    let existing = get_account(&state.pool, id)
         .await
-        .ok_or((StatusCode::BAD_REQUEST, "no tokens stored".to_owned()))?;
-    let pair = refresh_access_token(&state.http, &refr, Some(&acc))
+        .map_err(db_err)?
+        .ok_or((StatusCode::NOT_FOUND, format!("account {id} not found")))?;
+
+    let (enc_acc, enc_ref, computed_region) =
+        if body.access_token.is_some() || body.refresh_token.is_some() {
+            let vault = state.vault.as_ref().ok_or((
+                StatusCode::BAD_REQUEST,
+                "ENCRYPTION_KEY is not configured".to_owned(),
+            ))?;
+            let cur_dec = state.decrypt_account_tokens(id).await;
+            let new_acc = body
+                .access_token
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_owned)
+                .unwrap_or_else(|| cur_dec.as_ref().map(|c| c.access.clone()).unwrap_or_default());
+            let new_ref = body
+                .refresh_token
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_owned)
+                .unwrap_or_else(|| cur_dec.as_ref().map(|c| c.refresh.clone()).unwrap_or_default());
+            let reg = normalize_region_input(body.region.as_deref(), &new_acc, &new_ref);
+            let ea = vault.encrypt(&new_acc).map_err(db_err)?;
+            let er = vault.encrypt(&new_ref).map_err(db_err)?;
+            (Some(ea), Some(er), Some(reg))
+        } else {
+            let reg = body.region.as_deref().map(|r| match r.trim() {
+                "cn" => "cn".to_owned(),
+                "global" => "global".to_owned(),
+                _ => existing.region.clone(),
+            });
+            (None, None, reg)
+        };
+
+    let clean_label = body.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    update_account(
+        &state.pool,
+        id,
+        clean_label,
+        computed_region.as_deref(),
+        enc_acc.as_deref(),
+        enc_ref.as_deref(),
+        body.enabled,
+        body.is_primary,
+    )
+    .await
+    .map_err(db_err)?
+    .ok_or((StatusCode::NOT_FOUND, format!("account {id} not found")))?;
+
+    state.invalidate_account_cache(id).await;
+    let needs_sync = body.access_token.is_some()
+        || body.refresh_token.is_some()
+        || body.enabled == Some(true);
+    state.reconcile_vehicles(needs_sync).await;
+
+    build_account_summaries(&state)
         .await
-        .map_err(db_err)?;
-    let enc_acc = vault.encrypt(&pair.access_token).map_err(db_err)?;
-    let enc_ref = vault.encrypt(&pair.refresh_token).map_err(db_err)?;
-    upsert_tokens(&state.pool, &enc_acc, &enc_ref)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(build_token_status(&state).await))
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or((StatusCode::NOT_FOUND, format!("account {id} not found")))
+        .map(Json)
 }
 
-async fn del_tokens(State(state): State<Arc<AppState>>) -> ApiRes<TokenStatusResp> {
-    delete_tokens(&state.pool).await.map_err(db_err)?;
-    Ok(Json(build_token_status(&state).await))
+async fn accounts_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> ApiRes<Vec<AccountSummary>> {
+    let deleted = delete_account(&state.pool, id).await.map_err(db_err)?;
+    if !deleted {
+        return Err((StatusCode::NOT_FOUND, format!("account {id} not found")));
+    }
+    state.invalidate_account_cache(id).await;
+    state.reconcile_vehicles(false).await;
+    Ok(Json(build_account_summaries(&state).await))
+}
+
+async fn accounts_refresh(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> ApiRes<AccountSummary> {
+    if state.vault.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "ENCRYPTION_KEY is not configured".to_owned(),
+        ));
+    }
+    if get_account(&state.pool, id)
+        .await
+        .map_err(db_err)?
+        .is_none()
+    {
+        return Err((StatusCode::NOT_FOUND, format!("account {id} not found")));
+    }
+    state
+        .get_valid_access_token_for_account(id, true)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    state.recompute_car_bindings().await;
+    build_account_summaries(&state)
+        .await
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or((StatusCode::NOT_FOUND, format!("account {id} not found")))
+        .map(Json)
+}
+
+async fn accounts_sync(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> ApiRes<serde_json::Value> {
+    if get_account(&state.pool, id)
+        .await
+        .map_err(db_err)?
+        .is_none()
+    {
+        return Err((StatusCode::NOT_FOUND, format!("account {id} not found")));
+    }
+    let mut claimed = HashSet::new();
+    let synced_cars = state
+        .sync_single_account(id, &mut claimed)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    state.reconcile_vehicles(false).await;
+    let accounts = build_account_summaries(&state).await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "synced_cars": synced_cars,
+        "accounts": accounts,
+    })))
+}
+
+async fn put_car_account(
+    State(state): State<Arc<AppState>>,
+    Path(car_id): Path<i16>,
+    Json(body): Json<CarAccountBody>,
+) -> ApiRes<Vec<AccountSummary>> {
+    set_car_account_override(&state.pool, car_id, body.account_id)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.reconcile_vehicles(false).await;
+    Ok(Json(build_account_summaries(&state).await))
 }
 
 async fn ws_live(
@@ -1490,7 +1486,7 @@ async fn grafana_dashboard_query(
     State(state): State<Arc<AppState>>,
     Path(uid): Path<String>,
     Json(req): Json<GrafanaQueryRequest>,
-) -> ApiRes<GrafanaQueryResponse> {
+) -> ApiRes<Arc<GrafanaQueryResponse>> {
     let res = state
         .grafana
         .query(&state.pool, &uid, &req)

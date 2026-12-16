@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::{ApiError, Result};
 
@@ -30,8 +32,26 @@ pub struct StreamFrame {
 #[derive(Deserialize)]
 struct WsEnvelope {
     msg_type: String,
-    value: Option<String>,
+    tag: Option<String>,
+    connection_timeout: Option<u64>,
+    value: Option<serde_json::Value>,
     error_type: Option<String>,
+}
+
+/// Validates streaming frame fields against Tesla's expected layout (upstream `valid?/1`),
+/// dropping garbled frames where values land in the wrong CSV columns.
+pub fn is_valid_frame(frame: &StreamFrame) -> bool {
+    let valid_shift = frame
+        .shift_state
+        .as_deref()
+        .is_none_or(|s| matches!(s, "P" | "D" | "N" | "R"));
+    let valid_lat = frame
+        .est_lat
+        .is_none_or(|lat| lat.is_finite() && lat.abs() <= 90.0);
+    let valid_lng = frame
+        .est_lng
+        .is_none_or(|lng| lng.is_finite() && lng.abs() <= 180.0);
+    valid_shift && valid_lat && valid_lng
 }
 
 pub fn parse_stream_csv(csv: &str) -> Option<StreamFrame> {
@@ -91,9 +111,21 @@ fn parse_opt_i32(s: Option<&str>) -> Option<i32> {
 
 #[derive(Clone, Debug)]
 pub enum StreamEvent {
+    Connected,
     Frame(StreamFrame),
+    VehicleOffline,
     Inactive,
+    Stopped,
     Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamSessionEnd {
+    Timeout { had_data: bool },
+    TooManyDisconnects,
+    TokenExpired,
+    Reconnect { reason: String, had_data: bool },
+    Closed,
 }
 
 pub async fn run_stream_session(
@@ -101,10 +133,26 @@ pub async fn run_stream_session(
     access_token: String,
     vehicle_tag: String,
     tx: mpsc::Sender<StreamEvent>,
-) -> Result<()> {
-    let (ws, _) = connect_async(ws_url)
-        .await
-        .map_err(|e| ApiError::Streaming(e.to_string()))?;
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    initial_timeout_secs: u64,
+) -> Result<StreamSessionEnd> {
+    if *stop_rx.borrow() {
+        return Ok(StreamSessionEnd::Closed);
+    }
+    let ws = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(15), connect_async(ws_url)) => {
+            let (ws, _) = res
+                .map_err(|_| ApiError::Streaming("websocket connect timeout".to_owned()))?
+                .map_err(|e| ApiError::Streaming(e.to_string()))?;
+            ws
+        }
+        _ = stop_rx.changed() => {
+            if *stop_rx.borrow() {
+                return Ok(StreamSessionEnd::Closed);
+            }
+            return Ok(StreamSessionEnd::Closed);
+        }
+    };
 
     let (mut write, mut read) = ws.split();
     let sub = serde_json::json!({
@@ -113,51 +161,242 @@ pub async fn run_stream_session(
         "value": STREAMING_FIELDS,
         "tag": vehicle_tag,
     });
+    let sub_text = sub.to_string();
     write
-        .send(Message::Text(sub.to_string().into()))
+        .send(Message::Text(sub_text.clone().into()))
         .await
         .map_err(|e| ApiError::Streaming(e.to_string()))?;
 
-    while let Some(msg) = read.next().await {
+    let mut had_data = false;
+    let mut sent_connected = false;
+    let mut disconnects: u32 = 0;
+    let mut garbled: u32 = 0;
+    let mut last_shift: Option<String> = None;
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ping_interval.tick().await;
+
+    let end = loop {
+        if *stop_rx.borrow() {
+            break StreamSessionEnd::Closed;
+        }
+        let recv_timeout = Duration::from_secs(if had_data { 30 } else { initial_timeout_secs.max(5) });
+        let next_msg = tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break StreamSessionEnd::Closed;
+                }
+                continue;
+            }
+            _ = ping_interval.tick() => {
+                if write.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break StreamSessionEnd::Reconnect {
+                        reason: "ping failed".to_owned(),
+                        had_data,
+                    };
+                }
+                continue;
+            }
+            res = tokio::time::timeout(recv_timeout, read.next()) => match res {
+                Ok(item) => item,
+                Err(_) => break StreamSessionEnd::Timeout { had_data },
+            }
+        };
+
+        let Some(msg) = next_msg else {
+            break StreamSessionEnd::Reconnect {
+                reason: "stream ended".to_owned(),
+                had_data,
+            };
+        };
+
         match msg {
+            Ok(Message::Ping(payload)) => {
+                let _ = write.send(Message::Pong(payload)).await;
+            }
             Ok(Message::Text(txt)) => {
-                if let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt) {
-                    match env.msg_type.as_str() {
-                        "data:update" => {
-                            if let Some(val) = env.value.as_deref()
-                                && let Some(frame) = parse_stream_csv(val)
-                                && tx.send(StreamEvent::Frame(frame)).await.is_err()
-                            {
-                                break;
+                let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt) else {
+                    continue;
+                };
+                match env.msg_type.as_str() {
+                    "control:hello" => {
+                        debug!(
+                            connection_timeout = ?env.connection_timeout,
+                            "tesla stream control:hello"
+                        );
+                        if !sent_connected {
+                            sent_connected = true;
+                            if tx.send(StreamEvent::Connected).await.is_err() {
+                                break StreamSessionEnd::Closed;
                             }
                         }
-                        "data:error" => {
-                            let err = env.error_type.unwrap_or_else(|| "unknown".to_owned());
-                            debug!(error_type = %err, "tesla stream data:error");
-                            if err == "vehicle_disconnected" || err == "vehicle_error" {
-                                let _ = tx.send(StreamEvent::Inactive).await;
-                                break;
-                            }
-                            let _ = tx.send(StreamEvent::Error(err)).await;
-                        }
-                        _ => {}
                     }
+                    "data:update" => {
+                        if env.tag.as_deref().is_some_and(|t| t != vehicle_tag) {
+                            continue;
+                        }
+                        let Some(val) = env.value.as_ref().and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let Some(frame) = parse_stream_csv(val) else {
+                            continue;
+                        };
+                        if !is_valid_frame(&frame) {
+                            garbled += 1;
+                            debug!(csv = val, garbled, "ignored garbled tesla stream frame");
+                            if garbled >= 5 {
+                                break StreamSessionEnd::Reconnect {
+                                    reason: "garbled frames".to_owned(),
+                                    had_data,
+                                };
+                            }
+                            continue;
+                        }
+                        if !sent_connected {
+                            sent_connected = true;
+                            if tx.send(StreamEvent::Connected).await.is_err() {
+                                break StreamSessionEnd::Closed;
+                            }
+                        }
+                        had_data = true;
+                        disconnects = 0;
+                        garbled = 0;
+                        last_shift = frame.shift_state.clone();
+                        if tx.send(StreamEvent::Frame(frame)).await.is_err() {
+                            break StreamSessionEnd::Closed;
+                        }
+                    }
+                    "data:error" => {
+                        if env.tag.as_deref().is_some_and(|t| t != vehicle_tag) {
+                            continue;
+                        }
+                        let err_type = env.error_type.unwrap_or_else(|| "unknown".to_owned());
+                        let val_str = env
+                            .value
+                            .as_ref()
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        match err_type.as_str() {
+                            "vehicle_disconnected" => {
+                                disconnects += 1;
+                                if disconnects >= 10 {
+                                    warn!("too many vehicle_disconnected events from streaming API");
+                                    break StreamSessionEnd::TooManyDisconnects;
+                                }
+                                let secs = if matches!(
+                                    last_shift.as_deref(),
+                                    Some("P" | "D" | "N" | "R")
+                                ) {
+                                    (1.3_f64.powi(disconnects as i32)).clamp(1.0, 8.0)
+                                } else {
+                                    (2.0_f64.powi(disconnects as i32)).clamp(15.0, 30.0)
+                                };
+                                debug!(disconnects, backoff_sec = secs, "tesla stream vehicle_disconnected, resubscribing");
+                                let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(secs);
+                                let mut backoff_end = None;
+                                loop {
+                                    tokio::select! {
+                                        _ = stop_rx.changed() => {
+                                            if *stop_rx.borrow() {
+                                                backoff_end = Some(StreamSessionEnd::Closed);
+                                                break;
+                                            }
+                                        }
+                                        _ = tokio::time::sleep_until(deadline) => break,
+                                        item = read.next() => {
+                                            match item {
+                                                Some(Ok(Message::Ping(payload))) => {
+                                                    let _ = write.send(Message::Pong(payload)).await;
+                                                }
+                                                Some(Ok(Message::Close(_))) | None => {
+                                                    backoff_end = Some(StreamSessionEnd::Reconnect {
+                                                        reason: "closed during backoff".to_owned(),
+                                                        had_data,
+                                                    });
+                                                    break;
+                                                }
+                                                Some(Err(e)) => {
+                                                    backoff_end = Some(StreamSessionEnd::Reconnect {
+                                                        reason: e.to_string(),
+                                                        had_data,
+                                                    });
+                                                    break;
+                                                }
+                                                Some(Ok(_)) => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(early) = backoff_end {
+                                    break early;
+                                }
+                                if let Err(e) = write.send(Message::Text(sub_text.clone().into())).await {
+                                    break StreamSessionEnd::Reconnect {
+                                        reason: e.to_string(),
+                                        had_data,
+                                    };
+                                }
+                            }
+                            "vehicle_error" => {
+                                if val_str.contains("Vehicle is offline") {
+                                    info!("tesla streaming API: vehicle offline");
+                                    if tx.send(StreamEvent::VehicleOffline).await.is_err() {
+                                        break StreamSessionEnd::Closed;
+                                    }
+                                } else {
+                                    warn!(error = val_str, "tesla stream vehicle_error");
+                                }
+                            }
+                            "client_error" => {
+                                if val_str.contains("Can't validate token") {
+                                    warn!("tesla streaming API: token expired");
+                                    break StreamSessionEnd::TokenExpired;
+                                }
+                                warn!(error = val_str, "tesla stream client_error");
+                                break StreamSessionEnd::Reconnect {
+                                    reason: val_str.to_owned(),
+                                    had_data,
+                                };
+                            }
+                            _ => {
+                                warn!(error_type = %err_type, error = val_str, "tesla stream data:error");
+                                let _ = tx.send(StreamEvent::Error(err_type)).await;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(Message::Close(_)) => {
-                let _ = tx.send(StreamEvent::Inactive).await;
-                break;
+                break StreamSessionEnd::Reconnect {
+                    reason: "closed by peer".to_owned(),
+                    had_data,
+                };
             }
             Err(e) => {
                 warn!(error = %e, "tesla stream read error");
-                let _ = tx.send(StreamEvent::Inactive).await;
-                break;
+                break StreamSessionEnd::Reconnect {
+                    reason: e.to_string(),
+                    had_data,
+                };
             }
             _ => {}
         }
-    }
+    };
 
-    Ok(())
+    if matches!(end, StreamSessionEnd::Closed) {
+        let unsub = serde_json::json!({
+            "msg_type": "data:unsubscribe",
+            "tag": vehicle_tag,
+        })
+        .to_string();
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            let _ = write.send(Message::Text(unsub.into())).await;
+            let _ = write.send(Message::Close(None)).await;
+        })
+        .await;
+    }
+    Ok(end)
 }
 
 #[cfg(test)]
@@ -180,5 +419,21 @@ mod tests {
         let f2 = parse_stream_csv(fake_csv).unwrap();
         assert_eq!(f2.power_kw, None);
         assert_eq!(f2.speed_mph, None);
+        assert!(is_valid_frame(&f));
+        assert!(is_valid_frame(&f2));
+    }
+
+    #[test]
+    fn rejects_garbled_shift_state_or_out_of_range_coords() {
+        let mut bad_shift = parse_stream_csv("1700000000123,10,,50,,,31.2,121.4,5,X,,,").unwrap();
+        assert!(!is_valid_frame(&bad_shift));
+
+        bad_shift.shift_state = Some("D".to_owned());
+        bad_shift.est_lat = Some(95.0);
+        assert!(!is_valid_frame(&bad_shift));
+
+        bad_shift.est_lat = Some(31.2);
+        bad_shift.est_lng = Some(181.0);
+        assert!(!is_valid_frame(&bad_shift));
     }
 }

@@ -62,6 +62,13 @@ impl VehiclePhase {
             Self::Offline => "offline",
         }
     }
+
+    pub fn as_summary_str(self) -> &'static str {
+        match self {
+            Self::Start => "online",
+            other => other.as_str(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -85,6 +92,11 @@ pub struct VehicleState {
     pub driving_offline_since_ms: Option<i64>,
     pub last_driving_snapshot: Option<Box<VehicleDataSnapshot>>,
     pub last_payload_ts_ms: Option<i64>,
+    pub last_poll_ts_ms: Option<i64>,
+    pub last_stream_ts_ms: Option<i64>,
+    pub newest_drive_pos_ts_ms: Option<i64>,
+    pub retry_after_until_ms: Option<MonoMs>,
+    pub suppress_stream_charge_detect: bool,
     pub last_ideal_range_km: Option<f64>,
     pub last_odometer_km: Option<f64>,
     pub active_drive_id: Option<i32>,
@@ -106,6 +118,11 @@ impl VehicleState {
             driving_offline_since_ms: None,
             last_driving_snapshot: None,
             last_payload_ts_ms: None,
+            last_poll_ts_ms: None,
+            last_stream_ts_ms: None,
+            newest_drive_pos_ts_ms: None,
+            retry_after_until_ms: None,
+            suppress_stream_charge_detect: false,
             last_ideal_range_km: None,
             last_odometer_km: None,
             active_drive_id: None,
@@ -136,6 +153,7 @@ pub struct DriveSnapshot {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChargeSnapshot {
+    pub timestamp_ms: Option<i64>,
     pub charging_state: Option<String>,
     pub battery_level: Option<i16>,
     pub usable_battery_level: Option<i16>,
@@ -213,7 +231,7 @@ pub struct VehicleDataSnapshot {
     pub charge: ChargeSnapshot,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StreamSnapshot {
     pub timestamp_ms: i64,
     pub speed_kmh: Option<i16>,
@@ -238,9 +256,13 @@ pub enum InputEvent {
         display_name: Option<String>,
     },
     VehicleData(Box<VehicleDataSnapshot>),
+    IncompleteVehicleData,
     VehicleOffline,
     VehicleOnline(Box<VehicleDataSnapshot>),
+    StreamConnected,
+    StreamStopped,
     StreamFrame(StreamSnapshot),
+    StreamVehicleOffline,
     StreamInactive,
     SuspendLogging,
     ResumeLogging,
@@ -271,8 +293,12 @@ pub enum Effect {
     ConnectStream,
     DisconnectStream,
     RecordDbState { status: DbStateKind, ts_ms: Option<i64> },
-    StartDrive { ts_ms: Option<i64> },
+    StartDrive {
+        ts_ms: Option<i64>,
+        initial_frame: Option<Box<StreamSnapshot>>,
+    },
     RecordPosition { drive_id: Option<i32> },
+    RecordStreamPosition { drive_id: Option<i32>, frame: Box<StreamSnapshot> },
     CloseDrive { drive_id: i32 },
     RecordOfflineCharge {
         start_snapshot: Box<VehicleDataSnapshot>,

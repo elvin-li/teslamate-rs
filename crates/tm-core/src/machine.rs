@@ -5,25 +5,43 @@ use crate::types::{
     VehicleState,
 };
 
-pub struct VehicleMachine;
+fn emit_api_or_defer(
+    state: &VehicleState,
+    now_ms: MonoMs,
+    effect: Effect,
+    effects: &mut Effects,
+) {
+    if let Some(until) = state.retry_after_until_ms
+        && now_ms < until
+    {
+        effects.push(Effect::ScheduleFetch {
+            after_ms: until - now_ms,
+        });
+        return;
+    }
+    effects.push(effect);
+}
 
-impl VehicleMachine {
-    pub fn step(
-        state: VehicleState,
-        event: InputEvent,
-        now_ms: MonoMs,
-        settings: &CarSettings,
-    ) -> (VehicleState, Effects) {
-        transition(state, event, now_ms, settings)
+fn disconnect_stream(state: &mut VehicleState, effects: &mut Effects) {
+    state.stream_connected = false;
+    effects.push(Effect::DisconnectStream);
+}
+
+fn close_pending_activities(state: &mut VehicleState, effects: &mut Effects) {
+    if let Some(did) = state.active_drive_id.take() {
+        effects.push(Effect::FlushPositions);
+        effects.push(Effect::CloseDrive { drive_id: did });
+    }
+    state.newest_drive_pos_ts_ms = None;
+    if let Some(cid) = state.active_charging_id.take() {
+        effects.push(Effect::CompleteCharging { charging_id: cid });
     }
 }
 
-/// Pure, deterministic, zero-I/O state transition function aligned with upstream
-/// Issue #5921 Detection Core.
+/// Pure, deterministic, zero-I/O vehicle telemetry state machine.
 ///
-/// Anti-Vampire-Drain invariant:
-/// `Effect::FetchVehicleData` is NEVER emitted on `FetchTick` while in `Start`,
-/// `Suspended`, `Asleep`, or `Offline`. Only non-waking `PollVehicleSummary` is emitted.
+/// Anti-vampire invariant: `Effect::FetchVehicleData` is never emitted on `FetchTick`
+/// while in `Start`, `Suspended`, `Asleep`, or `Offline` (only non-waking `PollVehicleSummary`).
 pub fn transition(
     mut state: VehicleState,
     event: InputEvent,
@@ -33,21 +51,31 @@ pub fn transition(
     let mut effects = Effects::new();
 
     match event {
-        InputEvent::FetchTick => match state.phase {
-            VehiclePhase::Online
-            | VehiclePhase::Driving
-            | VehiclePhase::Charging
-            | VehiclePhase::Updating => {
-                effects.push(Effect::FetchVehicleData);
+        InputEvent::FetchTick => {
+            if let Some(until) = state.retry_after_until_ms {
+                if now_ms < until {
+                    effects.push(Effect::ScheduleFetch {
+                        after_ms: until - now_ms,
+                    });
+                    return (state, effects);
+                }
+                state.retry_after_until_ms = None;
             }
-            VehiclePhase::Start
-            | VehiclePhase::Suspended
-            | VehiclePhase::Asleep
-            | VehiclePhase::Offline => {
-                // Hard anti-vampire rule: never call vehicle_data while sleeping/suspended/starting.
-                effects.push(Effect::PollVehicleSummary);
+            match state.phase {
+                VehiclePhase::Online
+                | VehiclePhase::Driving
+                | VehiclePhase::Charging
+                | VehiclePhase::Updating => {
+                    effects.push(Effect::FetchVehicleData);
+                }
+                VehiclePhase::Start
+                | VehiclePhase::Suspended
+                | VehiclePhase::Asleep
+                | VehiclePhase::Offline => {
+                    effects.push(Effect::PollVehicleSummary);
+                }
             }
-        },
+        }
 
         InputEvent::StorePositionTick => {
             if matches!(state.phase, VehiclePhase::Online | VehiclePhase::Charging) {
@@ -87,7 +115,7 @@ pub fn transition(
             }
             VehiclePhase::Asleep | VehiclePhase::Offline => {
                 state.asleep_interval_sec = 1;
-                effects.push(Effect::PollVehicleSummary);
+                emit_api_or_defer(&state, now_ms, Effect::PollVehicleSummary, &mut effects);
             }
             _ => {
                 state.last_used_ms = now_ms;
@@ -106,20 +134,43 @@ pub fn transition(
             state.active_update_id = Some(update_id);
         }
 
-        InputEvent::StreamInactive => {
+        InputEvent::StreamConnected => {
+            state.stream_connected = true;
+            effects.push(Effect::BroadcastSummary);
+        }
+
+        InputEvent::StreamStopped => {
             state.stream_connected = false;
             if matches!(state.phase, VehiclePhase::Asleep | VehiclePhase::Offline) {
                 state.pre_online_check = PreOnlineCheck::Idle;
             }
+            effects.push(Effect::BroadcastSummary);
+        }
+
+        InputEvent::StreamVehicleOffline => {
+            emit_api_or_defer(&state, now_ms, Effect::PollVehicleSummary, &mut effects);
+        }
+
+        InputEvent::StreamInactive => {
+            match state.phase {
+                VehiclePhase::Asleep | VehiclePhase::Offline => {
+                    state.pre_online_check = PreOnlineCheck::Idle;
+                }
+                VehiclePhase::Suspended => {
+                    emit_api_or_defer(&state, now_ms, Effect::PollVehicleSummary, &mut effects);
+                }
+                _ => {}
+            }
         }
 
         InputEvent::StreamFrame(frame) => {
-            if let Some(ts) = state.last_payload_ts_ms
-                && frame.timestamp_ms < ts
+            if state
+                .last_stream_ts_ms
+                .is_some_and(|ts| frame.timestamp_ms < ts)
             {
                 return (state, effects);
             }
-            state.last_payload_ts_ms = Some(frame.timestamp_ms);
+            state.last_stream_ts_ms = Some(frame.timestamp_ms);
 
             match state.phase {
                 VehiclePhase::Asleep | VehiclePhase::Offline => {
@@ -128,34 +179,97 @@ pub fn transition(
                         PreOnlineCheck::Probing | PreOnlineCheck::ConfirmedFake
                     ) {
                         if frame.power_kw.is_some() {
-                            // Genuine wakeup confirmed by numeric power reading!
                             state.pre_online_check = PreOnlineCheck::ConfirmedReal;
-                            effects.push(Effect::FetchVehicleData);
+                            emit_api_or_defer(&state, now_ms, Effect::FetchVehicleData, &mut effects);
                         } else {
-                            // Subsystem fake wakeup check (power is None).
                             state.pre_online_check = PreOnlineCheck::ConfirmedFake;
                         }
                     }
                 }
                 VehiclePhase::Driving => {
                     state.last_used_ms = now_ms;
-                    if frame.latitude.is_some() && frame.longitude.is_some() {
-                        effects.push(Effect::RecordPosition {
-                            drive_id: state.active_drive_id,
-                        });
+                    state.driving_offline_polls = 0;
+                    state.driving_offline_since_ms = None;
+                    let still_driving = frame
+                        .shift_state
+                        .as_deref()
+                        .is_some_and(|s| matches!(s, "D" | "N" | "R"))
+                        || (frame.shift_state.is_none()
+                            && frame.speed_kmh.is_some_and(|s| s > 0));
+                    if still_driving {
+                        state.newest_drive_pos_ts_ms = Some(
+                            state
+                                .newest_drive_pos_ts_ms
+                                .map_or(frame.timestamp_ms, |prev| prev.max(frame.timestamp_ms)),
+                        );
+                        if frame.latitude.is_some() && frame.longitude.is_some() {
+                            effects.push(Effect::RecordStreamPosition {
+                                drive_id: state.active_drive_id,
+                                frame: Box::new(frame),
+                            });
+                        }
+                    } else {
+                        emit_api_or_defer(&state, now_ms, Effect::FetchVehicleData, &mut effects);
+                        effects.push(Effect::ScheduleFetch { after_ms: 1_000 });
                     }
                     effects.push(Effect::BroadcastSummary);
                 }
                 VehiclePhase::Online => {
-                    if frame
+                    if state
+                        .last_poll_ts_ms
+                        .is_some_and(|ts| frame.timestamp_ms < ts)
+                    {
+                        return (state, effects);
+                    }
+                    let driving = frame
                         .shift_state
                         .as_deref()
-                        .is_some_and(|s| matches!(s, "D" | "N" | "R"))
-                    {
-                        state.last_used_ms = now_ms;
-                        effects.push(Effect::FetchVehicleData);
+                        .is_some_and(|s| matches!(s, "D" | "N" | "R"));
+                    let charging = frame.shift_state.is_none()
+                        && frame.power_kw.is_some_and(|p| p < 0)
+                        && !state.suppress_stream_charge_detect;
+                    if driving {
+                        start_drive_from_stream(&mut state, frame, now_ms, &mut effects);
+                    } else if charging {
+                        emit_api_or_defer(&state, now_ms, Effect::FetchVehicleData, &mut effects);
+                        effects.push(Effect::BroadcastSummary);
+                    } else {
+                        if frame.power_kw == Some(0) {
+                            state.suppress_stream_charge_detect = false;
+                        }
+                        effects.push(Effect::BroadcastSummary);
                     }
-                    effects.push(Effect::BroadcastSummary);
+                }
+                VehiclePhase::Suspended => {
+                    if state
+                        .last_poll_ts_ms
+                        .is_some_and(|ts| frame.timestamp_ms < ts)
+                    {
+                        return (state, effects);
+                    }
+                    let driving = frame
+                        .shift_state
+                        .as_deref()
+                        .is_some_and(|s| matches!(s, "D" | "N" | "R"));
+                    let charging_power = frame.shift_state.is_none()
+                        && frame.power_kw.is_some_and(|p| p < 0)
+                        && !state.suppress_stream_charge_detect;
+                    let usage_power = matches!(frame.shift_state.as_deref(), None | Some("P"))
+                        && frame.power_kw.is_some_and(|p| p > 0);
+                    if frame.power_kw == Some(0) {
+                        state.suppress_stream_charge_detect = false;
+                    }
+                    if driving {
+                        start_drive_from_stream(&mut state, frame, now_ms, &mut effects);
+                    } else {
+                        if charging_power || usage_power {
+                            state.phase = VehiclePhase::Online;
+                            state.last_used_ms = now_ms;
+                            state.state_started_ms = now_ms;
+                            emit_api_or_defer(&state, now_ms, Effect::FetchVehicleData, &mut effects);
+                        }
+                        effects.push(Effect::BroadcastSummary);
+                    }
                 }
                 _ => {}
             }
@@ -172,14 +286,10 @@ pub fn transition(
                 return (state, effects);
             }
             if in_service {
-                if state.phase == VehiclePhase::Driving
-                    && let Some(did) = state.active_drive_id.take()
-                {
-                    effects.push(Effect::FlushPositions);
-                    effects.push(Effect::CloseDrive { drive_id: did });
-                    effects.push(Effect::DisconnectStream);
+                if state.phase == VehiclePhase::Driving {
+                    close_pending_activities(&mut state, &mut effects);
+                    disconnect_stream(&mut state, &mut effects);
                     state.phase = VehiclePhase::Start;
-                    state.stream_connected = false;
                     state.driving_offline_polls = 0;
                     state.driving_offline_since_ms = None;
                     state.last_driving_snapshot = None;
@@ -191,6 +301,7 @@ pub fn transition(
                 return (state, effects);
             }
             if let Some(sec) = retry_after_sec {
+                state.retry_after_until_ms = Some(now_ms.saturating_add(sec.saturating_mul(1000)));
                 effects.push(Effect::ScheduleFetch {
                     after_ms: sec * 1000,
                 });
@@ -209,6 +320,7 @@ pub fn transition(
 
         InputEvent::VehicleSummary { api_state, .. } => {
             state.healthy = true;
+            state.retry_after_until_ms = None;
             match api_state.as_str() {
                 "asleep" => {
                     handle_asleep_or_offline(&mut state, VehiclePhase::Asleep, DbStateKind::Asleep, now_ms, &mut effects);
@@ -226,16 +338,26 @@ pub fn transition(
                             match state.pre_online_check {
                                 PreOnlineCheck::Idle => {
                                     state.pre_online_check = PreOnlineCheck::Probing;
-                                    state.stream_connected = true;
                                     effects.push(Effect::ConnectStream);
                                     effects.push(Effect::ScheduleFetch {
                                         after_ms: ASLEEP_INTERVAL_SEC * 1000,
                                     });
                                 }
                                 PreOnlineCheck::Probing => {
-                                    // Stream connected for 30s with no frame -> allow real check.
-                                    state.pre_online_check = PreOnlineCheck::ConfirmedReal;
-                                    effects.push(Effect::FetchVehicleData);
+                                    if state.stream_connected {
+                                        state.pre_online_check = PreOnlineCheck::ConfirmedReal;
+                                        emit_api_or_defer(
+                                            &state,
+                                            now_ms,
+                                            Effect::FetchVehicleData,
+                                            &mut effects,
+                                        );
+                                    } else {
+                                        effects.push(Effect::ConnectStream);
+                                        effects.push(Effect::ScheduleFetch {
+                                            after_ms: ASLEEP_INTERVAL_SEC * 1000,
+                                        });
+                                    }
                                 }
                                 PreOnlineCheck::ConfirmedFake => {
                                     effects.push(Effect::ScheduleFetch {
@@ -243,33 +365,71 @@ pub fn transition(
                                     });
                                 }
                                 PreOnlineCheck::ConfirmedReal => {
-                                    effects.push(Effect::FetchVehicleData);
+                                    emit_api_or_defer(
+                                        &state,
+                                        now_ms,
+                                        Effect::FetchVehicleData,
+                                        &mut effects,
+                                    );
                                 }
                             }
                         } else {
-                            effects.push(Effect::FetchVehicleData);
+                            emit_api_or_defer(
+                                &state,
+                                now_ms,
+                                Effect::FetchVehicleData,
+                                &mut effects,
+                            );
                         }
                     }
                     VehiclePhase::Suspended => {
-                        // Still online when suspended timer woke: check activity via FetchVehicleData only if non-streaming,
-                        // or keep suspended polling interval.
-                        if settings.use_streaming_api && !state.stream_connected {
-                            state.stream_connected = true;
-                            effects.push(Effect::ConnectStream);
+                        if settings.use_streaming_api {
+                            if !state.stream_connected {
+                                effects.push(Effect::ConnectStream);
+                            }
+                            let suspend_sec = settings.suspend_min.max(1) as u64 * 60;
+                            effects.push(Effect::ScheduleFetch {
+                                after_ms: suspend_sec * 1000,
+                            });
+                        } else {
+                            emit_api_or_defer(
+                                &state,
+                                now_ms,
+                                Effect::FetchVehicleData,
+                                &mut effects,
+                            );
                         }
-                        let suspend_sec = settings.suspend_min.max(1) as u64 * 60;
-                        effects.push(Effect::ScheduleFetch {
-                            after_ms: suspend_sec * 1000,
-                        });
                     }
                     VehiclePhase::Start => {
-                        effects.push(Effect::FetchVehicleData);
+                        if settings.use_streaming_api {
+                            state.phase = VehiclePhase::Offline;
+                            state.pre_online_check = PreOnlineCheck::Probing;
+                            effects.push(Effect::ConnectStream);
+                            effects.push(Effect::BroadcastSummary);
+                            effects.push(Effect::ScheduleFetch {
+                                after_ms: ASLEEP_INTERVAL_SEC * 1000,
+                            });
+                        } else {
+                            emit_api_or_defer(
+                                &state,
+                                now_ms,
+                                Effect::FetchVehicleData,
+                                &mut effects,
+                            );
+                        }
                     }
                     VehiclePhase::Online
                     | VehiclePhase::Driving
                     | VehiclePhase::Charging
                     | VehiclePhase::Updating => {
-                        effects.push(Effect::FetchVehicleData);
+                        let wait_sec = if settings.use_streaming_api {
+                            ASLEEP_INTERVAL_SEC
+                        } else {
+                            10
+                        };
+                        effects.push(Effect::ScheduleFetch {
+                            after_ms: wait_sec * 1000,
+                        });
                     }
                 },
                 _ => {
@@ -298,17 +458,61 @@ pub fn transition(
         InputEvent::VehicleOnline(data) | InputEvent::VehicleData(data) => {
             process_vehicle_data(&mut state, &data, now_ms, settings, &mut effects);
         }
+
+        InputEvent::IncompleteVehicleData => {
+            if matches!(state.phase, VehiclePhase::Asleep | VehiclePhase::Offline) {
+                state.pre_online_check = PreOnlineCheck::Idle;
+                disconnect_stream(&mut state, &mut effects);
+            }
+            let wait_sec = if settings.use_streaming_api {
+                ASLEEP_INTERVAL_SEC
+            } else {
+                10
+            };
+            effects.push(Effect::ScheduleFetch {
+                after_ms: wait_sec * 1000,
+            });
+        }
     }
 
     (state, effects)
 }
 
+fn start_drive_from_stream(
+    state: &mut VehicleState,
+    frame: crate::types::StreamSnapshot,
+    now_ms: MonoMs,
+    effects: &mut Effects,
+) {
+    let ts_ms = Some(frame.timestamp_ms);
+    state.phase = VehiclePhase::Driving;
+    state.last_used_ms = now_ms;
+    state.state_started_ms = now_ms;
+    state.suppress_stream_charge_detect = false;
+    state.newest_drive_pos_ts_ms = ts_ms;
+    if let Some(did) = state.active_drive_id {
+        if frame.latitude.is_some() && frame.longitude.is_some() {
+            effects.push(Effect::RecordStreamPosition {
+                drive_id: Some(did),
+                frame: Box::new(frame),
+            });
+        }
+    } else {
+        effects.push(Effect::StartDrive {
+            ts_ms,
+            initial_frame: Some(Box::new(frame)),
+        });
+    }
+    emit_api_or_defer(state, now_ms, Effect::FetchVehicleData, effects);
+    effects.push(Effect::BroadcastSummary);
+    effects.push(Effect::ScheduleFetch {
+        after_ms: DEFAULT_INTERVAL_SEC * 1000,
+    });
+}
+
 fn handle_driving_offline(state: &mut VehicleState, now_ms: MonoMs, effects: &mut Effects) {
     state.pre_online_check = PreOnlineCheck::Idle;
-    if state.stream_connected {
-        state.stream_connected = false;
-        effects.push(Effect::DisconnectStream);
-    }
+    disconnect_stream(state, effects);
     if state.driving_offline_since_ms.is_none() {
         state.driving_offline_since_ms = Some(now_ms as i64);
     }
@@ -321,9 +525,9 @@ fn handle_driving_offline(state: &mut VehicleState, now_ms: MonoMs, effects: &mu
         if let Some(did) = state.active_drive_id.take() {
             effects.push(Effect::FlushPositions);
             effects.push(Effect::CloseDrive { drive_id: did });
-            effects.push(Effect::BroadcastSummary);
         }
-        effects.push(Effect::ScheduleFetch { after_ms: 30_000 });
+        state.newest_drive_pos_ts_ms = None;
+        transition_to_sleep(state, VehiclePhase::Offline, DbStateKind::Offline, now_ms, effects);
         return;
     }
 
@@ -343,14 +547,18 @@ fn process_vehicle_data(
     effects: &mut Effects,
 ) {
     state.healthy = true;
-    if let (Some(ts), Some(last_ts)) = (data.timestamp_ms, state.last_payload_ts_ms)
+    state.retry_after_until_ms = None;
+    if let (Some(ts), Some(last_ts)) = (data.drive.timestamp_ms, state.last_poll_ts_ms)
         && ts < last_ts
     {
-        effects.push(Effect::ScheduleFetch { after_ms: 0 });
+        effects.push(Effect::ScheduleFetch { after_ms: 5_000 });
         return;
     }
-    if let Some(ts) = data.timestamp_ms {
-        state.last_payload_ts_ms = Some(ts);
+    if let Some(ts) = data.drive.timestamp_ms {
+        state.last_poll_ts_ms = Some(ts);
+    }
+    if let Some(ts) = data.timestamp_ms.or(data.drive.timestamp_ms) {
+        state.last_payload_ts_ms = Some(state.last_payload_ts_ms.map_or(ts, |prev| prev.max(ts)));
     }
     if let Some(r) = data.charge.ideal_battery_range_km {
         state.last_ideal_range_km = Some(r);
@@ -421,37 +629,15 @@ fn handle_asleep_or_offline(
     effects: &mut Effects,
 ) {
     state.pre_online_check = PreOnlineCheck::Idle;
-    if state.stream_connected {
-        state.stream_connected = false;
-        effects.push(Effect::DisconnectStream);
-    }
+    disconnect_stream(state, effects);
 
     match state.phase {
         VehiclePhase::Driving => {
             if target == VehiclePhase::Offline {
-                if state.driving_offline_polls < 15 {
-                    state.driving_offline_polls += 1;
-                    state.last_used_ms = now_ms;
-                    if state.driving_offline_since_ms.is_none() {
-                        state.driving_offline_since_ms = state.last_payload_ts_ms;
-                    }
-                    effects.push(Effect::ScheduleFetch { after_ms: 5_000 });
-                    return;
-                }
-                let elapsed_min = state
-                    .driving_offline_since_ms
-                    .zip(state.last_payload_ts_ms)
-                    .map(|(since, now)| (now - since) / 60_000)
-                    .unwrap_or(0);
-                if elapsed_min < DRIVE_TIMEOUT_MIN {
-                    effects.push(Effect::ScheduleFetch { after_ms: 30_000 });
-                    return;
-                }
+                handle_driving_offline(state, now_ms, effects);
+                return;
             }
-            if let Some(did) = state.active_drive_id.take() {
-                effects.push(Effect::FlushPositions);
-                effects.push(Effect::CloseDrive { drive_id: did });
-            }
+            close_pending_activities(state, effects);
             transition_to_sleep(state, target, db_kind, now_ms, effects);
         }
         VehiclePhase::Charging => {
@@ -460,13 +646,16 @@ fn handle_asleep_or_offline(
                 effects.push(Effect::ScheduleFetch { after_ms: 10_000 });
                 return;
             }
-            if let Some(cid) = state.active_charging_id.take() {
-                effects.push(Effect::CompleteCharging { charging_id: cid });
-            }
+            close_pending_activities(state, effects);
             transition_to_sleep(state, target, db_kind, now_ms, effects);
         }
         VehiclePhase::Updating => {
-            effects.push(Effect::ScheduleFetch { after_ms: 10_000 });
+            if target == VehiclePhase::Offline {
+                effects.push(Effect::ScheduleFetch { after_ms: 10_000 });
+                return;
+            }
+            close_pending_activities(state, effects);
+            transition_to_sleep(state, target, db_kind, now_ms, effects);
         }
         p if p == target => {
             let next_interval = (state.asleep_interval_sec * 2).min(ASLEEP_INTERVAL_SEC);
@@ -477,6 +666,7 @@ fn handle_asleep_or_offline(
             });
         }
         _ => {
+            close_pending_activities(state, effects);
             transition_to_sleep(state, target, db_kind, now_ms, effects);
         }
     }
@@ -495,6 +685,7 @@ fn transition_to_sleep(
     state.driving_offline_polls = 0;
     state.driving_offline_since_ms = None;
     state.last_driving_snapshot = None;
+    state.last_poll_ts_ms = None;
     effects.push(Effect::FlushPositions);
     effects.push(Effect::RecordDbState {
         status: db_kind,
@@ -517,10 +708,11 @@ fn handle_vehicle_data(
     let ts_ms = data.timestamp_ms;
 
     // Transition from Start/Asleep/Offline/Suspended into Online first
-    if matches!(
+    let entered_online = matches!(
         state.phase,
         VehiclePhase::Start | VehiclePhase::Asleep | VehiclePhase::Offline
-    ) {
+    );
+    if entered_online {
         state.phase = VehiclePhase::Online;
         state.last_used_ms = now_ms;
         state.state_started_ms = now_ms;
@@ -529,7 +721,6 @@ fn handle_vehicle_data(
             ts_ms,
         });
         if settings.use_streaming_api && !state.stream_connected {
-            state.stream_connected = true;
             effects.push(Effect::ConnectStream);
         }
     }
@@ -551,6 +742,13 @@ fn handle_vehicle_data(
                 state.driving_offline_polls = 0;
                 state.driving_offline_since_ms = None;
                 state.last_driving_snapshot = Some(Box::new(data.clone()));
+                if let Some(ts) = ts_ms {
+                    state.newest_drive_pos_ts_ms = Some(
+                        state
+                            .newest_drive_pos_ts_ms
+                            .map_or(ts, |prev| prev.max(ts)),
+                    );
+                }
                 effects.push(Effect::RecordPosition {
                     drive_id: state.active_drive_id,
                 });
@@ -558,6 +756,16 @@ fn handle_vehicle_data(
                 effects.push(Effect::ScheduleFetch {
                     after_ms: interval_ms,
                 });
+            } else if state
+                .newest_drive_pos_ts_ms
+                .is_some_and(|s_ts| ts_ms.is_none_or(|p_ts| p_ts < s_ts))
+            {
+                // Ignore a REST poll whose timestamp strictly predates the newest stream moving frame.
+                effects.push(Effect::RecordPosition {
+                    drive_id: state.active_drive_id,
+                });
+                effects.push(Effect::BroadcastSummary);
+                effects.push(Effect::ScheduleFetch { after_ms: 2_000 });
             } else {
                 // End of drive
                 effects.push(Effect::RecordPosition {
@@ -573,8 +781,9 @@ fn handle_vehicle_data(
                 state.driving_offline_polls = 0;
                 state.driving_offline_since_ms = None;
                 state.last_driving_snapshot = None;
+                state.newest_drive_pos_ts_ms = None;
                 // Re-evaluate new activity (e.g. plugged in right after parking)
-                dispatch_online_activity(state, data, now_ms, settings, effects);
+                dispatch_online_activity(state, data, now_ms, settings, false, effects);
             }
         }
         VehiclePhase::Charging => {
@@ -599,7 +808,10 @@ fn handle_vehicle_data(
                 }
                 state.phase = VehiclePhase::Online;
                 state.state_started_ms = now_ms;
-                dispatch_online_activity(state, data, now_ms, settings, effects);
+                if settings.use_streaming_api && !state.stream_connected {
+                    effects.push(Effect::ConnectStream);
+                }
+                dispatch_online_activity(state, data, now_ms, settings, false, effects);
             }
         }
         VehiclePhase::Updating => {
@@ -616,7 +828,10 @@ fn handle_vehicle_data(
                         effects.push(Effect::CancelUpdate { update_id: uid });
                     }
                     state.phase = VehiclePhase::Online;
-                    dispatch_online_activity(state, data, now_ms, settings, effects);
+                    if settings.use_streaming_api && !state.stream_connected {
+                        effects.push(Effect::ConnectStream);
+                    }
+                    dispatch_online_activity(state, data, now_ms, settings, false, effects);
                 }
                 _ => {
                     if let Some(uid) = state.active_update_id.take() {
@@ -627,12 +842,15 @@ fn handle_vehicle_data(
                         });
                     }
                     state.phase = VehiclePhase::Online;
-                    dispatch_online_activity(state, data, now_ms, settings, effects);
+                    if settings.use_streaming_api && !state.stream_connected {
+                        effects.push(Effect::ConnectStream);
+                    }
+                    dispatch_online_activity(state, data, now_ms, settings, false, effects);
                 }
             }
         }
         VehiclePhase::Online | VehiclePhase::Suspended => {
-            dispatch_online_activity(state, data, now_ms, settings, effects);
+            dispatch_online_activity(state, data, now_ms, settings, entered_online, effects);
         }
         VehiclePhase::Start | VehiclePhase::Asleep | VehiclePhase::Offline => {}
     }
@@ -643,18 +861,17 @@ fn dispatch_online_activity(
     data: &VehicleDataSnapshot,
     now_ms: MonoMs,
     settings: &CarSettings,
+    entered_online: bool,
     effects: &mut Effects,
 ) {
     let ts_ms = data.timestamp_ms;
 
     if data.update_status.as_deref() == Some("installing") {
+        close_pending_activities(state, effects);
         state.phase = VehiclePhase::Updating;
         state.last_used_ms = now_ms;
         state.state_started_ms = now_ms;
-        if state.stream_connected {
-            state.stream_connected = false;
-            effects.push(Effect::DisconnectStream);
-        }
+        disconnect_stream(state, effects);
         effects.push(Effect::StartUpdate { ts_ms });
         effects.push(Effect::BroadcastSummary);
         effects.push(Effect::ScheduleFetch { after_ms: 15_000 });
@@ -667,11 +884,26 @@ fn dispatch_online_activity(
         .as_deref()
         .is_some_and(|s| matches!(s, "D" | "N" | "R"))
     {
+        if let Some(cid) = state.active_charging_id.take() {
+            effects.push(Effect::CompleteCharging { charging_id: cid });
+        }
         state.phase = VehiclePhase::Driving;
         state.last_used_ms = now_ms;
         state.state_started_ms = now_ms;
+        state.suppress_stream_charge_detect = false;
+        state.newest_drive_pos_ts_ms = ts_ms;
         state.last_driving_snapshot = Some(Box::new(data.clone()));
-        effects.push(Effect::StartDrive { ts_ms });
+        if settings.use_streaming_api && !state.stream_connected {
+            effects.push(Effect::ConnectStream);
+        }
+        if let Some(did) = state.active_drive_id {
+            effects.push(Effect::RecordPosition { drive_id: Some(did) });
+        } else {
+            effects.push(Effect::StartDrive {
+                ts_ms,
+                initial_frame: None,
+            });
+        }
         effects.push(Effect::BroadcastSummary);
         let interval_ms = if state.stream_connected {
             DEFAULT_INTERVAL_SEC * 1000
@@ -690,20 +922,34 @@ fn dispatch_online_activity(
         .as_deref()
         .is_some_and(|s| matches!(s, "Starting" | "Charging"))
     {
+        if let Some(did) = state.active_drive_id.take() {
+            effects.push(Effect::FlushPositions);
+            effects.push(Effect::CloseDrive { drive_id: did });
+        }
+        state.newest_drive_pos_ts_ms = None;
         state.phase = VehiclePhase::Charging;
         state.last_used_ms = now_ms;
         state.state_started_ms = now_ms;
-        if state.stream_connected {
-            state.stream_connected = false;
-            effects.push(Effect::DisconnectStream);
+        state.suppress_stream_charge_detect = false;
+        disconnect_stream(state, effects);
+        if let Some(cid) = state.active_charging_id {
+            effects.push(Effect::RecordCharge { charging_id: cid });
+        } else {
+            effects.push(Effect::StartCharging { ts_ms });
         }
-        effects.push(Effect::StartCharging { ts_ms });
         effects.push(Effect::BroadcastSummary);
         effects.push(Effect::ScheduleFetch { after_ms: 5_000 });
         return;
     }
 
+    close_pending_activities(state, effects);
+    state.suppress_stream_charge_detect = data.drive.power_kw.is_some_and(|p| p < 0);
+
     try_to_suspend(state, data, now_ms, settings, effects);
+    if entered_online && state.phase == VehiclePhase::Online {
+        effects.push(Effect::RecordPosition { drive_id: None });
+        effects.push(Effect::FlushPositions);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

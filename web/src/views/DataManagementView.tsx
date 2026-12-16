@@ -94,7 +94,11 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
     try {
       await act.run();
     } catch (e) {
-      setNotice(`Operation failed: ${(e as Error).message}`);
+      setNotice(
+        lang === 'zh'
+          ? `操作失败：${(e as Error).message}`
+          : `Operation failed: ${(e as Error).message}`
+      );
     } finally {
       setBusy(null);
     }
@@ -119,7 +123,11 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
       setVerifyMap((m) => ({ ...m, [filename]: res }));
       setNotice(
         res.ok
-          ? `${filename} verified (${fmtBytes(res.uncompressed_bytes)} uncompressed)`
+          ? lang === 'zh'
+            ? `${filename} 校验通过（解压后 ${fmtBytes(res.uncompressed_bytes)}）`
+            : `${filename} verified (${fmtBytes(res.uncompressed_bytes)} uncompressed)`
+          : lang === 'zh'
+          ? `${filename} 校验失败：${res.message}`
           : `${filename} verification failed: ${res.message}`
       );
     } catch (e) {
@@ -164,7 +172,7 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                 <div class="box py-2 px-3 mb-0">
                   <div class="is-size-7 has-text-grey">{t.table_name}</div>
                   <div class="is-size-6 has-text-weight-semibold is-tabular">
-                    {t.row_estimate.toLocaleString()} rows
+                    {t.row_estimate.toLocaleString()} {lang === 'zh' ? '行' : 'rows'}
                   </div>
                   <div class="is-size-7 has-text-grey is-tabular">{fmtBytes(t.total_bytes)}</div>
                 </div>
@@ -180,9 +188,13 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
             <h3 class="title is-6 mb-1">{t(lang, 'dm.local_title')}</h3>
             <p class="is-size-7 has-text-grey">
               {backups?.enabled
-                ? `Dir: ${backups.backup_dir} · ${
-                    backups.schedule_hours > 0 ? `${backups.schedule_hours}h` : lang === 'zh' ? '仅手动' : 'Manual only'
-                  } · Keep ${backups.retention_count}`
+                ? `${lang === 'zh' ? '目录' : 'Dir'}: ${backups.backup_dir} · ${
+                    backups.schedule_hours > 0
+                      ? `${backups.schedule_hours}h`
+                      : lang === 'zh'
+                      ? '仅手动'
+                      : 'Manual only'
+                  } · ${lang === 'zh' ? `保留 ${backups.retention_count} 份` : `Keep ${backups.retention_count}`}`
                 : 'BACKUP_DIR not configured'}
             </p>
           </div>
@@ -325,7 +337,11 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                             : `Merge Drive #${item.c.first_id} and #${item.c.second_id} and recalculate distance, efficiency, and elevation?`,
                           async () => {
                             const res = await dataApi.mergeDrives([item.c.first_id, item.c.second_id]);
-                            setNotice(`Merged into Drive #${res.kept_drive_id} (${res.distance_km?.toFixed(2) ?? '—'} km)`);
+                            setNotice(
+                              lang === 'zh'
+                                ? `已合并至行程 #${res.kept_drive_id}（${res.distance_km?.toFixed(2) ?? '—'} km）`
+                                : `Merged into Drive #${res.kept_drive_id} (${res.distance_km?.toFixed(2) ?? '—'} km)`
+                            );
                             await refreshAll();
                           }
                         )
@@ -359,7 +375,11 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                             : `Merge Charge #${item.c.first_id} and #${item.c.second_id} and recalculate cost & efficiency?`,
                           async () => {
                             const res = await dataApi.mergeCharges([item.c.first_id, item.c.second_id]);
-                            setNotice(`Merged into Charge #${res.kept_charge_id} (+${res.energy_added_kwh ?? '—'} kWh)`);
+                            setNotice(
+                              lang === 'zh'
+                                ? `已合并至充电 #${res.kept_charge_id}（+${res.energy_added_kwh ?? '—'} kWh）`
+                                : `Merged into Charge #${res.kept_charge_id} (+${res.energy_added_kwh ?? '—'} kWh)`
+                            );
                             await refreshAll();
                           }
                         )
@@ -395,7 +415,11 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                         : `Close/clean ${report.orphan_drives.length} unclosed drive records?`,
                       async () => {
                         const res = await dataApi.repairOrphanDrives(report.orphan_drives.map((d) => d.id));
-                        setNotice(`Repaired drives: ${res.closed} closed, ${res.deleted} empty removed`);
+                        setNotice(
+                          lang === 'zh'
+                            ? `已修复行程：闭合 ${res.closed} 条，清理空壳 ${res.deleted} 条`
+                            : `Repaired drives: ${res.closed} closed, ${res.deleted} empty removed`
+                        );
                         await refreshAll();
                       }
                     )
@@ -416,7 +440,11 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                         : `Complete/clean ${report.orphan_charges.length} unclosed charge records?`,
                       async () => {
                         const res = await dataApi.repairOrphanCharges(report.orphan_charges.map((c) => c.id));
-                        setNotice(`Repaired charges: ${res.completed} completed, ${res.deleted} empty removed`);
+                        setNotice(
+                          lang === 'zh'
+                            ? `已修复充电：补全 ${res.completed} 条，清理空壳 ${res.deleted} 条`
+                            : `Repaired charges: ${res.completed} completed, ${res.deleted} empty removed`
+                        );
                         await refreshAll();
                       }
                     )
@@ -472,7 +500,11 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                         : `Delete ${selectedShort.length} short drive records? (Raw positions remain intact.)`,
                       async () => {
                         const res = await dataApi.deleteDrives(selectedShort);
-                        setNotice(`Removed ${res.deleted} short drives`);
+                        setNotice(
+                          lang === 'zh'
+                            ? `已清理 ${res.deleted} 条极短行程`
+                            : `Removed ${res.deleted} short drives`
+                        );
                         await refreshAll();
                       }
                     )
@@ -563,7 +595,9 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                   async () => {
                     const res = await dataApi.mergeCars(srcCar, dstCar, deleteSourceCar);
                     setNotice(
-                      `Merged ${res.moved_drives} drives, ${res.moved_charges} charges, ${res.moved_positions} positions`
+                      lang === 'zh'
+                        ? `已跨车合并 ${res.moved_drives} 次行程、${res.moved_charges} 次充电、${res.moved_positions} 个定位点`
+                        : `Merged ${res.moved_drives} drives, ${res.moved_charges} charges, ${res.moved_positions} positions`
                     );
                     onCarsChanged?.();
                     await refreshAll();
