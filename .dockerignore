@@ -1,0 +1,11 @@
+.git
+.upstream_ref
+target
+web/node_modules
+web/dist
+*.log
+.env
+.env.local
+backups
+import
+.DS_Store

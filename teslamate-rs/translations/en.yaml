@@ -1,20 +1,31 @@
 configuration:
+  database_mode:
+    name: Database Mode
+    description: "'embedded' runs an ultra-lean built-in PostgreSQL 17 instance inside /data/pgdata (zero setup). 'external' connects to an existing PostgreSQL server."
+  postgres_shared_buffers_mb:
+    name: Embedded PostgreSQL Shared Buffers (MB)
+    description: Memory buffer allocated to embedded PostgreSQL (recommended 32 MB on 1-2 GB SBCs, 64-128 MB on larger hosts).
   database_host:
-    name: PostgreSQL Host
-    description: Hostname or IP of PostgreSQL server (e.g. core-postgres or 192.168.1.x).
+    name: PostgreSQL Host (External Mode)
+    description: Hostname or IP of external PostgreSQL server (ignored in embedded mode).
   database_port:
-    name: PostgreSQL Port
+    name: PostgreSQL Port (External Mode)
+    description: TCP port of external PostgreSQL server (ignored in embedded mode).
   database_name:
     name: Database Name
+    description: Target PostgreSQL database name (default teslamate).
   database_user:
     name: Database User
+    description: PostgreSQL login role (needs SUPERUSER on initial Ecto geo-extension setup).
   database_pass:
     name: Database Password
+    description: Optional in embedded mode (auto-generated in /data/.pg_pass if blank); required in external mode.
   database_ssl:
-    name: PostgreSQL SSL Mode
+    name: PostgreSQL SSL Mode (External Mode)
+    description: Enable TLS verification skip ('noverify') when connecting to SSL-enabled external PostgreSQL.
   encryption_key:
     name: Encryption Key
-    description: Existing TeslaMate ENCRYPTION_KEY (Cloak AES.GCM.V1 compatible).
+    description: Existing TeslaMate ENCRYPTION_KEY (Cloak AES.GCM.V1). Optional in embedded mode (auto-generated in /data/.encryption_key if blank); required in external mode.
   mqtt_enabled:
     name: Enable MQTT
   mqtt_host:

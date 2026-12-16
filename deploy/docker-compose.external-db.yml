@@ -1,0 +1,42 @@
+# Minimal Grafana-free Compose for connecting to an existing PostgreSQL instance
+# (e.g., native host PostgreSQL, NAS Synology/QNAP PostgreSQL, or official TeslaMate DB migration).
+services:
+  teslamate-rs:
+    image: ghcr.io/elvin-li/teslamate-rs:latest
+    build: ..
+    container_name: teslamate-rs
+    restart: unless-stopped
+    environment:
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set ENCRYPTION_KEY in .env}
+      DATABASE_USER: ${DATABASE_USER:-${POSTGRES_USER:-teslamate}}
+      DATABASE_PASS: ${DATABASE_PASS:-${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD or DATABASE_PASS in .env}}
+      DATABASE_NAME: ${DATABASE_NAME:-${POSTGRES_DB:-teslamate}}
+      DATABASE_HOST: ${DATABASE_HOST:-host.docker.internal}
+      DATABASE_PORT: ${DATABASE_PORT:-5432}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-3}
+      DATABASE_SSL: ${DATABASE_SSL:-false}
+      MQTT_HOST: ${MQTT_HOST:-host.docker.internal}
+      MQTT_PORT: ${MQTT_PORT:-1883}
+      MQTT_USERNAME: ${MQTT_USERNAME:-}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      MQTT_NAMESPACE: ${MQTT_NAMESPACE:-}
+      MQTT_HOME_ASSISTANT_DISCOVERY: ${MQTT_HOME_ASSISTANT_DISCOVERY:-false}
+      BACKUP_DIR: /backups
+      BACKUP_SCHEDULE_HOURS: ${BACKUP_SCHEDULE_HOURS:-0}
+      BACKUP_RETENTION_COUNT: ${BACKUP_RETENTION_COUNT:-14}
+      IMPORT_DIR: /import
+      TZ: ${TZ:-Asia/Shanghai}
+      PORT: ${PORT:-4000}
+    volumes:
+      - ../backups:/backups
+      - ../import:/import
+    ports:
+      - "${PORT:-4000}:${PORT:-4000}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 64m

@@ -1,4 +1,4 @@
-# Stage 1: Build Preact + uPlot + Leaflet Canvas frontend
+# Stage 1: Build Preact + Bulma + ECharts + Leaflet Canvas frontend
 FROM node:22-alpine AS web-builder
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
@@ -12,6 +12,7 @@ RUN apk add --no-cache musl-dev
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY migrations_ecto/ ./migrations_ecto/
+COPY dashboards_builtin/ ./dashboards_builtin/
 COPY tests/fixtures/ ./tests/fixtures/
 COPY crates/ ./crates/
 COPY --from=web-builder /app/web/dist ./web/dist

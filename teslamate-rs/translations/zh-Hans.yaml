@@ -1,0 +1,55 @@
+configuration:
+  database_mode:
+    name: 数据库运行模式
+    description: "embedded：内置轻量 PostgreSQL 17（/data/pgdata 持久化，零配置开箱即用）；external：连接外部已有 PostgreSQL。"
+  postgres_shared_buffers_mb:
+    name: 内置 PostgreSQL 共享缓存 (MB)
+    description: 仅在 embedded 模式下生效（1–2GB 内存设备推荐 32 MB，大内存设备可设 64–128 MB）。
+  database_host:
+    name: 外部 PostgreSQL 主机地址
+    description: 外部数据库主机名或 IP（仅 external 模式生效）。
+  database_port:
+    name: 外部 PostgreSQL 端口
+    description: 外部数据库端口（默认 5432，仅 external 模式生效）。
+  database_name:
+    name: 数据库名称
+    description: PostgreSQL 目标数据库名（默认 teslamate）。
+  database_user:
+    name: 数据库用户名
+    description: PostgreSQL 登录角色名（首次初始化地理扩展迁移需要 SUPERUSER 权限）。
+  database_pass:
+    name: 数据库密码
+    description: embedded 模式下留空将自动生成并持久化到 /data/.pg_pass；external 模式请填写实际密码。
+  database_ssl:
+    name: 外部 PostgreSQL SSL 模式
+    description: 连接启用 SSL 的外部数据库时可设为 noverify。
+  encryption_key:
+    name: 令牌加密密钥 (ENCRYPTION_KEY)
+    description: 兼容官方 TeslaMate Vault (AES.GCM.V1)。embedded 模式留空将自动生成（请妥善备份）；从官方迁移请填原有密钥以实现免重登。
+  mqtt_enabled:
+    name: 启用 MQTT 与 HA 实体发现
+  mqtt_host:
+    name: MQTT 服务器覆盖地址
+    description: 留空将自动发现 Home Assistant Supervisor 中的 Mosquitto 服务。
+  mqtt_port:
+    name: MQTT 端口
+  mqtt_username:
+    name: MQTT 用户名
+  mqtt_password:
+    name: MQTT 密码
+  mqtt_namespace:
+    name: MQTT 主题命名空间
+  mqtt_home_assistant_discovery:
+    name: Home Assistant MQTT 自动发现
+  mqtt_home_assistant_discovery_prefix:
+    name: 自动发现前缀
+  backup_schedule_hours:
+    name: 本地定时自动备份间隔（小时）
+    description: 设为 0 表示关闭定时自动备份，仅按需手动备份或使用云盘增量备份。
+  backup_retention_count:
+    name: 定时备份保留份数
+    description: 仅清理定时自动备份，手动触发的备份不会被自动删除。
+  disable_terrain:
+    name: 关闭 SRTM 地形海拔回填
+  tz:
+    name: 时区

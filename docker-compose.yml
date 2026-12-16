@@ -1,18 +1,63 @@
-# Minimal Grafana-free Compose compatible with official TeslaMate .env variables
+# Ultra-lean TeslaMate-RS stack (Grafana-free, low-RAM PostgreSQL 17, optional Mosquitto)
+# Compatible with official TeslaMate .env variables (DATABASE_* / POSTGRES_*, ENCRYPTION_KEY).
 services:
-  teslamate-rs:
-    build: .
-    image: teslamate-rs:latest
-    container_name: teslamate-rs
+  database:
+    image: postgres:17-alpine
+    container_name: teslamate-db
     restart: unless-stopped
     environment:
-      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      POSTGRES_USER: ${DATABASE_USER:-${POSTGRES_USER:-teslamate}}
+      POSTGRES_PASSWORD: ${DATABASE_PASS:-${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD or DATABASE_PASS in .env}}
+      POSTGRES_DB: ${DATABASE_NAME:-${POSTGRES_DB:-teslamate}}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-32MB}
+      - -c
+      - max_connections=20
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - effective_cache_size=128MB
+      - -c
+      - jit=off
+      - -c
+      - wal_compression=on
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - autovacuum_max_workers=2
+      - -c
+      - autovacuum_naptime=5min
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    volumes:
+      - teslamate-db:/var/lib/postgresql/data
+    mem_limit: 192m
+
+  teslamate-rs:
+    image: ghcr.io/elvin-li/teslamate-rs:latest
+    build: .
+    container_name: teslamate-rs
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set ENCRYPTION_KEY in .env}
       DATABASE_USER: ${DATABASE_USER:-${POSTGRES_USER:-teslamate}}
-      DATABASE_PASS: ${DATABASE_PASS:-${POSTGRES_PASSWORD}}
+      DATABASE_PASS: ${DATABASE_PASS:-${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD or DATABASE_PASS in .env}}
       DATABASE_NAME: ${DATABASE_NAME:-${POSTGRES_DB:-teslamate}}
       DATABASE_HOST: ${DATABASE_HOST:-database}
       DATABASE_PORT: ${DATABASE_PORT:-5432}
       DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-3}
+      DATABASE_SSL: ${DATABASE_SSL:-false}
       MQTT_HOST: ${MQTT_HOST:-mosquitto}
       MQTT_PORT: ${MQTT_PORT:-1883}
       MQTT_USERNAME: ${MQTT_USERNAME:-}
@@ -23,7 +68,7 @@ services:
       BACKUP_SCHEDULE_HOURS: ${BACKUP_SCHEDULE_HOURS:-0}
       BACKUP_RETENTION_COUNT: ${BACKUP_RETENTION_COUNT:-14}
       IMPORT_DIR: /import
-      TZ: ${TZ:-UTC}
+      TZ: ${TZ:-Asia/Shanghai}
       PORT: ${PORT:-4000}
     volumes:
       - ./backups:/backups
@@ -35,3 +80,20 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    mem_limit: 64m
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: teslamate-mqtt
+    profiles: ["mqtt"]
+    restart: unless-stopped
+    command: mosquitto -c /mosquitto-no-auth.conf
+    ports:
+      - "1883:1883"
+    volumes:
+      - mosquitto-data:/mosquitto/data
+    mem_limit: 32m
+
+volumes:
+  teslamate-db:
+  mosquitto-data:

@@ -142,6 +142,10 @@ fn main() {
     collect_files(&dash_dir, &dash_dir, &mut dash_files);
     dash_files.retain(|(rel, _)| rel.ends_with(".json"));
     dash_files.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        !dash_files.is_empty(),
+        "dashboards_builtin/ must contain built-in Grafana JSON files (ensure Dockerfile copies dashboards_builtin/)"
+    );
 
     let mut dash_rs = String::from("pub static BUILTIN_DASHBOARDS: &[(&str, &[u8])] = &[\n");
     for (idx, (rel, disk_path)) in dash_files.into_iter().enumerate() {
