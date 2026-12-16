@@ -1,0 +1,591 @@
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+use std::time::Duration;
+
+use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS, Transport};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use serde::Serialize;
+use tm_core::VehicleSummary;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use crate::home_assistant::{build_device_discovery_message, legacy_discovery_topics};
+
+const OFFLINE_BUFFER_SIZE: usize = 1024;
+
+#[derive(Clone, Debug)]
+pub struct MqttConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub namespace: Option<String>,
+    pub tls: bool,
+    pub tls_accept_invalid_certs: bool,
+    pub default_geofence: Option<String>,
+    pub discovery_enabled: bool,
+    pub discovery_prefix: String,
+    pub unit_of_length: String,
+    pub unit_of_temperature: String,
+    pub unit_of_pressure: String,
+}
+
+impl Default for MqttConfig {
+    fn default() -> Self {
+        Self {
+            host: "localhost".to_owned(),
+            port: 1883,
+            username: None,
+            password: None,
+            namespace: None,
+            tls: false,
+            tls_accept_invalid_certs: false,
+            default_geofence: None,
+            discovery_enabled: false,
+            discovery_prefix: "homeassistant".to_owned(),
+            unit_of_length: "km".to_owned(),
+            unit_of_temperature: "C".to_owned(),
+            unit_of_pressure: "bar".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MqttCommand {
+    SuspendLogging { car_id: i16 },
+    ResumeLogging { car_id: i16 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutgoingMessage {
+    pub topic: String,
+    pub payload: String,
+    pub retain: bool,
+    pub qos: u8,
+}
+
+/// Topic-level value-hash dirty checker so unchanged telemetry fields never
+/// trigger redundant MQTT packets on the LAN.
+#[derive(Debug, Default)]
+pub struct DirtyTracker {
+    last_hashes: FxHashMap<String, u64>,
+}
+
+impl DirtyTracker {
+    pub fn should_publish(&mut self, topic: &str, payload: &str, force_always: bool) -> bool {
+        let mut h = FxHasher::default();
+        payload.hash(&mut h);
+        let digest = h.finish();
+        if force_always {
+            self.last_hashes.insert(topic.to_owned(), digest);
+            return true;
+        }
+        match self.last_hashes.get(topic) {
+            Some(&prev) if prev == digest => false,
+            _ => {
+                self.last_hashes.insert(topic.to_owned(), digest);
+                true
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.last_hashes.clear();
+    }
+}
+
+pub fn build_topic(namespace: Option<&str>, car_id: i16, key: &str) -> String {
+    match namespace.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ns) => format!("teslamate/{ns}/cars/{car_id}/{key}"),
+        None => format!("teslamate/cars/{car_id}/{key}"),
+    }
+}
+
+pub fn build_command_subscription(namespace: Option<&str>) -> String {
+    match namespace.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ns) => format!("teslamate/{ns}/cars/+/command/logging"),
+        None => "teslamate/cars/+/command/logging".to_owned(),
+    }
+}
+
+pub fn parse_command_topic(
+    namespace: Option<&str>,
+    topic: &str,
+    payload: &[u8],
+) -> Option<MqttCommand> {
+    let prefix = match namespace.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ns) => format!("teslamate/{ns}/cars/"),
+        None => "teslamate/cars/".to_owned(),
+    };
+    let rest = topic.strip_prefix(&prefix)?;
+    let (car_str, suffix) = rest.split_once('/')?;
+    if suffix != "command/logging" {
+        return None;
+    }
+    let car_id: i16 = car_str.parse().ok()?;
+    let cmd = std::str::from_utf8(payload).ok()?.trim();
+    match cmd {
+        "suspend" => Some(MqttCommand::SuspendLogging { car_id }),
+        "resume" => Some(MqttCommand::ResumeLogging { car_id }),
+        _ => None,
+    }
+}
+
+/// Formats floats matching Elixir's `plain_float/1`: no scientific notation,
+/// whole numbers keep trailing `.0`.
+pub fn plain_float(val: f64) -> String {
+    if !val.is_finite() {
+        return String::new();
+    }
+    if val.fract() == 0.0 {
+        format!("{val:.1}")
+    } else {
+        let s = format!("{val:.6}");
+        let trimmed = s.trim_end_matches('0');
+        if trimmed.ends_with('.') {
+            format!("{trimmed}0")
+        } else {
+            trimmed.to_owned()
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LocationPayload {
+    latitude: f64,
+    longitude: f64,
+}
+
+#[derive(Serialize)]
+struct SoftwareUpdatePayload<'a> {
+    installed_version: &'a str,
+    latest_version: &'a str,
+}
+
+#[derive(Serialize)]
+struct ActiveRouteErrorPayload {
+    error: &'static str,
+}
+
+#[derive(Serialize)]
+struct ActiveRoutePayload<'a> {
+    destination: &'a str,
+    energy_at_arrival: Option<f64>,
+    miles_to_arrival: Option<f64>,
+    minutes_to_arrival: Option<f64>,
+    traffic_minutes_delay: Option<f64>,
+    location: LocationPayload,
+    error: Option<&'static str>,
+}
+
+/// Converts a `VehicleSummary` into the exact upstream MQTT topic/payload pairs
+/// from `TeslaMate.Mqtt.PubSub.VehicleSubscriber`, filtered by `DirtyTracker`.
+pub fn summary_to_messages(
+    summary: &VehicleSummary,
+    namespace: Option<&str>,
+    default_geofence: Option<&str>,
+    dirty: &mut DirtyTracker,
+) -> Vec<OutgoingMessage> {
+    let mut raw: Vec<(&str, String, bool)> = Vec::with_capacity(64);
+    fn push_opt_str<'a>(raw: &mut Vec<(&'a str, String, bool)>, k: &'a str, v: &Option<String>, retain: bool) {
+        if let Some(s) = v {
+            raw.push((k, s.clone(), retain));
+        }
+    }
+    fn push_opt_bool<'a>(raw: &mut Vec<(&'a str, String, bool)>, k: &'a str, v: Option<bool>) {
+        if let Some(b) = v {
+            raw.push((k, b.to_string(), true));
+        }
+    }
+    fn push_opt_i16<'a>(raw: &mut Vec<(&'a str, String, bool)>, k: &'a str, v: Option<i16>) {
+        if let Some(n) = v {
+            raw.push((k, n.to_string(), true));
+        }
+    }
+    fn push_opt_i32<'a>(raw: &mut Vec<(&'a str, String, bool)>, k: &'a str, v: Option<i32>) {
+        if let Some(n) = v {
+            raw.push((k, n.to_string(), true));
+        }
+    }
+    fn push_opt_f64<'a>(raw: &mut Vec<(&'a str, String, bool)>, k: &'a str, v: Option<f64>) {
+        if let Some(f) = v {
+            raw.push((k, plain_float(f), true));
+        }
+    }
+
+    raw.push(("state", summary.state.clone(), true));
+    // `healthy` is NEVER retained (upstream PR #4817) and always published.
+    raw.push(("healthy", summary.healthy.to_string(), false));
+    if summary.since_unix_ms > 0
+        && let Some(dt) = chrono::DateTime::from_timestamp_millis(summary.since_unix_ms)
+    {
+        raw.push(("since", dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), true));
+    }
+    raw.push(("vin", summary.vin.clone(), true));
+    raw.push((
+        "trim_badging",
+        summary.trim_badging.clone().unwrap_or_default(),
+        true,
+    ));
+
+    push_opt_str(&mut raw, "display_name", &summary.display_name, true);
+    push_opt_f64(&mut raw, "latitude", summary.latitude);
+    push_opt_f64(&mut raw, "longitude", summary.longitude);
+    push_opt_i32(&mut raw, "heading", summary.heading);
+    push_opt_i16(&mut raw, "elevation", summary.elevation);
+    push_opt_i16(&mut raw, "speed", summary.speed);
+    push_opt_i16(&mut raw, "power", summary.power);
+    push_opt_f64(&mut raw, "odometer", summary.odometer);
+    push_opt_str(&mut raw, "shift_state", &summary.shift_state, true);
+    push_opt_i16(&mut raw, "battery_level", summary.battery_level);
+    push_opt_i16(&mut raw, "usable_battery_level", summary.usable_battery_level);
+    push_opt_f64(&mut raw, "ideal_battery_range_km", summary.ideal_battery_range_km);
+    push_opt_f64(&mut raw, "est_battery_range_km", summary.est_battery_range_km);
+    push_opt_f64(&mut raw, "rated_battery_range_km", summary.rated_battery_range_km);
+    push_opt_str(&mut raw, "charging_state", &summary.charging_state, true);
+    push_opt_f64(&mut raw, "charge_energy_added", summary.charge_energy_added);
+    push_opt_i16(&mut raw, "charger_power", summary.charger_power);
+    push_opt_i16(&mut raw, "charger_phases", summary.charger_phases);
+    push_opt_i16(&mut raw, "charger_actual_current", summary.charger_actual_current);
+    push_opt_i16(&mut raw, "charger_voltage", summary.charger_voltage);
+    push_opt_bool(&mut raw, "charge_port_door_open", summary.charge_port_door_open);
+    push_opt_bool(&mut raw, "plugged_in", summary.plugged_in);
+    if let Some(ts) = summary.scheduled_charging_start_time
+        && let Some(dt) = chrono::DateTime::from_timestamp(ts, 0)
+    {
+        raw.push((
+            "scheduled_charging_start_time",
+            dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            true,
+        ));
+    }
+    push_opt_i16(&mut raw, "charge_limit_soc", summary.charge_limit_soc);
+    push_opt_f64(&mut raw, "time_to_full_charge", summary.time_to_full_charge);
+    push_opt_i16(&mut raw, "charge_current_request", summary.charge_current_request);
+    push_opt_i16(&mut raw, "charge_current_request_max", summary.charge_current_request_max);
+    push_opt_f64(&mut raw, "outside_temp", summary.outside_temp);
+    push_opt_f64(&mut raw, "inside_temp", summary.inside_temp);
+    push_opt_bool(&mut raw, "is_climate_on", summary.is_climate_on);
+    push_opt_bool(&mut raw, "is_preconditioning", summary.is_preconditioning);
+    push_opt_str(&mut raw, "climate_keeper_mode", &summary.climate_keeper_mode, true);
+    push_opt_bool(&mut raw, "locked", summary.locked);
+    push_opt_bool(&mut raw, "sentry_mode", summary.sentry_mode);
+    push_opt_bool(&mut raw, "is_user_present", summary.is_user_present);
+    push_opt_bool(&mut raw, "doors_open", summary.doors_open);
+    push_opt_bool(&mut raw, "driver_front_door_open", summary.driver_front_door_open);
+    push_opt_bool(&mut raw, "driver_rear_door_open", summary.driver_rear_door_open);
+    push_opt_bool(&mut raw, "passenger_front_door_open", summary.passenger_front_door_open);
+    push_opt_bool(&mut raw, "passenger_rear_door_open", summary.passenger_rear_door_open);
+    push_opt_bool(&mut raw, "windows_open", summary.windows_open);
+    push_opt_bool(&mut raw, "driver_front_window_open", summary.driver_front_window_open);
+    push_opt_bool(&mut raw, "driver_rear_window_open", summary.driver_rear_window_open);
+    push_opt_bool(&mut raw, "passenger_front_window_open", summary.passenger_front_window_open);
+    push_opt_bool(&mut raw, "passenger_rear_window_open", summary.passenger_rear_window_open);
+    push_opt_bool(&mut raw, "trunk_open", summary.trunk_open);
+    push_opt_bool(&mut raw, "frunk_open", summary.frunk_open);
+    push_opt_bool(&mut raw, "service_mode", summary.service_mode);
+    push_opt_i32(&mut raw, "center_display_state", summary.center_display_state);
+    push_opt_str(&mut raw, "version", &summary.version, true);
+    push_opt_bool(&mut raw, "update_available", summary.update_available);
+    push_opt_str(&mut raw, "update_version", &summary.update_version, true);
+    push_opt_i16(&mut raw, "download_perc", summary.download_perc);
+    push_opt_i16(&mut raw, "install_perc", summary.install_perc);
+    push_opt_f64(&mut raw, "tpms_pressure_fl", summary.tpms_pressure_fl);
+    push_opt_f64(&mut raw, "tpms_pressure_fr", summary.tpms_pressure_fr);
+    push_opt_f64(&mut raw, "tpms_pressure_rl", summary.tpms_pressure_rl);
+    push_opt_f64(&mut raw, "tpms_pressure_rr", summary.tpms_pressure_rr);
+    push_opt_bool(&mut raw, "tpms_soft_warning_fl", summary.tpms_soft_warning_fl);
+    push_opt_bool(&mut raw, "tpms_soft_warning_fr", summary.tpms_soft_warning_fr);
+    push_opt_bool(&mut raw, "tpms_soft_warning_rl", summary.tpms_soft_warning_rl);
+    push_opt_bool(&mut raw, "tpms_soft_warning_rr", summary.tpms_soft_warning_rr);
+    push_opt_str(&mut raw, "model", &summary.model, true);
+    push_opt_str(&mut raw, "exterior_color", &summary.exterior_color, true);
+    push_opt_str(&mut raw, "wheel_type", &summary.wheel_type, true);
+    push_opt_str(&mut raw, "spoiler_type", &summary.spoiler_type, true);
+
+    if let (Some(lat), Some(lon)) = (summary.latitude, summary.longitude)
+        && let Ok(json) = serde_json::to_string(&LocationPayload {
+            latitude: lat,
+            longitude: lon,
+        })
+    {
+        raw.push(("location", json, true));
+    }
+
+    if let Some(ref ver) = summary.version
+        && let Some(ref upd) = summary.update_version
+        && let Ok(json) = serde_json::to_string(&SoftwareUpdatePayload {
+            installed_version: ver,
+            latest_version: upd,
+        })
+    {
+        raw.push(("software_update", json, true));
+    }
+
+    if let Some(ref gf) = summary.geofence {
+        raw.push(("geofence", gf.clone(), true));
+    } else if let Some(def) = default_geofence {
+        raw.push(("geofence", def.to_owned(), true));
+    } else if summary.latitude.is_some() {
+        raw.push(("geofence", String::new(), true));
+    }
+
+    if let Some(ref dest) = summary.active_route_destination
+        && let (Some(alat), Some(alon)) =
+            (summary.active_route_latitude, summary.active_route_longitude)
+    {
+        raw.push(("active_route_destination", dest.clone(), true));
+        raw.push(("active_route_latitude", plain_float(alat), true));
+        raw.push(("active_route_longitude", plain_float(alon), true));
+        if let Ok(json) = serde_json::to_string(&ActiveRoutePayload {
+            destination: dest,
+            energy_at_arrival: summary.active_route_energy_at_arrival,
+            miles_to_arrival: summary.active_route_miles_to_arrival,
+            minutes_to_arrival: summary.active_route_minutes_to_arrival,
+            traffic_minutes_delay: summary.active_route_traffic_minutes_delay,
+            location: LocationPayload {
+                latitude: alat,
+                longitude: alon,
+            },
+            error: None,
+        }) {
+            raw.push(("active_route", json, true));
+        }
+    } else {
+        raw.push(("active_route_destination", "nil".to_owned(), true));
+        raw.push(("active_route_latitude", "nil".to_owned(), true));
+        raw.push(("active_route_longitude", "nil".to_owned(), true));
+        if let Ok(json) = serde_json::to_string(&ActiveRouteErrorPayload {
+            error: "No active route available",
+        }) {
+            raw.push(("active_route", json, true));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (key, payload, retain) in raw {
+        let topic = build_topic(namespace, summary.car_id, key);
+        let force = key == "healthy";
+        if dirty.should_publish(&topic, &payload, force) {
+            out.push(OutgoingMessage {
+                topic,
+                payload,
+                retain,
+                qos: 1,
+            });
+        }
+    }
+    out
+}
+
+/// Spawns the `rumqttc` MQTT client loop (aligned with upstream PR #5955) with:
+/// - Topic dirty-check publishing
+/// - Retained `healthy` cleanup on connect
+/// - Offline bounded queue
+/// - `command/logging` subscription (`suspend` / `resume`)
+/// - Graceful shutdown disconnect
+pub fn spawn_mqtt_client(
+    cfg: MqttConfig,
+    car_ids: Vec<i16>,
+    mut summary_rx: mpsc::Receiver<VehicleSummary>,
+    cmd_tx: mpsc::Sender<MqttCommand>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let client_id = format!("teslamate-rs-{}", std::process::id());
+    let mut opts = MqttOptions::new(client_id, &cfg.host, cfg.port);
+    opts.set_keep_alive(Duration::from_secs(30));
+    opts.set_max_packet_size(1024 * 1024, 1024 * 1024);
+
+    if let (Some(u), Some(p)) = (&cfg.username, &cfg.password) {
+        opts.set_credentials(u, p);
+    }
+    if cfg.tls {
+        opts.set_transport(Transport::tls_with_default_config());
+    }
+
+    let (client, mut event_loop) = AsyncClient::new(opts, 128);
+
+    tokio::spawn(async move {
+        let mut dirty = DirtyTracker::default();
+        let mut discovery_dirty = DirtyTracker::default();
+        let mut legacy_cleared: FxHashSet<i16> = FxHashSet::default();
+        let mut last_summaries: FxHashMap<i16, VehicleSummary> = FxHashMap::default();
+        let mut offline_buf: VecDeque<OutgoingMessage> =
+            VecDeque::with_capacity(OFFLINE_BUFFER_SIZE);
+        let mut connected = false;
+        let sub_topic = build_command_subscription(cfg.namespace.as_deref());
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        let _ = client.disconnect().await;
+                        info!("MQTT client disconnected gracefully");
+                        break;
+                    }
+                }
+                ev = event_loop.poll() => {
+                    match ev {
+                        Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                            info!(host = %cfg.host, port = cfg.port, "MQTT connected");
+                            connected = true;
+                            dirty.clear();
+                            discovery_dirty.clear();
+                            let _ = client.subscribe(&sub_topic, QoS::AtLeastOnce).await;
+                            // Clear previously retained `healthy` topics per upstream PR #4817
+                            for &cid in &car_ids {
+                                let t = build_topic(cfg.namespace.as_deref(), cid, "healthy");
+                                let _ = client.publish(t, QoS::AtLeastOnce, true, "").await;
+                            }
+                            if cfg.discovery_enabled {
+                                for summary in last_summaries.values() {
+                                    let (topic, payload) = build_device_discovery_message(&cfg, summary);
+                                    if discovery_dirty.should_publish(&topic, &payload, false) {
+                                        let msg = OutgoingMessage {
+                                            topic,
+                                            payload,
+                                            retain: true,
+                                            qos: 1,
+                                        };
+                                        publish_or_queue(&client, &mut offline_buf, connected, msg);
+                                    }
+                                }
+                            }
+                            while let Some(msg) = offline_buf.pop_front() {
+                                if client.try_publish(&msg.topic, QoS::AtLeastOnce, msg.retain, msg.payload.as_bytes()).is_err() {
+                                    offline_buf.push_front(msg);
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(Event::Incoming(Incoming::Publish(pub_msg))) => {
+                            if let Some(cmd) = parse_command_topic(cfg.namespace.as_deref(), &pub_msg.topic, &pub_msg.payload) {
+                                debug!(?cmd, "received MQTT command");
+                                let _ = cmd_tx.try_send(cmd);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            if connected {
+                                warn!(error = %e, "MQTT connection error");
+                            }
+                            connected = false;
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+                Some(summary) = summary_rx.recv() => {
+                    if cfg.discovery_enabled {
+                        if legacy_cleared.insert(summary.car_id) {
+                            for topic in legacy_discovery_topics(&cfg, summary.car_id) {
+                                let msg = OutgoingMessage {
+                                    topic,
+                                    payload: String::new(),
+                                    retain: true,
+                                    qos: 1,
+                                };
+                                publish_or_queue(&client, &mut offline_buf, connected, msg);
+                            }
+                        }
+                        let (topic, payload) = build_device_discovery_message(&cfg, &summary);
+                        if discovery_dirty.should_publish(&topic, &payload, false) {
+                            let msg = OutgoingMessage {
+                                topic,
+                                payload,
+                                retain: true,
+                                qos: 1,
+                            };
+                            publish_or_queue(&client, &mut offline_buf, connected, msg);
+                        }
+                        last_summaries.insert(summary.car_id, summary.clone());
+                    }
+
+                    let msgs = summary_to_messages(
+                        &summary,
+                        cfg.namespace.as_deref(),
+                        cfg.default_geofence.as_deref(),
+                        &mut dirty,
+                    );
+                    for msg in msgs {
+                        publish_or_queue(&client, &mut offline_buf, connected, msg);
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn publish_or_queue(
+    client: &AsyncClient,
+    offline_buf: &mut VecDeque<OutgoingMessage>,
+    connected: bool,
+    msg: OutgoingMessage,
+) {
+    if connected {
+        if client
+            .try_publish(&msg.topic, QoS::AtLeastOnce, msg.retain, msg.payload.as_bytes())
+            .is_err()
+        {
+            push_offline(offline_buf, msg);
+        }
+    } else {
+        push_offline(offline_buf, msg);
+    }
+}
+
+fn push_offline(buf: &mut VecDeque<OutgoingMessage>, msg: OutgoingMessage) {
+    if buf.len() >= OFFLINE_BUFFER_SIZE {
+        buf.pop_front();
+    }
+    buf.push_back(msg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_check_suppresses_unchanged_topics_but_always_publishes_healthy() {
+        let mut dirty = DirtyTracker::default();
+        let mut summary = VehicleSummary {
+            car_id: 1,
+            vin: "5YJ3E1EA7MF000001".to_owned(),
+            state: "online".to_owned(),
+            healthy: true,
+            since_unix_ms: 1_700_000_000_000,
+            battery_level: Some(80),
+            speed: Some(0),
+            ..Default::default()
+        };
+
+        let first = summary_to_messages(&summary, None, None, &mut dirty);
+        assert!(first.iter().any(|m| m.topic == "teslamate/cars/1/battery_level" && m.payload == "80" && m.retain));
+        assert!(first.iter().any(|m| m.topic == "teslamate/cars/1/healthy" && !m.retain));
+
+        // Second identical summary: battery_level suppressed, healthy still emitted
+        let second = summary_to_messages(&summary, None, None, &mut dirty);
+        assert!(!second.iter().any(|m| m.topic == "teslamate/cars/1/battery_level"));
+        assert!(second.iter().any(|m| m.topic == "teslamate/cars/1/healthy"));
+
+        // Change battery_level -> published again
+        summary.battery_level = Some(79);
+        let third = summary_to_messages(&summary, Some("home"), None, &mut dirty);
+        assert!(third.iter().any(|m| m.topic == "teslamate/home/cars/1/battery_level" && m.payload == "79"));
+    }
+
+    #[test]
+    fn parses_command_logging_topics() {
+        assert_eq!(
+            parse_command_topic(None, "teslamate/cars/2/command/logging", b"suspend"),
+            Some(MqttCommand::SuspendLogging { car_id: 2 })
+        );
+        assert_eq!(
+            parse_command_topic(Some("fleet"), "teslamate/fleet/cars/3/command/logging", b"resume"),
+            Some(MqttCommand::ResumeLogging { car_id: 3 })
+        );
+        assert_eq!(
+            parse_command_topic(None, "teslamate/cars/1/command/logging", b"invalid"),
+            None
+        );
+    }
+}

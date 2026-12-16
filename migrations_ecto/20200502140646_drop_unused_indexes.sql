@@ -1,0 +1,2 @@
+DROP INDEX IF EXISTS public.positions_ll_to_earth_latitude_longitude_index;
+DROP INDEX IF EXISTS public.addresses_ll_to_earth_latitude_longitude_index;

@@ -1,0 +1,402 @@
+mod actor;
+mod assets;
+mod backup;
+mod config;
+mod web;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use clap::Parser;
+use tokio::sync::{RwLock, broadcast, mpsc, watch};
+use tracing::{debug, error, info, warn};
+use tracing_subscriber::EnvFilter;
+
+use tm_crypto_api::{OwnerApiClient, Vault};
+use tm_db::queries::{
+    TerrainStatus, add_terrain_elevation, get_global_settings, get_positions_without_elevation,
+    get_terrain_elevation_drives, list_geofences,
+};
+use tm_db::types::{LengthUnit, PressureUnit, TemperatureUnit};
+use tm_db::{create_pool, run_migrations};
+use tm_io::{OsmGeocoder, SrtmError, SrtmReader, spawn_mqtt_client};
+
+use crate::actor::{AppState, spawn_car_actors};
+use crate::config::AppConfig;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .compact()
+        .init();
+
+    let cfg = AppConfig::parse();
+
+    // Explicit ultra-lean 2-worker Tokio runtime (avoids 8~16 OS thread stack bloat)
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .thread_stack_size(512 * 1024)
+        .enable_all()
+        .build()?;
+
+    runtime.block_on(async_main(cfg))
+}
+
+async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let db_cfg = cfg.to_db_config().map_err(std::io::Error::other)?;
+    let pool = create_pool(&db_cfg).await?;
+
+    // Native Ecto schema_migrations runner (never creates _sqlx_migrations)
+    run_migrations(&pool).await?;
+
+    let vault = cfg
+        .encryption_key
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(Vault::new)
+        .or_else(|| Vault::from_env_or_files(cfg.import_dir.as_deref()));
+
+    if vault.is_none() {
+        warn!("ENCRYPTION_KEY not set and tm_encryption.key not found; token decryption disabled");
+    }
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let owner_api = OwnerApiClient::new(http.clone(), None);
+    let geocoder = Arc::new(OsmGeocoder::new(http.clone()));
+    let srtm = SrtmReader::new(cfg.srtm_cache_dir.clone());
+    let geofences = Arc::new(RwLock::new(
+        list_geofences(&pool).await.unwrap_or_default(),
+    ));
+
+    let (ws_tx, _) = broadcast::channel(64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let settings = get_global_settings(&pool).await.ok();
+    let (len_u, temp_u, press_u) = settings
+        .as_ref()
+        .map(|s| {
+            let l = match s.unit_of_length {
+                LengthUnit::Km => "km",
+                LengthUnit::Mi => "mi",
+            };
+            let t = match s.unit_of_temperature {
+                TemperatureUnit::Celsius => "C",
+                TemperatureUnit::Fahrenheit => "F",
+            };
+            let p = match s.unit_of_pressure {
+                PressureUnit::Bar => "bar",
+                PressureUnit::Psi => "psi",
+            };
+            (l, t, p)
+        })
+        .unwrap_or(("km", "C", "bar"));
+
+    let (mqtt_cmd_tx, mqtt_cmd_rx) = mpsc::channel(32);
+    let (mqtt_tx, mqtt_handle) = if cfg.disable_mqtt {
+        (None, None)
+    } else {
+        let (tx, rx) = mpsc::channel(128);
+        let car_ids: Vec<i16> = tm_db::queries::list_cars_with_settings(&pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.car.id)
+            .collect();
+        let h = spawn_mqtt_client(
+            cfg.to_mqtt_config_with_units(len_u, temp_u, press_u),
+            car_ids,
+            rx,
+            mqtt_cmd_tx,
+            shutdown_rx.clone(),
+        );
+        (Some(tx), Some(h))
+    };
+
+    let state = Arc::new(AppState {
+        config: cfg.clone(),
+        pool: pool.clone(),
+        vault,
+        http: http.clone(),
+        owner_api,
+        geocoder,
+        srtm: srtm.clone(),
+        geofences,
+        summaries: Arc::new(RwLock::new(HashMap::new())),
+        ws_tx,
+        mqtt_tx,
+        car_cmds: Arc::new(RwLock::new(HashMap::new())),
+        token_lock: tokio::sync::Mutex::new(()),
+        shutdown_tx: shutdown_tx.clone(),
+        import_running: Arc::new(AtomicBool::new(false)),
+        import_message: Arc::new(RwLock::new(None)),
+        backup_running: Arc::new(AtomicBool::new(false)),
+        backup_message: Arc::new(RwLock::new(None)),
+    });
+
+    let terrain_handle = if !cfg.disable_terrain && cfg.srtm_cache_dir.is_some() {
+        let t_pool = pool.clone();
+        let t_http = http.clone();
+        let t_srtm = srtm.clone();
+        let t_shut = shutdown_rx.clone();
+        Some(tokio::spawn(run_terrain_worker(
+            t_pool, t_http, t_srtm, t_shut,
+        )))
+    } else {
+        None
+    };
+
+    let backup_handle = if let Some(backup_dir) = cfg.backup_dir.clone()
+        && cfg.backup_schedule_hours > 0
+    {
+        let b_state = Arc::clone(&state);
+        let b_shut = shutdown_rx.clone();
+        Some(tokio::spawn(run_backup_scheduler(
+            b_state,
+            backup_dir,
+            db_cfg,
+            cfg.backup_schedule_hours,
+            b_shut,
+        )))
+    } else {
+        None
+    };
+
+    let actor_handles = spawn_car_actors(Arc::clone(&state), mqtt_cmd_rx).await;
+
+    let addr = cfg.http_socket_addr();
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    info!(
+        %addr,
+        brotli_kb = format_args!("{:.1}", assets::TOTAL_BROTLI_BYTES as f64 / 1024.0),
+        "teslamate-rs listening"
+    );
+
+    let router = web::build_router(Arc::clone(&state));
+    let shutdown_tx_sig = shutdown_tx.clone();
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            wait_for_shutdown_signal().await;
+            info!("shutdown signal received; flushing position batches and draining connections");
+            let _ = shutdown_tx_sig.send(true);
+        })
+        .await?;
+
+    // Ensure all vehicle actors finish flushing PositionBatcher to PostgreSQL
+    for h in actor_handles {
+        if let Err(e) = h.await {
+            error!(error = %e, "vehicle actor join error during shutdown");
+        }
+    }
+    if let Some(h) = mqtt_handle {
+        let _ = h.await;
+    }
+    if let Some(h) = terrain_handle {
+        let _ = h.await;
+    }
+    if let Some(h) = backup_handle {
+        let _ = h.await;
+    }
+    pool.close().await;
+    info!("teslamate-rs stopped cleanly");
+    Ok(())
+}
+
+async fn run_backup_scheduler(
+    state: Arc<AppState>,
+    backup_dir: std::path::PathBuf,
+    db_cfg: tm_db::DbConfig,
+    every_hours: u64,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let interval = Duration::from_secs(every_hours.max(1) * 3600);
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(interval) => {}
+        }
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        if state
+            .backup_running
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            continue;
+        }
+
+        let dir = backup_dir.clone();
+        let db = db_cfg.clone();
+        let pg_bin = state.config.pg_dump_bin.clone();
+        let ret = state.config.backup_retention_count;
+        let res = tokio::task::spawn_blocking(move || {
+            backup::create_backup_blocking(&db, &dir, pg_bin.as_deref(), ret)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(done)) => {
+                info!(file = %done.filename, size_bytes = done.size_bytes, pruned = done.pruned_count, "scheduled database backup completed");
+                *state.backup_message.write().await = Some(format!(
+                    "Scheduled backup created: {} ({} B)",
+                    done.filename, done.size_bytes
+                ));
+            }
+            Ok(Err(e)) => {
+                warn!(error = %e, "scheduled database backup failed");
+                *state.backup_message.write().await = Some(format!("Scheduled backup failed: {e}"));
+            }
+            Err(e) => {
+                warn!(error = %e, "scheduled database backup task panicked");
+            }
+        }
+        state
+            .backup_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+async fn run_terrain_worker(
+    pool: sqlx::PgPool,
+    http: reqwest::Client,
+    srtm: SrtmReader,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::select! {
+        _ = shutdown_rx.changed() => {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+        }
+        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+    }
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        run_terrain_pass(&pool, &http, &srtm, &shutdown_rx).await;
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(6 * 3600)) => {}
+        }
+    }
+}
+
+async fn run_terrain_pass(
+    pool: &sqlx::PgPool,
+    http: &reqwest::Client,
+    srtm: &SrtmReader,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    let drives = match get_terrain_elevation_drives(pool, None).await {
+        Ok(d) => d,
+        Err(e) => {
+            debug!(error = %e, "terrain backfill drive query failed");
+            return;
+        }
+    };
+
+    for drive in drives {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let positions = match get_positions_without_elevation(pool, drive.id).await {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if positions.is_empty() && !drive.queued {
+            continue;
+        }
+
+        let mut elevations = Vec::with_capacity(positions.len());
+        let mut hit_unavailable = false;
+        let mut hit_transient_err = false;
+
+        for pos in &positions {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            match srtm
+                .get_or_download_elevation(http, pos.latitude, pos.longitude)
+                .await
+            {
+                Ok(Some(elev)) => elevations.push((pos.id, elev)),
+                Ok(None) => {}
+                Err(SrtmError::Unavailable) => {
+                    hit_unavailable = true;
+                    break;
+                }
+                Err(_) => {
+                    hit_transient_err = true;
+                }
+            }
+        }
+
+        let status = if hit_transient_err {
+            TerrainStatus::Failed
+        } else if !hit_unavailable && drive.end_date.is_some() {
+            TerrainStatus::Complete
+        } else {
+            TerrainStatus::Incomplete
+        };
+
+        if (!elevations.is_empty()
+            || drive.queued
+            || (status == TerrainStatus::Failed && drive.end_date.is_some()))
+            && let Err(e) = add_terrain_elevation(pool, drive.id, &elevations, status, None).await
+        {
+            debug!(drive_id = drive.id, error = %e, "failed to store terrain elevations");
+        }
+
+        if hit_unavailable {
+            break;
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}

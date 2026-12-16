@@ -1,0 +1,7 @@
+.upstream_ref/
+target/
+web/node_modules/
+web/dist/
+.env
+*.hgt
+.DS_Store

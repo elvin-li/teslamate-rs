@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tm-db",
+    "crates/tm-crypto-api",
+    "crates/tm-core",
+    "crates/tm-io",
+    "crates/tm-bin",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time", "net", "signal", "macros"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "rust_decimal", "json", "derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+rust_decimal = { version = "1", features = ["serde-with-float"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+smallvec = "1"
+rustc-hash = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+axum = { version = "0.8", features = ["ws", "json"] }
+clap = { version = "4", features = ["derive", "env"] }
+aes-gcm = "0.10"
+sha2 = "0.10"
+rand = "0.8"
+rumqttc = { version = "0.24", default-features = false, features = ["use-rustls"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+brotli = "7"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"
+panic = "abort"

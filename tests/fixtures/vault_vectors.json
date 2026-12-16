@@ -1,0 +1,36 @@
+{
+  "cloak_version": "1.1.4",
+  "cipher": "AES.GCM.V1",
+  "vectors": [
+    {
+      "encryption_key": "super_secret_teslamate_key_1234567890",
+      "sha256_key_hex": "b67a66c06389c8bd96f2229a6d938db6f87c8a3bfd9bc842db2cdd8c720ef1de",
+      "iv_hex": "000102030405060708090a0b",
+      "aad": "AES256GCM",
+      "tag": "AES.GCM.V1",
+      "plaintext": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.sig",
+      "wire_hex": "010a4145532e47434d2e5631000102030405060708090a0bccdef0161b1b8ea672e44f31d0747212c97dd4dee5475fd991b34c2b9c03fb812b746bdfc65f74971206e185035adbd354d76fdead4b60e9d3f334a8595cc9e2101ce3af12053f5550b715f8",
+      "wire_base64": "AQpBRVMuR0NNLlYxAAECAwQFBgcICQoLzN7wFhsbjqZy5E8x0HRyEsl91N7lR1/ZkbNMK5wD+4ErdGvfxl90lxIG4YUDWtvTVNdv3q1LYOnT8zSoWVzJ4hAc468SBT9VULcV+A=="
+    },
+    {
+      "encryption_key": "unicode-\u5bc6\u7801-\ud83d\udd11-key!",
+      "sha256_key_hex": "f2a09549b7e34ee8377c4d5fc7a388bff641d5f6111281279e0b0d665a0b2322",
+      "iv_hex": "deadbeefcafebabe01020304",
+      "aad": "AES256GCM",
+      "tag": "AES.GCM.V1",
+      "plaintext": "rt_v1_refresh_token_sample_998877665544332211",
+      "wire_hex": "010a4145532e47434d2e5631deadbeefcafebabe0102030456add89233d7d5c325df9b0464aa4607250f183c12e0eff0dc227a4b0a2386861c075f0e74cf305a4f2b754afe96ca6b8185c63e55ae4fe698272fe0ec",
+      "wire_base64": "AQpBRVMuR0NNLlYx3q2+78r+ur4BAgMEVq3YkjPX1cMl35sEZKpGByUPGDwS4O/w3CJ6SwojhoYcB18OdM8wWk8rdUr+lsprgYXGPlWuT+aYJy/g7A=="
+    },
+    {
+      "encryption_key": "short",
+      "sha256_key_hex": "f9b0078b5df596d2ea19010c001bbd009e651de2c57e8fb7e355f31eb9d3f739",
+      "iv_hex": "ffffffffffffffffffffffff",
+      "aad": "AES256GCM",
+      "tag": "AES.GCM.V1",
+      "plaintext": "",
+      "wire_hex": "010a4145532e47434d2e5631ffffffffffffffffffffffff3141ee8f7c795fd1f3ecdb99bf333c86",
+      "wire_base64": "AQpBRVMuR0NNLlYx////////////////MUHuj3x5X9Hz7NuZvzM8hg=="
+    }
+  ]
+}

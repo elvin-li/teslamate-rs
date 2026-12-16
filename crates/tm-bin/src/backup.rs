@@ -1,0 +1,503 @@
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::UNIX_EPOCH;
+
+use chrono::Utc;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use serde::{Deserialize, Serialize};
+use tm_db::{DbConfig, SslConfig};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupFileInfo {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub modified_unix: i64,
+    pub compressed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupCreateResult {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub pruned_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupVerifyResult {
+    pub ok: bool,
+    pub filename: String,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub has_schema_migrations: bool,
+    pub has_positions: bool,
+    pub message: String,
+}
+
+pub fn resolve_pg_dump_bin(override_bin: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join("pg_dump");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for fixed in [
+        "/opt/homebrew/opt/postgresql@17/bin/pg_dump",
+        "/opt/homebrew/opt/postgresql@16/bin/pg_dump",
+        "/opt/homebrew/bin/pg_dump",
+        "/usr/local/bin/pg_dump",
+        "/usr/bin/pg_dump",
+    ] {
+        let p = PathBuf::from(fixed);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn validate_backup_filename(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 180 {
+        return Err("invalid backup filename length".to_owned());
+    }
+    if name.starts_with('.') || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err("invalid path characters in backup filename".to_owned());
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("unsupported characters in backup filename".to_owned());
+    }
+    if !(name.ends_with(".sql.gz") || name.ends_with(".sql") || name.ends_with(".dump")) {
+        return Err("backup filename must end with .sql.gz, .sql, or .dump".to_owned());
+    }
+    Ok(())
+}
+
+pub fn list_backups(dir: &Path) -> Vec<BackupFileInfo> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if validate_backup_filename(&name).is_err() {
+            continue;
+        }
+        let modified_unix = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        out.push(BackupFileInfo {
+            compressed: name.ends_with(".gz"),
+            filename: name,
+            size_bytes: meta.len(),
+            modified_unix,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.modified_unix
+            .cmp(&a.modified_unix)
+            .then_with(|| b.filename.cmp(&a.filename))
+    });
+    out
+}
+
+pub fn create_backup_blocking(
+    db: &DbConfig,
+    dir: &Path,
+    pg_dump_override: Option<&str>,
+    retention: usize,
+) -> Result<BackupCreateResult, String> {
+    let pg_dump = resolve_pg_dump_bin(pg_dump_override)
+        .ok_or_else(|| "pg_dump executable not found in PATH or standard locations".to_owned())?;
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create backup directory: {e}"))?;
+
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let mut filename = format!("teslamate-backup-{stamp}.sql.gz");
+    if dir.join(&filename).exists() {
+        filename = format!("teslamate-backup-{stamp}-{}.sql.gz", Utc::now().timestamp_subsec_millis());
+    }
+    let tmp_path = dir.join(format!("{filename}.tmp"));
+    let final_path = dir.join(&filename);
+
+    let mut cmd = Command::new(&pg_dump);
+    cmd.args(["--no-owner", "--no-privileges", "--format=plain"]);
+    apply_pg_env(&mut cmd, db);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn pg_dump: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "pg_dump stdout unavailable".to_owned())?;
+
+    let write_res = (|| -> Result<(), String> {
+        let file = File::create(&tmp_path)
+            .map_err(|e| format!("failed to create backup file: {e}"))?;
+        let mut gz = GzEncoder::new(file, Compression::default());
+        let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("error reading pg_dump stdout: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            gz.write_all(&buf[..n])
+                .map_err(|e| format!("error compressing backup stream: {e}"))?;
+        }
+        let f = gz
+            .finish()
+            .map_err(|e| format!("failed to finalize gzip backup: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to sync backup file: {e}"))?;
+        Ok(())
+    })();
+
+    let output_err = child
+        .stderr
+        .take()
+        .and_then(|mut s| {
+            let mut msg = String::new();
+            s.read_to_string(&mut msg).ok().map(|_| msg)
+        })
+        .unwrap_or_default();
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting on pg_dump: {e}"))?;
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if !status.success() {
+        let _ = fs::remove_file(&tmp_path);
+        let detail = output_err.trim();
+        return Err(if detail.is_empty() {
+            format!("pg_dump exited with status {status}")
+        } else {
+            format!("pg_dump failed: {detail}")
+        });
+    }
+
+    let size_bytes = fs::metadata(&tmp_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if size_bytes == 0 {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("pg_dump produced an empty backup archive".to_owned());
+    }
+
+    fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to finalize backup rename: {e}")
+    })?;
+
+    let pruned_count = prune_managed_backups(dir, retention);
+
+    Ok(BackupCreateResult {
+        filename,
+        size_bytes,
+        pruned_count,
+    })
+}
+
+pub fn verify_backup_blocking(dir: &Path, filename: &str) -> Result<BackupVerifyResult, String> {
+    validate_backup_filename(filename)?;
+    let path = dir.join(filename);
+    let meta = fs::metadata(&path).map_err(|e| format!("backup file not accessible: {e}"))?;
+    let compressed_bytes = meta.len();
+    let file = File::open(&path).map_err(|e| format!("failed to open backup file: {e}"))?;
+
+    let is_gz = filename.ends_with(".gz");
+    let reader: Box<dyn Read> = if is_gz {
+        Box::new(GzDecoder::new(BufReader::with_capacity(64 * 1024, file)))
+    } else {
+        Box::new(BufReader::with_capacity(64 * 1024, file))
+    };
+
+    let mut line_reader = BufReader::with_capacity(64 * 1024, reader);
+    let mut line = String::new();
+    let mut uncompressed_bytes = 0u64;
+    let mut has_pg_header = false;
+    let mut has_schema_migrations = false;
+    let mut has_positions = false;
+
+    loop {
+        line.clear();
+        let n = match line_reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                return Ok(BackupVerifyResult {
+                    ok: false,
+                    filename: filename.to_owned(),
+                    compressed_bytes,
+                    uncompressed_bytes,
+                    has_schema_migrations,
+                    has_positions,
+                    message: format!("corrupt stream during integrity verify: {e}"),
+                });
+            }
+        };
+        uncompressed_bytes += n as u64;
+        if !has_pg_header && (line.contains("PostgreSQL database dump") || line.starts_with("SET ")) {
+            has_pg_header = true;
+        }
+        if !has_schema_migrations && line.contains("schema_migrations") {
+            has_schema_migrations = true;
+        }
+        if !has_positions && line.contains("positions") {
+            has_positions = true;
+        }
+    }
+
+    let ok = uncompressed_bytes > 0 && has_pg_header && has_schema_migrations;
+    let message = if ok {
+        "Gzip CRC & PostgreSQL Ecto schema verified cleanly".to_owned()
+    } else {
+        "Archive decompressed, but expected TeslaMate schema markers were incomplete".to_owned()
+    };
+
+    Ok(BackupVerifyResult {
+        ok,
+        filename: filename.to_owned(),
+        compressed_bytes,
+        uncompressed_bytes,
+        has_schema_migrations,
+        has_positions,
+        message,
+    })
+}
+
+pub fn delete_backup(dir: &Path, filename: &str) -> Result<(), String> {
+    validate_backup_filename(filename)?;
+    let path = dir.join(filename);
+    if !path.is_file() {
+        return Err("backup file not found".to_owned());
+    }
+    fs::remove_file(&path).map_err(|e| format!("failed to delete backup: {e}"))
+}
+
+fn prune_managed_backups(dir: &Path, retention: usize) -> usize {
+    if retention == 0 {
+        return 0;
+    }
+    let managed: Vec<BackupFileInfo> = list_backups(dir)
+        .into_iter()
+        .filter(|b| b.filename.starts_with("teslamate-backup-") && b.filename.ends_with(".sql.gz"))
+        .collect();
+    if managed.len() <= retention {
+        return 0;
+    }
+    let mut removed = 0usize;
+    for old in &managed[retention..] {
+        if fs::remove_file(dir.join(&old.filename)).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn apply_pg_env(cmd: &mut Command, db: &DbConfig) {
+    if let Some(ref raw_url) = db.database_url
+        && !raw_url.trim().is_empty()
+        && let Some((host, port, user, pass, name)) = parse_postgres_url(raw_url.trim())
+    {
+        if !host.is_empty() {
+            cmd.env("PGHOST", host);
+        }
+        if let Some(p) = port {
+            cmd.env("PGPORT", p.to_string());
+        }
+        if !user.is_empty() {
+            cmd.env("PGUSER", user);
+        }
+        if !pass.is_empty() {
+            cmd.env("PGPASSWORD", pass);
+        }
+        if !name.is_empty() {
+            cmd.env("PGDATABASE", name);
+        }
+    } else {
+        if let Some(ref sock) = db.socket_dir {
+            cmd.env("PGHOST", sock);
+        } else {
+            cmd.env("PGHOST", &db.host);
+        }
+        cmd.env("PGPORT", db.port.to_string());
+        cmd.env("PGUSER", &db.user);
+        if !db.pass.is_empty() {
+            cmd.env("PGPASSWORD", &db.pass);
+        }
+        cmd.env("PGDATABASE", &db.name);
+    }
+
+    match &db.ssl {
+        SslConfig::Disable => {
+            cmd.env("PGSSLMODE", "disable");
+        }
+        SslConfig::NoVerify => {
+            cmd.env("PGSSLMODE", "require");
+        }
+        SslConfig::VerifyPeer { ca_cert_file } => {
+            cmd.env("PGSSLMODE", "verify-ca");
+            cmd.env("PGSSLROOTCERT", ca_cert_file);
+        }
+    }
+}
+
+fn parse_postgres_url(url: &str) -> Option<(String, Option<u16>, String, String, String)> {
+    let rest = url
+        .strip_prefix("postgres://")
+        .or_else(|| url.strip_prefix("postgresql://"))?;
+    let before_query = rest.split('?').next()?;
+    let (auth_part, host_db) = before_query.rsplit_once('@')?;
+    let (user_raw, pass_raw) = match auth_part.split_once(':') {
+        Some((u, p)) => (u, p),
+        None => (auth_part, ""),
+    };
+    let (host_port, db_raw) = match host_db.split_once('/') {
+        Some((hp, db)) => (hp, db),
+        None => (host_db, ""),
+    };
+    let (host_raw, port) = if let Some(stripped) = host_port.strip_prefix('[') {
+        if let Some((h, tail)) = stripped.split_once(']') {
+            let p = tail.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+            (h, p)
+        } else {
+            (host_port, None)
+        }
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        if let Ok(p) = p_str.parse::<u16>() {
+            (h, Some(p))
+        } else {
+            (host_port, None)
+        }
+    } else {
+        (host_port, None)
+    };
+    Some((
+        pct_decode(host_raw),
+        port,
+        pct_decode(user_raw),
+        pct_decode(pass_raw),
+        pct_decode(db_raw),
+    ))
+}
+
+fn pct_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsafe_backup_filenames() {
+        assert!(validate_backup_filename("teslamate-backup-20261216-110000.sql.gz").is_ok());
+        assert!(validate_backup_filename("manual.sql").is_ok());
+        assert!(validate_backup_filename("../etc/passwd.sql.gz").is_err());
+        assert!(validate_backup_filename("a/b.sql.gz").is_err());
+        assert!(validate_backup_filename(".hidden.sql.gz").is_err());
+        assert!(validate_backup_filename("bad space.sql.gz").is_err());
+        assert!(validate_backup_filename("archive.tar.gz").is_err());
+    }
+
+    #[test]
+    fn verifies_gzip_backup_integrity_and_prunes_managed_only() {
+        let dir = std::env::temp_dir().join(format!("tm_backup_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sample_sql = "--\n-- PostgreSQL database dump\n--\nSET statement_timeout = 0;\nCREATE TABLE public.schema_migrations (version bigint);\nCREATE TABLE public.positions (id integer);\n";
+        let gz_path = dir.join("teslamate-backup-20261216-010000.sql.gz");
+        {
+            let f = File::create(&gz_path).unwrap();
+            let mut enc = GzEncoder::new(f, Compression::default());
+            enc.write_all(sample_sql.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+        let ver = verify_backup_blocking(&dir, "teslamate-backup-20261216-010000.sql.gz").unwrap();
+        assert!(ver.ok);
+        assert!(ver.has_schema_migrations);
+        assert!(ver.has_positions);
+        assert_eq!(ver.uncompressed_bytes, sample_sql.len() as u64);
+
+        // Write 3 more managed backups + 1 manual pre-rs backup
+        let manual = dir.join("teslamate-pre-rs-20261215-000000.sql.gz");
+        fs::copy(&gz_path, &manual).unwrap();
+        fs::copy(&gz_path, dir.join("teslamate-backup-20261216-020000.sql.gz")).unwrap();
+        fs::copy(&gz_path, dir.join("teslamate-backup-20261216-030000.sql.gz")).unwrap();
+
+        let pruned = prune_managed_backups(&dir, 2);
+        assert_eq!(pruned, 1);
+        assert!(manual.is_file(), "manual backup must never be pruned");
+        assert!(!gz_path.is_file(), "oldest managed backup should be pruned");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_postgres_url_with_special_chars() {
+        let (h, p, u, pw, db) =
+            parse_postgres_url("postgres://tm:p%40ss%3A1@db.local:5433/teslamate").unwrap();
+        assert_eq!(h, "db.local");
+        assert_eq!(p, Some(5433));
+        assert_eq!(u, "tm");
+        assert_eq!(pw, "p@ss:1");
+        assert_eq!(db, "teslamate");
+    }
+}

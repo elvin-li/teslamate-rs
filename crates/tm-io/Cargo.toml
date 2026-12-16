@@ -1,0 +1,21 @@
+[package]
+name = "tm-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tm-core = { path = "../tm-core" }
+tm-db = { path = "../tm-db" }
+sqlx.workspace = true
+rumqttc.workspace = true
+rustc-hash.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+rust_decimal.workspace = true
+flate2.workspace = true

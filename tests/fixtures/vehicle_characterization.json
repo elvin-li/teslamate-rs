@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "source": "elixir/lib/teslamate/vehicles/vehicle.ex + test/teslamate/vehicles/",
+  "constants": {
+    "asleep_interval_sec": 30,
+    "default_interval_sec": 15,
+    "online_interval_sec": 60,
+    "driving_interval_sec": 2.5,
+    "charging_interval_sec": 5,
+    "drive_timeout_min": 15,
+    "streaming_idle_after_min": 3,
+    "streaming_suspend_min": 10,
+    "short_drive_min_positions": 2,
+    "short_drive_min_distance_km": 0.01
+  },
+  "scenarios": [
+    {
+      "name": "start_to_asleep_never_calls_vehicle_data",
+      "initial_state": "Start",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": true, "use_streaming_api": true },
+      "events": [
+        { "kind": "FetchTick", "advance_sec": 0, "expect_effects": ["PollVehicleSummary"] },
+        { "kind": "VehicleSummary", "state": "asleep", "advance_sec": 0, "expect_state": "Asleep", "expect_no_effect": "FetchVehicleData" },
+        { "kind": "FetchTick", "advance_sec": 30, "expect_state": "Asleep", "expect_effects": ["PollVehicleSummary"], "expect_no_effect": "FetchVehicleData" }
+      ]
+    },
+    {
+      "name": "start_to_offline_never_calls_vehicle_data",
+      "initial_state": "Start",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": false, "use_streaming_api": true },
+      "events": [
+        { "kind": "VehicleSummary", "state": "offline", "advance_sec": 0, "expect_state": "Offline", "expect_no_effect": "FetchVehicleData" },
+        { "kind": "FetchTick", "advance_sec": 30, "expect_state": "Offline", "expect_effects": ["PollVehicleSummary"], "expect_no_effect": "FetchVehicleData" }
+      ]
+    },
+    {
+      "name": "online_idle_suspends_after_idle_window",
+      "initial_state": "Online",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": true, "use_streaming_api": false },
+      "events": [
+        { "kind": "VehicleData", "shift_state": null, "charging_state": "Disconnected", "locked": true, "sentry_mode": false, "is_preconditioning": false, "is_user_present": false, "doors_open": false, "trunk_open": false, "power": 0, "advance_sec": 0, "expect_state": "Online" },
+        { "kind": "VehicleData", "shift_state": null, "charging_state": "Disconnected", "locked": true, "sentry_mode": false, "is_preconditioning": false, "is_user_present": false, "doors_open": false, "trunk_open": false, "power": 0, "advance_sec": 900, "expect_state": "Suspended" },
+        { "kind": "FetchTick", "advance_sec": 100, "expect_state": "Suspended", "expect_effects": ["PollVehicleSummary"], "expect_no_effect": "FetchVehicleData" }
+      ]
+    },
+    {
+      "name": "sentry_mode_exempts_sleep_and_resets_timer",
+      "initial_state": "Online",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": true, "use_streaming_api": false },
+      "events": [
+        { "kind": "VehicleData", "shift_state": null, "charging_state": "Disconnected", "locked": true, "sentry_mode": true, "advance_sec": 900, "expect_state": "Online" }
+      ]
+    },
+    {
+      "name": "preconditioning_and_dog_mode_exempt_sleep",
+      "initial_state": "Online",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": true, "use_streaming_api": false },
+      "events": [
+        { "kind": "VehicleData", "is_preconditioning": true, "locked": true, "advance_sec": 900, "expect_state": "Online" },
+        { "kind": "VehicleData", "is_preconditioning": false, "climate_keeper_mode": "dog", "locked": true, "advance_sec": 900, "expect_state": "Online" }
+      ]
+    },
+    {
+      "name": "unlocked_exemption_respects_req_not_unlocked",
+      "initial_state": "Online",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": true, "use_streaming_api": false },
+      "events": [
+        { "kind": "VehicleData", "locked": false, "advance_sec": 900, "expect_state": "Online" }
+      ]
+    },
+    {
+      "name": "unlocked_suspends_when_req_not_unlocked_false",
+      "initial_state": "Online",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": false, "use_streaming_api": false },
+      "events": [
+        { "kind": "VehicleData", "locked": false, "advance_sec": 900, "expect_state": "Suspended" }
+      ]
+    },
+    {
+      "name": "user_present_doors_trunk_downloading_power_exempt_sleep",
+      "initial_state": "Online",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": false, "use_streaming_api": false },
+      "events": [
+        { "kind": "VehicleData", "is_user_present": true, "advance_sec": 900, "expect_state": "Online" },
+        { "kind": "VehicleData", "doors_open": true, "advance_sec": 900, "expect_state": "Online" },
+        { "kind": "VehicleData", "trunk_open": true, "advance_sec": 900, "expect_state": "Online" },
+        { "kind": "VehicleData", "software_update_status": "downloading", "download_perc": 50, "advance_sec": 900, "expect_state": "Online" },
+        { "kind": "VehicleData", "power": 2, "advance_sec": 900, "expect_state": "Online" }
+      ]
+    },
+    {
+      "name": "manual_suspend_and_resume_logging",
+      "initial_state": "Online",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": true, "use_streaming_api": false },
+      "events": [
+        { "kind": "VehicleData", "locked": true, "advance_sec": 0, "expect_state": "Online" },
+        { "kind": "SuspendLogging", "advance_sec": 5, "expect_state": "Suspended" },
+        { "kind": "ResumeLogging", "advance_sec": 5, "expect_state": "Online" }
+      ]
+    },
+    {
+      "name": "driving_cycle_and_short_drive_discard",
+      "initial_state": "Online",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": true, "use_streaming_api": false },
+      "events": [
+        { "kind": "VehicleData", "shift_state": "D", "speed": 35, "odometer": 1000.0, "advance_sec": 0, "expect_state": "Driving", "expect_effects": ["StartDrive"] },
+        { "kind": "VehicleData", "shift_state": "P", "speed": 0, "odometer": 1000.005, "advance_sec": 10, "expect_state": "Online", "expect_effects": ["CloseDrive"] }
+      ]
+    },
+    {
+      "name": "charging_cycle_start_and_complete",
+      "initial_state": "Online",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": true, "use_streaming_api": false },
+      "events": [
+        { "kind": "VehicleData", "charging_state": "Charging", "charger_power": 11, "battery_level": 50, "advance_sec": 0, "expect_state": "Charging", "expect_effects": ["StartCharging"] },
+        { "kind": "VehicleData", "charging_state": "Complete", "charger_power": 0, "battery_level": 80, "advance_sec": 600, "expect_state": "Online", "expect_effects": ["CompleteCharging"] }
+      ]
+    },
+    {
+      "name": "fake_wakeup_streaming_probe_avoids_vehicle_data",
+      "initial_state": "Asleep",
+      "settings": { "suspend_min": 21, "suspend_after_idle_min": 15, "req_not_unlocked": true, "use_streaming_api": true },
+      "events": [
+        { "kind": "VehicleSummary", "state": "online", "advance_sec": 0, "expect_state": "Asleep", "expect_effects": ["ConnectStream"], "expect_no_effect": "FetchVehicleData" },
+        { "kind": "StreamFrame", "power": null, "advance_sec": 5, "expect_state": "Asleep", "expect_no_effect": "FetchVehicleData" },
+        { "kind": "StreamFrame", "power": 3, "advance_sec": 10, "expect_state": "Asleep", "expect_effects": ["FetchVehicleData"] }
+      ]
+    }
+  ]
+}

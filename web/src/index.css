@@ -1,0 +1,87 @@
+@import "tailwindcss";
+@import "uplot/dist/uPlot.min.css";
+@import "leaflet/dist/leaflet.css";
+
+:root {
+  color-scheme: dark;
+  --tm-bg: #090c12;
+  --tm-surface: #111622;
+  --tm-border: #1e293b;
+  --tm-accent: #38bdf8;
+  --scrollbar-thumb: #334155;
+  --scrollbar-track: #0b0f17;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  accent-color: var(--tm-accent);
+}
+
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 5px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  border: 1px solid var(--tm-border);
+  border-radius: 0.75rem;
+  background: var(--tm-surface);
+  color: #f1f5f9;
+  padding: 1.25rem;
+  max-width: min(92vw, 32rem);
+}
+
+dialog::backdrop {
+  background: rgb(2 6 23 / 75%);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+}
+
+@container (width < 620px) {
+  .tm-resp-table thead {
+    display: none;
+  }
+  .tm-resp-table,
+  .tm-resp-table tbody,
+  .tm-resp-table tr,
+  .tm-resp-table td {
+    display: block;
+    width: 100%;
+  }
+  .tm-resp-table tr {
+    border: 1px solid #1e293b;
+    border-radius: 0.5rem;
+    padding: 0.5rem 0.75rem;
+    margin-block-end: 0.65rem;
+    background: #0e131e;
+  }
+  .tm-resp-table td::before {
+    content: attr(data-label) ": ";
+    color: #94a3b8;
+    font-size: 0.75rem;
+  }
+}
+
+.leaflet-container {
+  background: #0b101b;
+  font-family: inherit;
+}
+
+.uplot {
+  font-family: inherit;
+}

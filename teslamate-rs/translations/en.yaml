@@ -1,0 +1,44 @@
+configuration:
+  database_host:
+    name: PostgreSQL Host
+    description: Hostname or IP of PostgreSQL server (e.g. core-postgres or 192.168.1.x).
+  database_port:
+    name: PostgreSQL Port
+  database_name:
+    name: Database Name
+  database_user:
+    name: Database User
+  database_pass:
+    name: Database Password
+  database_ssl:
+    name: PostgreSQL SSL Mode
+  encryption_key:
+    name: Encryption Key
+    description: Existing TeslaMate ENCRYPTION_KEY (Cloak AES.GCM.V1 compatible).
+  mqtt_enabled:
+    name: Enable MQTT
+  mqtt_host:
+    name: MQTT Host Override
+    description: Leave blank to auto-discover Supervisor Mosquitto service.
+  mqtt_port:
+    name: MQTT Port
+  mqtt_username:
+    name: MQTT Username
+  mqtt_password:
+    name: MQTT Password
+  mqtt_namespace:
+    name: MQTT Namespace
+  mqtt_home_assistant_discovery:
+    name: Home Assistant MQTT Auto-Discovery
+  mqtt_home_assistant_discovery_prefix:
+    name: Discovery Topic Prefix
+  backup_schedule_hours:
+    name: Auto Backup Interval (Hours)
+    description: Set to 0 to disable scheduled backups.
+  backup_retention_count:
+    name: Auto Backup Retention Count
+    description: Number of scheduled backups to keep (manual backups are never pruned).
+  disable_terrain:
+    name: Disable SRTM Elevation Backfill
+  tz:
+    name: Timezone

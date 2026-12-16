@@ -1,0 +1,11 @@
+CREATE INDEX charges_charging_process_id_index ON public.charges (charging_process_id);
+CREATE INDEX charging_processes_car_id_index ON public.charging_processes (car_id);
+CREATE INDEX charging_processes_position_id_index ON public.charging_processes (position_id);
+CREATE INDEX charging_processes_address_id_index ON public.charging_processes (address_id);
+CREATE INDEX positions_car_id_index ON public.positions (car_id);
+CREATE INDEX positions_trip_id_index ON public.positions (trip_id);
+CREATE INDEX states_car_id_index ON public.states (car_id);
+CREATE INDEX trips_car_id_index ON public.trips (car_id);
+CREATE INDEX trips_start_address_id_index ON public.trips (start_address_id);
+CREATE INDEX trips_end_address_id_index ON public.trips (end_address_id);
+CREATE INDEX updates_car_id_index ON public.updates (car_id);

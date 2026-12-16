@@ -1,0 +1,1102 @@
+use std::time::Duration;
+
+use chrono::{NaiveDate, NaiveDateTime};
+use rust_decimal::Decimal;
+use sqlx::PgPool;
+use tm_db::analytics::{
+    DrivesFilter, get_battery_health, get_charge_telemetry, get_drive_telemetry,
+    get_efficiency_by_temp, list_drives, list_vampire_drain, update_charge_cost,
+};
+use tm_db::queries::{
+    CarUpsert, GeofenceInput, complete_charging_process, create_geofence, insert_charge,
+    start_charging_process, start_drive, start_state, upsert_car,
+};
+use tm_db::types::{BillingType, LengthUnit, NewCharge, PreferredRange, StateStatus, TemperatureUnit};
+use tm_db::{CloseDriveOutcome, DbConfig, NewPosition, PositionBatcher, close_drive, create_pool, run_migrations};
+
+fn test_db_config(idle_secs: u64) -> DbConfig {
+    let user = std::env::var("PGUSER")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "postgres".to_owned());
+    DbConfig {
+        host: "localhost".to_owned(),
+        port: 5432,
+        user,
+        pass: String::new(),
+        name: "teslamate_rs_test".to_owned(),
+        pool_size: 3,
+        idle_timeout_secs: idle_secs,
+        ..Default::default()
+    }
+}
+
+async fn reset_test_db() -> PgPool {
+    let admin_cfg = DbConfig {
+        name: "postgres".to_owned(),
+        ..test_db_config(5)
+    };
+    let admin = create_pool(&admin_cfg).await.expect("connect postgres admin");
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'teslamate_rs_test' AND pid <> pg_backend_pid()",
+    )
+    .execute(&admin)
+    .await
+    .ok();
+    sqlx::query("DROP DATABASE IF EXISTS teslamate_rs_test")
+        .execute(&admin)
+        .await
+        .expect("drop scratch db");
+    sqlx::query("CREATE DATABASE teslamate_rs_test")
+        .execute(&admin)
+        .await
+        .expect("create scratch db");
+    admin.close().await;
+
+    create_pool(&test_db_config(60))
+        .await
+        .expect("connect scratch db")
+}
+
+fn ts(h: u32, m: u32, s: u32) -> NaiveDateTime {
+    NaiveDate::from_ymd_opt(2026, 6, 1)
+        .unwrap()
+        .and_hms_opt(h, m, s)
+        .unwrap()
+}
+
+fn sample_pos(car_id: i16, drive_id: Option<i32>, dt: NaiveDateTime, odo: f64, speed: i16, elev: i16) -> NewPosition {
+    NewPosition {
+        date: dt,
+        latitude: Decimal::new(31230416, 6),
+        longitude: Decimal::new(121473701, 6),
+        speed: Some(speed),
+        power: Some(25),
+        odometer: Some(odo),
+        ideal_battery_range_km: Some(Decimal::new(40000 - ((odo - 1000.0) * 100.0) as i64, 2)),
+        battery_level: Some(80),
+        outside_temp: Some(Decimal::new(225, 1)),
+        elevation: Some(elev),
+        fan_status: Some(2),
+        driver_temp_setting: Some(Decimal::new(210, 1)),
+        passenger_temp_setting: Some(Decimal::new(210, 1)),
+        is_climate_on: Some(true),
+        is_rear_defroster_on: Some(false),
+        is_front_defroster_on: Some(false),
+        car_id,
+        drive_id,
+        inside_temp: Some(Decimal::new(220, 1)),
+        battery_heater: Some(false),
+        battery_heater_on: Some(false),
+        battery_heater_no_power: Some(false),
+        est_battery_range_km: Some(Decimal::new(39000, 2)),
+        rated_battery_range_km: Some(Decimal::new(41000 - ((odo - 1000.0) * 100.0) as i64, 2)),
+        usable_battery_level: Some(80),
+        tpms_pressure_fl: Some(Decimal::new(29, 1)),
+        tpms_pressure_fr: Some(Decimal::new(29, 1)),
+        tpms_pressure_rl: Some(Decimal::new(29, 1)),
+        tpms_pressure_rr: Some(Decimal::new(29, 1)),
+    }
+}
+
+#[tokio::test]
+async fn ecto_migrations_batching_analytics_and_scale_to_zero() {
+    let pool = reset_test_db().await;
+
+    // 1. Ecto migrations runner & idempotency
+    let applied_1 = run_migrations(&pool).await.expect("first migration run");
+    assert_eq!(applied_1, 109, "expected all 109 Ecto migrations");
+    let applied_2 = run_migrations(&pool).await.expect("idempotent migration run");
+    assert_eq!(applied_2, 0, "second migration run must apply 0");
+
+    // Verify _sqlx_migrations was NEVER created
+    let (sqlx_table_count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM information_schema.tables WHERE table_name = '_sqlx_migrations'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sqlx_table_count, 0, "_sqlx_migrations must never exist");
+
+    // 2. Seed car, geofence, state, drive, and test PositionBatcher micro-batching
+    let car = upsert_car(
+        &pool,
+        &CarUpsert {
+            eid: 1001,
+            vid: 2001,
+            vin: "LRW3E7FA0NC000001".to_owned(),
+            name: Some("Model 3 Test".to_owned()),
+            model: Some("3".to_owned()),
+            trim_badging: Some("74D".to_owned()),
+            marketing_name: Some("LR AWD".to_owned()),
+            exterior_color: Some("White".to_owned()),
+            spoiler_type: None,
+            wheel_type: None,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE public.cars SET efficiency = 0.15 WHERE id = $1")
+        .bind(car.car.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let gf = create_geofence(
+        &pool,
+        &GeofenceInput {
+            name: "Home".to_owned(),
+            latitude: Decimal::new(31230416, 6),
+            longitude: Decimal::new(121473701, 6),
+            radius: 100,
+            cost_per_unit: Some(Decimal::new(6500, 4)), // 0.65 / kWh
+            session_fee: Some(Decimal::new(100, 2)),    // 1.00 session fee
+            billing_type: BillingType::PerKwh,
+        },
+    )
+    .await
+    .unwrap();
+
+    start_state(&pool, car.car.id, StateStatus::Online, ts(8, 0, 0))
+        .await
+        .unwrap();
+
+    let drive_id = start_drive(&pool, car.car.id, ts(8, 10, 0)).await.unwrap();
+    let mut batcher = PositionBatcher::new(pool.clone());
+
+    // Push 14 positions -> buffered, 0 txns yet
+    for i in 0..14 {
+        let flushed = batcher
+            .enqueue(sample_pos(
+                car.car.id,
+                Some(drive_id),
+                ts(8, 10, i * 2),
+                1000.0 + (i as f64) * 0.5,
+                60,
+                10 + (i as i16),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(flushed, 0);
+    }
+    assert_eq!(batcher.pending_len(), 14);
+    assert_eq!(batcher.tx_count(), 0);
+
+    // 15th position triggers UNNEST atomic flush
+    let flushed = batcher
+        .enqueue(sample_pos(
+            car.car.id,
+            Some(drive_id),
+            ts(8, 10, 28),
+            1007.0,
+            70,
+            24,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(flushed, 15);
+    assert_eq!(batcher.pending_len(), 0);
+    assert_eq!(batcher.tx_count(), 1);
+
+    // Push 3 more and explicitly flush (simulating state change / shutdown)
+    for i in 15..18 {
+        batcher
+            .enqueue(sample_pos(
+                car.car.id,
+                Some(drive_id),
+                ts(8, 10, i * 2),
+                1000.0 + (i as f64) * 0.5,
+                0,
+                20,
+            ))
+            .await
+            .unwrap();
+    }
+    assert_eq!(batcher.pending_len(), 3);
+    let flushed_rem = batcher.flush().await.unwrap();
+    assert_eq!(flushed_rem, 3);
+    assert_eq!(batcher.flushed_rows(), 18);
+    assert_eq!(batcher.tx_count(), 2); // 2 txns for 18 rows = 89% reduction
+
+    // 3. Close drive & verify PR #5881 aggregates + geofence match
+    let outcome = close_drive(&pool, drive_id).await.unwrap();
+    let closed_drive = match outcome {
+        CloseDriveOutcome::Closed(d) => d,
+        CloseDriveOutcome::Deleted => panic!("expected drive to close"),
+    };
+    assert_eq!(closed_drive.start_geofence_id, Some(gf.id));
+    assert_eq!(closed_drive.end_geofence_id, Some(gf.id));
+    assert_eq!(closed_drive.speed_max, Some(70));
+    assert!((closed_drive.distance.unwrap() - 8.5).abs() < 1e-6);
+
+    // Short drive (< 0.01 km) must be deleted by close_drive
+    let short_drive_id = start_drive(&pool, car.car.id, ts(9, 0, 0)).await.unwrap();
+    batcher
+        .enqueue(sample_pos(car.car.id, Some(short_drive_id), ts(9, 0, 0), 1008.5, 5, 10))
+        .await
+        .unwrap();
+    batcher
+        .enqueue(sample_pos(car.car.id, Some(short_drive_id), ts(9, 0, 5), 1008.501, 0, 10))
+        .await
+        .unwrap();
+    batcher.flush().await.unwrap();
+    assert_eq!(
+        close_drive(&pool, short_drive_id).await.unwrap(),
+        CloseDriveOutcome::Deleted
+    );
+
+    // 4. Columnar drive telemetry SoA query
+    let telemetry = get_drive_telemetry(&pool, drive_id).await.unwrap();
+    assert_eq!(telemetry.ts.len(), 18);
+    assert_eq!(telemetry.speed.len(), 18);
+    assert_eq!(telemetry.elev.len(), 18);
+
+    // 5. Drives list query (PR #5881)
+    let drives_list = list_drives(
+        &pool,
+        &DrivesFilter {
+            car_id: car.car.id,
+            from: ts(0, 0, 0),
+            to: ts(23, 59, 59),
+            length_unit: LengthUnit::Km,
+            temperature_unit: TemperatureUnit::Celsius,
+            preferred_range: PreferredRange::Rated,
+            min_distance: Decimal::ZERO,
+            min_speed: Decimal::ZERO,
+            geofence_ids: None,
+            location: None,
+            efficiency_mode: "slope-adjusted".to_owned(),
+            sort_by: None,
+            sort_dir: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(drives_list.len(), 1);
+    assert_eq!(drives_list[0].drive_id, Some(drive_id));
+
+    // 6. Charging process + cost calculation + inline cost update + columnar charge curve + battery health + efficiency
+    let charge_pos_id = batcher
+        .insert_immediate(sample_pos(car.car.id, None, ts(14, 0, 0), 1008.5, 0, 10))
+        .await
+        .unwrap();
+    let cp = start_charging_process(&pool, car.car.id, charge_pos_id, ts(14, 0, 0), None, Some(gf.id))
+        .await
+        .unwrap();
+
+    for step in 0..3 {
+        insert_charge(
+            &pool,
+            cp.id,
+            &NewCharge {
+                date: ts(14, step * 15, 0),
+                battery_heater_on: Some(false),
+                battery_level: Some(50 + (step as i16) * 15),
+                usable_battery_level: Some(50 + (step as i16) * 15),
+                charge_energy_added: Decimal::new((step as i64) * 1000, 2),
+                charger_actual_current: Some(16),
+                charger_phases: Some(3),
+                charger_pilot_current: Some(16),
+                charger_power: 11,
+                charger_voltage: Some(230),
+                fast_charger_present: Some(false),
+                conn_charge_cable: Some("IEC".to_owned()),
+                fast_charger_brand: None,
+                fast_charger_type: None,
+                ideal_battery_range_km: Decimal::new(25000 + (step as i64) * 6000, 2),
+                rated_battery_range_km: Some(Decimal::new(25000 + (step as i64) * 6000, 2)),
+                not_enough_power_to_heat: Some(false),
+                outside_temp: Some(Decimal::new(200, 1)),
+                battery_heater: Some(false),
+                battery_heater_no_power: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let completed_cp = complete_charging_process(&pool, cp.id).await.unwrap();
+    assert_eq!(completed_cp.duration_min, Some(30));
+    assert!(completed_cp.cost.is_some());
+
+    let updated_cost = update_charge_cost(&pool, cp.id, Some(Decimal::new(1999, 2)), None)
+        .await
+        .unwrap();
+    assert_eq!(updated_cost, Decimal::new(1999, 2));
+
+    let charge_curve = get_charge_telemetry(&pool, cp.id).await.unwrap();
+    assert_eq!(charge_curve.ts.len(), 3);
+
+    // Vampire drain standby window between drive end (08:10:34) and charge start (14:00:00)
+    start_state(&pool, car.car.id, StateStatus::Asleep, ts(8, 25, 0))
+        .await
+        .unwrap();
+    let vd = list_vampire_drain(
+        &pool,
+        car.car.id,
+        ts(0, 0, 0),
+        ts(23, 59, 59),
+        1.0,
+        PreferredRange::Rated,
+        LengthUnit::Km,
+    )
+    .await
+    .unwrap();
+    assert_eq!(vd.len(), 1);
+
+    let health = get_battery_health(&pool, car.car.id, PreferredRange::Rated)
+        .await
+        .unwrap();
+    assert_eq!(health.points.len(), 1);
+
+    let eff = get_efficiency_by_temp(&pool, car.car.id, PreferredRange::Rated)
+        .await
+        .unwrap();
+    assert_eq!(eff.len(), 1);
+
+    // 7. Scale-to-zero pool verification (short 1s idle timeout drops pool size to 0)
+    pool.close().await;
+    let zero_pool = create_pool(&test_db_config(1)).await.unwrap();
+    let (one,): (i32,) = sqlx::query_as("SELECT 1").fetch_one(&zero_pool).await.unwrap();
+    assert_eq!(one, 1);
+    assert!(zero_pool.size() >= 1);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        zero_pool.size(),
+        0,
+        "idle connections must scale back to 0 during sleep"
+    );
+    zero_pool.close().await;
+}
+
+async fn reset_named_test_db(db_name: &str) -> PgPool {
+    let admin_cfg = DbConfig {
+        name: "postgres".to_owned(),
+        ..test_db_config(5)
+    };
+    let admin = create_pool(&admin_cfg).await.expect("connect postgres admin");
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(db_name)
+    .execute(&admin)
+    .await
+    .ok();
+    sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name}"))
+        .execute(&admin)
+        .await
+        .expect("drop scratch db");
+    sqlx::query(&format!("CREATE DATABASE {db_name}"))
+        .execute(&admin)
+        .await
+        .expect("create scratch db");
+    admin.close().await;
+
+    create_pool(&DbConfig {
+        name: db_name.to_owned(),
+        ..test_db_config(60)
+    })
+    .await
+    .expect("connect scratch db")
+}
+
+#[tokio::test]
+async fn drivelens_snapshot_terrain_efficiency_checkpoints_and_analytics() {
+    use chrono::Duration as ChronoDuration;
+    use tm_db::analytics::{
+        get_battery_health_v2, get_day_timeline, get_drive_speed_bands, get_footprint,
+        get_frequent_places, get_monthly_report,
+    };
+    use tm_db::queries::{
+        CarSettingsPatch, TerrainStatus, add_terrain_elevation, create_or_resume_import_run,
+        finish_import_run, finish_update, get_latest_import_run, get_latest_vehicle_snapshot,
+        get_positions_without_elevation, get_terrain_elevation_drives, list_cars_with_settings,
+        list_completed_import_files, mark_import_file_checkpoint, recalculate_efficiency,
+        record_import_rejection, start_update, update_car_settings,
+    };
+
+    let pool = reset_named_test_db("teslamate_rs_test_drivelens").await;
+    run_migrations(&pool).await.unwrap();
+
+    let car = upsert_car(
+        &pool,
+        &CarUpsert {
+            eid: 5001,
+            vid: 6001,
+            vin: "LRW3E7FA0NC009999".to_owned(),
+            name: Some("DriveLens Test".to_owned()),
+            model: Some("3".to_owned()),
+            trim_badging: Some("74D".to_owned()),
+            marketing_name: Some("LR AWD".to_owned()),
+            exterior_color: Some("Blue".to_owned()),
+            spoiler_type: None,
+            wheel_type: None,
+        },
+    )
+    .await
+    .unwrap();
+    let car_id = car.car.id;
+
+    // 1. CarSettingsPatch: set, preserve (None), clear (Some(None))
+    let updated = update_car_settings(
+        &pool,
+        car_id,
+        &CarSettingsPatch {
+            usable_kwh_new: Some(Some(Decimal::new(7850, 2))),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.usable_kwh_new, Some(Decimal::new(7850, 2)));
+
+    let preserved = update_car_settings(
+        &pool,
+        car_id,
+        &CarSettingsPatch {
+            enabled: Some(true),
+            usable_kwh_new: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(preserved.usable_kwh_new, Some(Decimal::new(7850, 2)));
+
+    let cars = list_cars_with_settings(&pool).await.unwrap();
+    assert_eq!(cars[0].settings.usable_kwh_new, Some(Decimal::new(7850, 2)));
+
+    let cleared = update_car_settings(
+        &pool,
+        car_id,
+        &CarSettingsPatch {
+            usable_kwh_new: Some(None),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared.usable_kwh_new, None);
+
+    // Re-set usable_kwh_new = 80.00 for battery health v2 test later
+    update_car_settings(
+        &pool,
+        car_id,
+        &CarSettingsPatch {
+            usable_kwh_new: Some(Some(Decimal::new(8000, 2))),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2. LatestVehicleSnapshot (partial index + separate TPMS + state + sw_version)
+    assert!(get_latest_vehicle_snapshot(&pool, car_id).await.unwrap().is_none());
+
+    let mut batcher = PositionBatcher::new(pool.clone());
+    let base_dt = NaiveDate::from_ymd_opt(2026, 6, 15)
+        .unwrap()
+        .and_hms_opt(8, 0, 0)
+        .unwrap();
+
+    // Older polled position (ideal_battery_range_km IS NOT NULL)
+    let mut polled = sample_pos(car_id, None, base_dt, 1050.0, 0, 15);
+    polled.odometer = Some(10000.0);
+    polled.ideal_battery_range_km = Some(Decimal::new(40000, 2));
+    polled.rated_battery_range_km = Some(Decimal::new(41000, 2));
+    polled.tpms_pressure_fl = Some(Decimal::new(29, 1));
+    batcher.insert_immediate(polled).await.unwrap();
+
+    // Newer streaming position (ideal_battery_range_km IS NULL, newer TPMS)
+    let mut streamed = sample_pos(
+        car_id,
+        None,
+        base_dt + ChronoDuration::minutes(5),
+        1052.0,
+        65,
+        20,
+    );
+    streamed.odometer = Some(10002.0);
+    streamed.ideal_battery_range_km = None;
+    streamed.rated_battery_range_km = None;
+    streamed.tpms_pressure_fl = Some(Decimal::new(28, 1));
+    batcher.insert_immediate(streamed).await.unwrap();
+
+    start_state(&pool, car_id, StateStatus::Asleep, base_dt - ChronoDuration::hours(2))
+        .await
+        .unwrap();
+    start_state(&pool, car_id, StateStatus::Online, base_dt)
+        .await
+        .unwrap();
+    let upd = start_update(&pool, car_id, base_dt - ChronoDuration::days(5))
+        .await
+        .unwrap();
+    finish_update(&pool, upd.id, "2026.12.1", base_dt - ChronoDuration::days(5))
+        .await
+        .unwrap();
+
+    let snap = get_latest_vehicle_snapshot(&pool, car_id)
+        .await
+        .unwrap()
+        .expect("snapshot exists");
+    assert_eq!(snap.date, base_dt);
+    assert_eq!(snap.ideal_battery_range_km, Some(400.0));
+    assert_eq!(snap.tpms_pressure_fl, Some(2.8));
+    assert_eq!(snap.state.as_deref(), Some("online"));
+    assert_eq!(snap.state_since, Some(base_dt));
+    assert_eq!(snap.sw_version.as_deref(), Some("2026.12.1"));
+
+    // 3. Geofence, drives (speed bands + terrain + footprint + places) & charges (efficiency + battery health v2)
+    let gf = create_geofence(
+        &pool,
+        &GeofenceInput {
+            name: "Home".to_owned(),
+            latitude: Decimal::new(31230416, 6),
+            longitude: Decimal::new(121473701, 6),
+            radius: 200,
+            cost_per_unit: Some(Decimal::new(6000, 4)),
+            session_fee: None,
+            billing_type: BillingType::PerKwh,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Drive 1: 2026-06-15 08:10..08:20 across multiple speed bands, with missing elevations
+    let d1_start = base_dt + ChronoDuration::minutes(10);
+    let d1_id = start_drive(&pool, car_id, d1_start).await.unwrap();
+    let speeds = [20i16, 60, 90, 110, 130, 0];
+    for (idx, &spd) in speeds.iter().enumerate() {
+        let mut p = sample_pos(
+            car_id,
+            Some(d1_id),
+            d1_start + ChronoDuration::seconds((idx as i64) * 120),
+            1000.0 + (idx as f64) * 2.0,
+            spd,
+            10,
+        );
+        p.odometer = Some(10000.0 + (idx as f64) * 2.0);
+        p.latitude = Decimal::new(31230416 + (idx as i64) * 5000, 6);
+        p.longitude = Decimal::new(121473701 + (idx as i64) * 5000, 6);
+        p.power = Some(30);
+        p.elevation = None;
+        batcher.enqueue(p).await.unwrap();
+    }
+    batcher.flush().await.unwrap();
+    let d1_closed = match close_drive(&pool, d1_id).await.unwrap() {
+        CloseDriveOutcome::Closed(d) => d,
+        CloseDriveOutcome::Deleted => panic!("d1 should close"),
+    };
+    assert_eq!(d1_closed.start_geofence_id, Some(gf.id));
+
+    // Verify speed bands
+    let bands = get_drive_speed_bands(&pool, d1_id).await.unwrap();
+    assert_eq!(bands.bands.len(), 5);
+    let pct_sum: f64 = bands.bands.iter().map(|b| b.distance_pct).sum();
+    assert!((pct_sum - 100.0).abs() < 1.0);
+    assert!(bands.bands[4].distance_km > 0.0); // 120+ band
+
+    // Verify terrain queue & backfill
+    let t_drives = get_terrain_elevation_drives(&pool, Some(base_dt + ChronoDuration::days(1)))
+        .await
+        .unwrap();
+    assert!(t_drives.iter().any(|d| d.id == d1_id && d.end_date.is_some()));
+
+    let missing = get_positions_without_elevation(&pool, d1_id).await.unwrap();
+    assert_eq!(missing.len(), 6);
+
+    add_terrain_elevation(&pool, d1_id, &[], TerrainStatus::Failed, Some(base_dt))
+        .await
+        .unwrap();
+    let t_drives_queued =
+        get_terrain_elevation_drives(&pool, Some(base_dt + ChronoDuration::days(30)))
+            .await
+            .unwrap();
+    assert!(t_drives_queued.iter().any(|d| d.id == d1_id && d.queued));
+
+    let elev_updates: Vec<(i64, i16)> = missing
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id, (i as i16) * 10))
+        .collect();
+    add_terrain_elevation(
+        &pool,
+        d1_id,
+        &elev_updates,
+        TerrainStatus::Complete,
+        Some(base_dt),
+    )
+    .await
+    .unwrap();
+    assert!(
+        get_positions_without_elevation(&pool, d1_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (ascent,): (Option<i16>,) = sqlx::query_as("SELECT ascent FROM public.drives WHERE id = $1")
+        .bind(d1_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ascent, Some(50));
+
+    // Seed 2 charging processes in May & June for efficiency recalculation + battery health v2 + monthly report
+    let charge_dates = [
+        NaiveDate::from_ymd_opt(2026, 5, 10)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap(),
+        NaiveDate::from_ymd_opt(2026, 6, 1)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap(),
+        NaiveDate::from_ymd_opt(2026, 6, 18)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap(),
+    ];
+
+    for (idx, c_dt) in charge_dates.iter().enumerate() {
+        let mut cpos = sample_pos(
+            car_id,
+            None,
+            *c_dt,
+            10000.0 + (idx as f64) * 5000.0,
+            0,
+            10,
+        );
+        cpos.ideal_battery_range_km = Some(Decimal::new(35000, 2));
+        cpos.rated_battery_range_km = Some(Decimal::new(35000, 2));
+        let pos_id = batcher.insert_immediate(cpos).await.unwrap();
+        let cp = start_charging_process(
+            &pool,
+            car_id,
+            pos_id,
+            *c_dt,
+            None,
+            if idx == 2 { None } else { Some(gf.id) },
+        )
+        .await
+        .unwrap();
+
+        let end_range = 400 - (idx as i64) * 10;
+        let start_range = end_range - 100;
+        for step in 0..2 {
+            let is_end = step == 1;
+            insert_charge(
+                &pool,
+                cp.id,
+                &NewCharge {
+                    date: *c_dt + ChronoDuration::minutes((step as i64) * 20),
+                    battery_heater_on: Some(false),
+                    battery_level: Some(if is_end { 80 } else { 55 }),
+                    usable_battery_level: Some(if is_end { 80 } else { 55 }),
+                    charge_energy_added: Decimal::new(if is_end { 1500 } else { 0 }, 2),
+                    charger_actual_current: Some(16),
+                    charger_phases: Some(3),
+                    charger_pilot_current: Some(16),
+                    charger_power: if idx == 2 { 150 } else { 11 },
+                    charger_voltage: Some(230),
+                    fast_charger_present: Some(idx == 2),
+                    conn_charge_cable: Some("IEC".to_owned()),
+                    fast_charger_brand: if idx == 2 {
+                        Some("Tesla".to_owned())
+                    } else {
+                        None
+                    },
+                    fast_charger_type: if idx == 2 {
+                        Some("Tesla".to_owned())
+                    } else {
+                        None
+                    },
+                    ideal_battery_range_km: Decimal::new(
+                        (if is_end { end_range } else { start_range }) * 100,
+                        2,
+                    ),
+                    rated_battery_range_km: Some(Decimal::new(
+                        (if is_end { end_range } else { start_range }) * 100,
+                        2,
+                    )),
+                    not_enough_power_to_heat: Some(false),
+                    outside_temp: Some(Decimal::new(200, 1)),
+                    battery_heater: Some(false),
+                    battery_heater_no_power: Some(false),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        complete_charging_process(&pool, cp.id).await.unwrap();
+    }
+
+    // Efficiency recalculation (3 charges with 15.0 / 100.0 = 0.15 -> precision 3, threshold 3)
+    let eff_factor = recalculate_efficiency(&pool, car_id).await.unwrap();
+    assert_eq!(eff_factor, Some(0.15));
+
+    // Battery Health v2
+    let health = get_battery_health_v2(&pool, car_id).await.unwrap();
+    assert_eq!(health.points.len(), 3);
+    assert_eq!(health.usable_kwh_new_custom, Some(80.0));
+    assert_eq!(health.usable_capacity_new_kwh, Some(80.0));
+    assert_eq!(health.total_energy_added_kwh, 45.0);
+    assert_eq!(health.charge_cycles, Some(0.6)); // 45 / 80 = 0.5625 -> 0.6
+    assert_eq!(health.half_month_series.len(), 3);
+    assert!(health.loss_pct_per_year.is_some());
+    assert!(health.projected_80pct_km.is_some());
+
+    // Day Timeline (2026-06-15 UTC+0)
+    let timeline = get_day_timeline(
+        &pool,
+        car_id,
+        NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(timeline.wakeup_count, 1);
+    for win in timeline.segments.windows(2) {
+        assert!(
+            win[0].end_min <= win[1].start_min + 1e-6,
+            "timeline segments must not overlap"
+        );
+    }
+    assert!(timeline.totals_min.driving > 0.0);
+
+    // Monthly Report (2026-06)
+    let report = get_monthly_report(&pool, car_id, "2026-06", 0).await.unwrap();
+    assert_eq!(report.month, "2026-06");
+    assert_eq!(report.overview.drive_count, 1);
+    assert_eq!(report.overview.charge_count, 2);
+    assert!(report.previous.is_some());
+    assert_eq!(report.daily.len(), 30);
+    assert_eq!(report.trends_12m.len(), 12);
+    assert_eq!(report.records.longest_drive_id, Some(d1_id));
+    assert_eq!(report.records.fastest_charge_kw, Some(150.0));
+
+    // Footprint
+    let footprint = get_footprint(
+        &pool,
+        car_id,
+        base_dt - ChronoDuration::days(1),
+        base_dt + ChronoDuration::days(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(footprint.drives_count, 1);
+    assert!(footprint.total_points <= 8000);
+    assert_eq!(footprint.segments.len(), 1);
+
+    // Frequent Places
+    let places = get_frequent_places(&pool, car_id, None, 10).await.unwrap();
+    assert!(!places.is_empty());
+    assert_eq!(places[0].name, "Home");
+    assert_eq!(places[0].charge_count, 2);
+
+    // 5. Import Checkpoints
+    assert!(get_latest_import_run(&pool).await.unwrap().is_none());
+    let run1 = create_or_resume_import_run(&pool, "src-key-1", "UTC", Some(car_id))
+        .await
+        .unwrap();
+    let run1_resumed = create_or_resume_import_run(&pool, "src-key-1", "UTC", Some(car_id))
+        .await
+        .unwrap();
+    assert_eq!(run1.id, run1_resumed.id);
+
+    mark_import_file_checkpoint(&pool, run1.id, "2026-06.csv", "sha256-abc")
+        .await
+        .unwrap();
+    let completed = list_completed_import_files(&pool, run1.id).await.unwrap();
+    assert_eq!(
+        completed,
+        vec![("2026-06.csv".to_owned(), "sha256-abc".to_owned())]
+    );
+
+    assert!(
+        record_import_rejection(
+            &pool,
+            run1.id,
+            "2026-06.csv",
+            "sha256-abc",
+            42,
+            "invalid_date",
+            &["Date".to_owned()],
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !record_import_rejection(
+            &pool,
+            run1.id,
+            "2026-06.csv",
+            "sha256-abc",
+            42,
+            "invalid_date",
+            &["Date".to_owned()],
+        )
+        .await
+        .unwrap()
+    );
+
+    let finished = finish_import_run(&pool, run1.id, "complete").await.unwrap();
+    assert_eq!(finished.status, "complete");
+    assert_eq!(
+        get_latest_import_run(&pool).await.unwrap().map(|r| r.id),
+        Some(run1.id)
+    );
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn maintenance_merge_repair_delete_and_car_merge() {
+    use chrono::Duration as ChronoDuration;
+    use tm_db::maintenance::{
+        delete_charges, delete_drives, get_maintenance_report, merge_cars, merge_charges,
+        merge_drives, repair_orphan_charges, repair_orphan_drives,
+    };
+
+    let pool = reset_test_db().await;
+    run_migrations(&pool).await.unwrap();
+
+    sqlx::query("DELETE FROM public.cars WHERE eid IN (66001, 66002)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let car1 = upsert_car(
+        &pool,
+        &CarUpsert {
+            eid: 66001,
+            vid: 66001,
+            vin: "LRW3TESTMAINT0001".to_owned(),
+            name: Some("MaintCar1".to_owned()),
+            model: Some("Y".to_owned()),
+            trim_badging: None,
+            marketing_name: None,
+            exterior_color: None,
+            spoiler_type: None,
+            wheel_type: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let car2 = upsert_car(
+        &pool,
+        &CarUpsert {
+            eid: 66002,
+            vid: 66002,
+            vin: "LRW3TESTMAINT0002".to_owned(),
+            name: Some("MaintCar2".to_owned()),
+            model: Some("3".to_owned()),
+            trim_badging: None,
+            marketing_name: None,
+            exterior_color: None,
+            spoiler_type: None,
+            wheel_type: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let c1 = car1.car.id;
+    let c2 = car2.car.id;
+    let mut batcher = PositionBatcher::new(pool.clone());
+    let base = NaiveDate::from_ymd_opt(2026, 4, 1)
+        .unwrap()
+        .and_hms_opt(10, 0, 0)
+        .unwrap();
+
+    // Two adjacent split drives (3 min apart, same spot)
+    let d1 = start_drive(&pool, c1, base).await.unwrap();
+    batcher.insert_immediate(sample_pos(c1, Some(d1), base, 2000.0, 50, 10)).await.unwrap();
+    batcher
+        .insert_immediate(sample_pos(c1, Some(d1), base + ChronoDuration::minutes(10), 2005.0, 60, 12))
+        .await
+        .unwrap();
+    assert!(matches!(close_drive(&pool, d1).await.unwrap(), CloseDriveOutcome::Closed(_)));
+
+    let d2_start = base + ChronoDuration::minutes(13);
+    let d2 = start_drive(&pool, c1, d2_start).await.unwrap();
+    batcher.insert_immediate(sample_pos(c1, Some(d2), d2_start, 2005.0, 40, 8)).await.unwrap();
+    batcher
+        .insert_immediate(sample_pos(c1, Some(d2), d2_start + ChronoDuration::minutes(7), 2012.0, 70, 15))
+        .await
+        .unwrap();
+    assert!(matches!(close_drive(&pool, d2).await.unwrap(), CloseDriveOutcome::Closed(_)));
+
+    // One stale orphan drive (with valid positions) and one empty orphan drive
+    let d_orphan = start_drive(&pool, c1, base - ChronoDuration::hours(48)).await.unwrap();
+    batcher
+        .insert_immediate(sample_pos(
+            c1,
+            Some(d_orphan),
+            base - ChronoDuration::hours(48),
+            1990.0,
+            20,
+            5,
+        ))
+        .await
+        .unwrap();
+    batcher
+        .insert_immediate(sample_pos(
+            c1,
+            Some(d_orphan),
+            base - ChronoDuration::hours(48) + ChronoDuration::minutes(5),
+            1992.0,
+            30,
+            7,
+        ))
+        .await
+        .unwrap();
+    let d_empty = start_drive(&pool, c1, base - ChronoDuration::hours(36)).await.unwrap();
+
+    // One short ghost drive (0.05 km, 0 min)
+    let d_short = start_drive(&pool, c1, base - ChronoDuration::hours(10)).await.unwrap();
+    batcher
+        .insert_immediate(sample_pos(
+            c1,
+            Some(d_short),
+            base - ChronoDuration::hours(10),
+            1995.0,
+            10,
+            2,
+        ))
+        .await
+        .unwrap();
+    batcher
+        .insert_immediate(sample_pos(
+            c1,
+            Some(d_short),
+            base - ChronoDuration::hours(10) + ChronoDuration::seconds(20),
+            1995.05,
+            5,
+            1,
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(close_drive(&pool, d_short).await.unwrap(), CloseDriveOutcome::Closed(_)));
+
+    // Two adjacent split charges (gap 10 min, same spot): 10.0 kWh + 5.0 kWh => merged 15.0 kWh
+    let cp1_pos = batcher
+        .insert_immediate(sample_pos(c1, None, base + ChronoDuration::hours(1), 2012.0, 0, 0))
+        .await
+        .unwrap();
+    let cp1 = start_charging_process(
+        &pool,
+        c1,
+        cp1_pos,
+        base + ChronoDuration::hours(1),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut nc = NewCharge {
+        date: base + ChronoDuration::hours(1),
+        battery_heater_on: Some(false),
+        battery_level: Some(40),
+        usable_battery_level: Some(40),
+        charge_energy_added: Decimal::new(0, 2),
+        charger_actual_current: Some(16),
+        charger_phases: Some(3),
+        charger_pilot_current: Some(16),
+        charger_power: 11,
+        charger_voltage: Some(230),
+        fast_charger_present: Some(false),
+        conn_charge_cable: Some("SAE".to_owned()),
+        fast_charger_brand: None,
+        fast_charger_type: None,
+        ideal_battery_range_km: Decimal::new(20000, 2),
+        rated_battery_range_km: Some(Decimal::new(20500, 2)),
+        not_enough_power_to_heat: Some(false),
+        outside_temp: Some(Decimal::new(200, 1)),
+        battery_heater: Some(false),
+        battery_heater_no_power: Some(false),
+    };
+    insert_charge(&pool, cp1.id, &nc).await.unwrap();
+    nc.date += ChronoDuration::minutes(30);
+    nc.charge_energy_added = Decimal::new(1000, 2);
+    nc.battery_level = Some(55);
+    nc.ideal_battery_range_km = Decimal::new(26500, 2);
+    nc.rated_battery_range_km = Some(Decimal::new(27000, 2));
+    insert_charge(&pool, cp1.id, &nc).await.unwrap();
+    complete_charging_process(&pool, cp1.id).await.unwrap();
+    update_charge_cost(&pool, cp1.id, Some(Decimal::new(1200, 2)), None)
+        .await
+        .unwrap();
+
+    let cp2_start = base + ChronoDuration::hours(1) + ChronoDuration::minutes(40);
+    let cp2 = start_charging_process(&pool, c1, cp1_pos, cp2_start, None, None)
+        .await
+        .unwrap();
+    nc.date = cp2_start;
+    nc.charge_energy_added = Decimal::new(0, 2);
+    insert_charge(&pool, cp2.id, &nc).await.unwrap();
+    nc.date = cp2_start + ChronoDuration::minutes(15);
+    nc.charge_energy_added = Decimal::new(500, 2);
+    nc.battery_level = Some(62);
+    nc.ideal_battery_range_km = Decimal::new(29750, 2);
+    nc.rated_battery_range_km = Some(Decimal::new(30250, 2));
+    insert_charge(&pool, cp2.id, &nc).await.unwrap();
+    complete_charging_process(&pool, cp2.id).await.unwrap();
+    update_charge_cost(&pool, cp2.id, Some(Decimal::new(600, 2)), None)
+        .await
+        .unwrap();
+
+    // Empty orphan charge
+    let cp_empty = start_charging_process(
+        &pool,
+        c1,
+        cp1_pos,
+        base - ChronoDuration::hours(30),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let rep = get_maintenance_report(&pool, c1).await.unwrap();
+    assert_eq!(rep.health.orphan_drives_count, 2);
+    assert_eq!(rep.health.orphan_charges_count, 1);
+    assert_eq!(rep.health.short_drives_count, 1);
+    assert!(
+        rep.merge_drive_candidates
+            .iter()
+            .any(|c| c.first_id == d1 && c.second_id == d2)
+    );
+    assert!(
+        rep.merge_charge_candidates
+            .iter()
+            .any(|c| c.first_id == cp1.id && c.second_id == cp2.id)
+    );
+
+    let md = merge_drives(&pool, &[d1, d2]).await.unwrap();
+    assert_eq!(md.kept_drive_id, d1);
+    assert_eq!(md.merged_count, 2);
+    assert!((md.distance_km.unwrap() - 12.0).abs() < 0.01);
+
+    let mc = merge_charges(&pool, &[cp1.id, cp2.id]).await.unwrap();
+    assert_eq!(mc.kept_charge_id, cp1.id);
+    assert!((mc.energy_added_kwh.unwrap() - 15.0).abs() < 0.05);
+    assert!((mc.total_cost.unwrap() - 18.0).abs() < 0.01);
+
+    assert_eq!(repair_orphan_drives(&pool, &[d_orphan, d_empty]).await.unwrap(), (1, 1));
+    assert_eq!(repair_orphan_charges(&pool, &[cp_empty.id]).await.unwrap(), (0, 1));
+    assert_eq!(delete_drives(&pool, &[d_short]).await.unwrap(), 1);
+
+    let merged_car = merge_cars(&pool, c1, c2, true).await.unwrap();
+    assert_eq!(merged_car.moved_drives, 2);
+    assert_eq!(merged_car.moved_charges, 1);
+    assert!(merged_car.deleted_source);
+
+    assert_eq!(delete_charges(&pool, &[cp1.id]).await.unwrap(), 1);
+    sqlx::query("DELETE FROM public.cars WHERE id = $1")
+        .bind(c2)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    pool.close().await;
+}

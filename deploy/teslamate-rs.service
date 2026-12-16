@@ -1,0 +1,22 @@
+[Unit]
+Description=TeslaMate-RS (Ultra-Lean Tesla Data Logger)
+After=network-online.target postgresql.service mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=teslamate
+Group=teslamate
+EnvironmentFile=/etc/teslamate/teslamate.env
+ExecStart=/usr/local/bin/teslamate-rs
+Restart=on-failure
+RestartSec=5
+MemoryMax=64M
+MemoryHigh=32M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

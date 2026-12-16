@@ -1,0 +1,2 @@
+CREATE SCHEMA IF NOT EXISTS private;
+ALTER TABLE public.tokens SET SCHEMA private;

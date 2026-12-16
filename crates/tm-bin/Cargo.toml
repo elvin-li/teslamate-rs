@@ -1,0 +1,28 @@
+[package]
+name = "teslamate-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tm-db = { path = "../tm-db" }
+tm-crypto-api = { path = "../tm-crypto-api" }
+tm-core = { path = "../tm-core" }
+tm-io = { path = "../tm-io" }
+tokio.workspace = true
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+rust_decimal.workspace = true
+sqlx.workspace = true
+reqwest.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+
+[build-dependencies]
+brotli.workspace = true
+sha2.workspace = true
