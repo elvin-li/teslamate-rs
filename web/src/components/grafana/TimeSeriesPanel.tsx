@@ -185,7 +185,7 @@ export function TimeSeriesPanel({
         axisLabel: {
           show,
           color: theme.muted,
-          fontSize: 10,
+          fontSize: 11,
           margin: 8,
           hideOverlap: true,
           formatter: (v: number) =>
@@ -306,14 +306,14 @@ export function TimeSeriesPanel({
           : 'solid';
       const rawFill = cand.fc.fillOpacity ?? (cand.fc.fillBelowTo ? 10 : 0);
       const areaOpacity =
-        candidates.length >= 3 ? 0 : rawFill > 0 ? Math.min(0.11, rawFill / 100) : 0;
+        candidates.length >= 3 ? 0 : rawFill > 0 ? Math.min(0.18, rawFill / 100) : 0;
       const lineWidth = isEnvelope
         ? 1.15
         : unifyManySeries && isSecondary
         ? 1.25
         : cand.fc.lineWidth != null
         ? Math.max(1.5, Math.min(2.2, cand.fc.lineWidth))
-        : 1.75;
+        : 1.6;
       const lineOpacity = isEnvelope ? 0.65 : unifyManySeries && isSecondary ? 0.65 : 0.95;
 
       return {
@@ -431,7 +431,7 @@ export function TimeSeriesPanel({
               type: 'time',
               axisLine: { lineStyle: { color: theme.grid } },
               axisTick: { show: false },
-              axisLabel: { color: theme.muted, fontSize: 10, margin: 6, hideOverlap: true },
+              axisLabel: { color: theme.muted, fontSize: 11, margin: 6, hideOverlap: true },
               splitLine: { show: false },
             }
           : {
@@ -439,7 +439,7 @@ export function TimeSeriesPanel({
               data: catLabels,
               axisLine: { lineStyle: { color: theme.grid } },
               axisTick: { show: false },
-              axisLabel: { color: theme.muted, fontSize: 10, margin: 6, hideOverlap: true },
+              axisLabel: { color: theme.muted, fontSize: 11, margin: 6, hideOverlap: true },
             },
         yAxis: yAxes.length === 1 ? yAxes[0] : yAxes,
         series,

@@ -72,7 +72,7 @@ function StatSparkline({
     <svg
       viewBox="0 0 120 32"
       preserveAspectRatio="none"
-      style={{ width: '100%', height: '26px', marginTop: '0.2rem', display: 'block', flexShrink: 0 }}
+      style={{ width: '100%', height: '28px', marginTop: '0.375rem', display: 'block', flexShrink: 0 }}
       aria-hidden="true"
     >
       <polygon points={area} fill={color} fill-opacity="0.14" />

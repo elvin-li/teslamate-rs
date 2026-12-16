@@ -1,0 +1,41 @@
+:root {
+  /* Radius */
+  --tm-radius: 10px;
+  --tm-radius-sm: 6px;
+  --tm-radius-xs: 4px;
+  --tm-radius-pill: 999px;
+
+  /* Spacing & Density */
+  --tm-page-pad: 20px;
+  --tm-card-pad: 16px;
+  --tm-gap: 14px;
+  --tm-gap-sm: 8px;
+
+  /* Typography */
+  --tm-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --tm-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --tm-fs-xs: 11px;
+  --tm-fs-sm: 12px;
+  --tm-fs-base: 13px;
+  --tm-fs-md: 14px;
+  --tm-fs-lg: 16px;
+  --tm-fs-kpi: clamp(20px, 2.2vw, 26px);
+
+  /* Motion */
+  --tm-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --tm-fast: 120ms;
+  --tm-med: 180ms;
+}
+
+/* Tabular numbers for aligned metrics, timestamps & numeric cells */
+.tm-num,
+.gf-stat-value,
+.gf-stat-sub,
+.tm-home-stat-val,
+.tm-kpi-value,
+.tm-car-table td:last-child,
+.gf-table td.num,
+.gf-table th.num {
+  font-variant-numeric: tabular-nums;
+}

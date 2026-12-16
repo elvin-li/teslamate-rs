@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.2
+
+- **Design Tokens**: Unified CSS tokens for border radius, spacing scale, typography hierarchy (`tabular-nums`), and transition motion (`web/src/styles/_tokens.scss`).
+- **4 Redesigned Themes**: Replaced the legacy 5 secondary palettes with curated Light + Dark themes (`Graphite`, `Ocean`, `Forest`, `Sunset`) alongside `Classic Blue` default, with automatic legacy `tm-theme-style` migration in bootstrap and React state.
+- **Refined Chrome, Controls & Charts**: Polished left sidebar navigation & vehicle switcher, segmented time-range presets, sticky translucent dashboard header, consistent card shadows/headers, sticky table headers, aligned form controls, and crisp ECharts axis/sparkline styling.
+- **HomeView Alignment**: Equal-height KPI summary cards, single-row aligned quick-action bar, balanced 2-column vehicle & map layout, and centered TPMS chassis widget.
+- **Mobile Padding & Density**: Tightened `<=768px` viewport padding, 2-column mobile KPI packing, scrollable preset bar, and zero-overflow responsive tables.
+
 ## 0.7.1
 
 - **Zero-Config Embedded PostgreSQL 17 Mode (`database_mode: embedded`)**: Home Assistant Add-on now ships `postgresql17` + `postgresql17-contrib` with ultra-lean defaults (`shared_buffers=32MB`, `max_connections=20`, `jit=off`), persistent `/data/pgdata`, automatic secret generation/persistence (`/data/.encryption_key` & `/data/.pg_pass`), and clean `SIGTERM` shutdown (`pg_ctl -m fast stop`), while keeping `database_mode: external` zero-overhead for existing PostgreSQL servers.

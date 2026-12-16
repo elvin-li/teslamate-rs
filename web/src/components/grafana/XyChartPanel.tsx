@@ -354,11 +354,12 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         scale: true,
         axisLabel: {
           color: theme.muted,
+          fontSize: 11,
           hideOverlap: true,
           formatter: (v: number) =>
             xAxisFc?.unit ? formatGrafanaValue(v, xAxisFc.unit, 0, settings, undefined, lang) : String(v),
         },
-        splitLine: { lineStyle: { color: theme.grid } },
+        splitLine: { lineStyle: { color: theme.grid, type: 'dashed' } },
       },
       yAxis: {
         type: 'value',
@@ -367,6 +368,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         max: yAxisFc?.max,
         axisLabel: {
           color: theme.muted,
+          fontSize: 11,
           hideOverlap: true,
           formatter: (v: number) =>
             yAxisFc?.unit ? formatGrafanaValue(v, yAxisFc.unit, 1, settings, undefined, lang) : String(v),

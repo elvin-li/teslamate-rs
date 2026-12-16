@@ -72,13 +72,30 @@ function SidebarCarHead({
 
 type Section = 'home' | 'dashboards' | 'geofences' | 'settings';
 
+const LEGACY_STYLE_THEME_MAP: Record<string, string> = {
+  default: 'default',
+  graphite: 'graphite',
+  ocean: 'ocean',
+  forest: 'forest',
+  sunset: 'sunset',
+  midnight: 'ocean',
+  nord: 'graphite',
+  crimson: 'graphite',
+  emerald: 'forest',
+  amber: 'sunset',
+};
+
+function normalizeStyleTheme(raw: string | null | undefined): string {
+  if (!raw) return 'default';
+  return LEGACY_STYLE_THEME_MAP[raw] ?? 'default';
+}
+
 export const THEME_SWATCHES = [
-  { id: 'default', color: '#3b82f6', bgDark: '#0a0d12', surfaceDark: '#141922', bgLight: '#f7f8fa', labelKey: 'set.style_default' },
-  { id: 'midnight', color: '#60a5fa', bgDark: '#080c15', surfaceDark: '#101726', bgLight: '#f3f5f9', labelKey: 'set.style_midnight' },
-  { id: 'emerald', color: '#2dd4bf', bgDark: '#09110e', surfaceDark: '#111c18', bgLight: '#f4f7f5', labelKey: 'set.style_emerald' },
-  { id: 'crimson', color: '#f87171', bgDark: '#100c0d', surfaceDark: '#1a1315', bgLight: '#f8f6f6', labelKey: 'set.style_crimson' },
-  { id: 'nord', color: '#88c0d0', bgDark: '#171c24', surfaceDark: '#202733', bgLight: '#eff2f6', labelKey: 'set.style_nord' },
-  { id: 'amber', color: '#f59e0b', bgDark: '#110f0c', surfaceDark: '#1b1814', bgLight: '#f8f6f2', labelKey: 'set.style_amber' },
+  { id: 'default', color: '#2563eb', bgDark: '#0a0d12', surfaceDark: '#141922', bgLight: '#f7f8fa', labelKey: 'set.style_default' },
+  { id: 'graphite', color: '#3f3f46', bgDark: '#0b0b0c', surfaceDark: '#161618', bgLight: '#f5f5f6', labelKey: 'set.style_graphite' },
+  { id: 'ocean', color: '#0b6bcb', bgDark: '#07111d', surfaceDark: '#0e1a2a', bgLight: '#f3f6fa', labelKey: 'set.style_ocean' },
+  { id: 'forest', color: '#1f7a55', bgDark: '#08110d', surfaceDark: '#101b16', bgLight: '#f4f7f5', labelKey: 'set.style_forest' },
+  { id: 'sunset', color: '#b4572a', bgDark: '#120e0b', surfaceDark: '#1b1612', bgLight: '#f8f6f3', labelKey: 'set.style_sunset' },
 ] as const;
 
 interface SidebarDashSpec {
@@ -202,9 +219,19 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => typeof localStorage !== 'undefined' && localStorage.getItem('tm-sidebar-collapsed') === '1'
   );
-  const [styleTheme, setStyleTheme] = useState<string>(
-    () => (typeof localStorage !== 'undefined' && localStorage.getItem('tm-theme-style')) || 'default'
-  );
+  const [styleTheme, setStyleTheme] = useState<string>(() => {
+    if (typeof localStorage === 'undefined') return 'default';
+    const raw = localStorage.getItem('tm-theme-style');
+    const normalized = normalizeStyleTheme(raw);
+    if (raw && normalized !== raw) {
+      try {
+        localStorage.setItem('tm-theme-style', normalized);
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return normalized;
+  });
   const [density, setDensity] = useState<'comfortable' | 'compact'>(
     () =>
       typeof localStorage !== 'undefined' && localStorage.getItem('tm-density') === 'compact'

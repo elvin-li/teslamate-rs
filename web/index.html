@@ -8,7 +8,21 @@
       (function () {
         try {
           var mode = localStorage.getItem('tm-theme-mode') || 'system';
-          var style = localStorage.getItem('tm-theme-style') || 'default';
+          var rawStyle = localStorage.getItem('tm-theme-style') || 'default';
+          var styleMap = {
+            default: 'default',
+            graphite: 'graphite',
+            ocean: 'ocean',
+            forest: 'forest',
+            sunset: 'sunset',
+            midnight: 'ocean',
+            nord: 'graphite',
+            crimson: 'graphite',
+            emerald: 'forest',
+            amber: 'sunset',
+          };
+          var style = styleMap[rawStyle] || 'default';
+          if (style !== rawStyle) localStorage.setItem('tm-theme-style', style);
           var density = localStorage.getItem('tm-density') || 'comfortable';
           var lang = localStorage.getItem('tm-lang');
           if (lang) document.documentElement.lang = lang;

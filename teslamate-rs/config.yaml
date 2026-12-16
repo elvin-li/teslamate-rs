@@ -1,5 +1,5 @@
 name: "TeslaMate-RS"
-version: "0.7.1"
+version: "0.7.2"
 slug: "teslamate_rs"
 description: "Ultra-lean single-binary Rust TeslaMate logger with built-in Web UI, Ingress, optional embedded PostgreSQL 17, backup manager, and history merge tools"
 url: "https://github.com/elvin-li/teslamate-rs"

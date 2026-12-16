@@ -338,7 +338,7 @@ function CarCard({
             </div>
                 )}
 
-                <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
+                <div class="tm-car-actions">
                   <div class="buttons are-small mb-0">
                     <button type="button" class="button mb-0" onClick={() => onOpenDashboard('kOuP_Fggz', id)}>
                       {t(lang, 'home.btn_overview')}
@@ -358,7 +358,7 @@ function CarCard({
                     <button
                       type="button"
                       disabled={busy}
-                      class={`button is-small is-fullwidth ${busy ? 'is-loading' : ''}`}
+                      class={`button is-small tm-car-sleep-btn ${busy ? 'is-loading' : ''}`}
                       onClick={() => onSleep(id)}
                     >
                       {t(lang, 'home.btn_try_sleep')}
@@ -368,7 +368,7 @@ function CarCard({
                     <button
                       type="button"
                       disabled={busy}
-                      class={`button is-small is-warning is-light is-fullwidth ${busy ? 'is-loading' : ''}`}
+                      class={`button is-small is-warning is-light tm-car-sleep-btn ${busy ? 'is-loading' : ''}`}
                       onClick={() => onResume(id)}
                     >
                       {t(lang, 'home.btn_cancel_sleep')}
