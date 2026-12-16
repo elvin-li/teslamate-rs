@@ -21,9 +21,26 @@ interface Props {
   cars: CarInfo[];
   settings: GlobalSettings;
   lang: Lang;
+  showDashboardSelect?: boolean;
   onNavigateHome: () => void;
   onSelectDashboard: (uid: string) => void;
   onSelectCarId: (carId: number) => void;
+  onOpenGeofenceLink?: (href: string) => void;
+}
+
+function mapTimeFromToPresetKey(timeFrom?: string): string | undefined {
+  if (!timeFrom) return undefined;
+  const r = timeFrom.replace(/^now-/, '').trim();
+  if (r === '6h' || r === '24h' || r === '7d' || r === '30d' || r === '90d' || r === '1y' || r === 'all') {
+    return r;
+  }
+  if (r === '3M') return '90d';
+  if (r === '6M') return '1y';
+  if (/^\d+y$/.test(r)) {
+    const yrs = parseInt(r, 10);
+    return yrs <= 1 ? '1y' : 'all';
+  }
+  return undefined;
 }
 
 export function DashboardsHost({
@@ -33,17 +50,22 @@ export function DashboardsHost({
   cars,
   settings,
   lang,
+  showDashboardSelect = false,
   onNavigateHome,
   onSelectDashboard,
   onSelectCarId,
+  onOpenGeofenceLink,
 }: Props) {
-  const [timeRange, setTimeRange] = useState<TimeRangeQuery>({ range: '30d' });
+  const [timeRange, setTimeRange] = useState<TimeRangeQuery>({});
+  const [defaultRangeKey, setDefaultRangeKey] = useState<string | undefined>(undefined);
   const [driveDetailId, setDriveDetailId] = useState<number | null>(null);
   const [chargeDetailId, setChargeDetailId] = useState<number | null>(null);
 
   useEffect(() => {
     setDriveDetailId(null);
     setChargeDetailId(null);
+    setTimeRange({});
+    setDefaultRangeKey(undefined);
   }, [uid]);
 
   const currentItem = dashboards.find((d) => d.uid === uid);
@@ -60,32 +82,35 @@ export function DashboardsHost({
 
   return (
     <div>
-      <nav class="breadcrumb mb-3" aria-label="breadcrumbs">
-        <ul>
-          <li><a onClick={onNavigateHome}>{t(lang, 'nav.home')}</a></li>
-          <li><a onClick={() => onSelectDashboard('kOuP_Fggz')}>{t(lang, 'nav.dashboards')}</a></li>
-          <li class="is-active"><a aria-current="page">{title}</a></li>
-        </ul>
-      </nav>
-
       {driveDetailId == null && chargeDetailId == null && (
-        <div class="box py-2 px-3 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-4" style={{ gap: '0.5rem' }}>
-          <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.5rem' }}>
-            <div class="select is-small">
-              <select
-                aria-label="Select dashboard"
-                value={uid}
-                onChange={(e) => onSelectDashboard((e.target as HTMLSelectElement).value)}
-              >
-                {dashboards.map((d) => (
-                  <option key={d.uid} value={d.uid}>
-                    {translateDashboardTitle(lang, d.title)}
-                    {d.folder === 'Internal' ? (lang === 'zh' ? ' (内置)' : ' (Internal)') : ''}
-                  </option>
-                ))}
-                <option value="monthly-report">{t(lang, 'nav.monthly_report_full')}</option>
-              </select>
-            </div>
+        <div
+          class="box py-2 px-3 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3"
+          style={{ gap: '0.5rem' }}
+        >
+          <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.6rem' }}>
+            <nav class="breadcrumb mb-0 is-size-7" aria-label="breadcrumbs">
+              <ul>
+                <li><a onClick={onNavigateHome}>{t(lang, 'nav.home')}</a></li>
+                <li class="is-active"><a aria-current="page">{title}</a></li>
+              </ul>
+            </nav>
+
+            {showDashboardSelect && (
+              <div class="select is-small">
+                <select
+                  aria-label="Select dashboard"
+                  value={uid}
+                  onChange={(e) => onSelectDashboard((e.target as HTMLSelectElement).value)}
+                >
+                  <option value="monthly-report">{t(lang, 'nav.monthly_report')}</option>
+                  {dashboards.map((d) => (
+                    <option key={d.uid} value={d.uid}>
+                      {translateDashboardTitle(lang, d.title)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {cars.length > 1 && (
               <div class="select is-small">
@@ -108,7 +133,12 @@ export function DashboardsHost({
           </div>
 
           {uid !== 'monthly-report' && (
-            <TimeRangeBar value={timeRange} onChange={setTimeRange} lang={lang} />
+            <TimeRangeBar
+              value={timeRange}
+              defaultRangeKey={defaultRangeKey}
+              onChange={setTimeRange}
+              lang={lang}
+            />
           )}
         </div>
       )}
@@ -137,9 +167,11 @@ export function DashboardsHost({
           settings={settings}
           timeRange={timeRange}
           lang={lang}
+          onDashLoaded={(tf) => setDefaultRangeKey(mapTimeFromToPresetKey(tf))}
           onOpenDrive={(id) => setDriveDetailId(id)}
           onOpenCharge={(id) => setChargeDetailId(id)}
           onOpenDashboard={(u) => onSelectDashboard(u)}
+          onOpenGeofenceLink={onOpenGeofenceLink}
         />
       )}
     </div>

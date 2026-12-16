@@ -2,69 +2,74 @@
 
 @include cv.bulma-theme($name: "dark") {
   --bulma-shadow: none;
-  --bulma-scheme-main-h: 214;
-  --bulma-scheme-main-s: 13%;
-  --bulma-scheme-main-l: 11%;
-  --bulma-body-background-color: rgb(17, 18, 23);
-  --bulma-text: rgba(204, 204, 220, 0.8);
-  --bulma-text-strong: rgb(226, 228, 238);
-  --bulma-dark-h: 214;
-  --bulma-dark-s: 13%;
-  --bulma-dark-l: 11%;
-  --bulma-link: rgb(110, 159, 255);
-  --bulma-link-text: rgb(110, 159, 255);
-  --bulma-link-text-active: rgb(110, 159, 255);
+  --bulma-scheme-main-h: 220;
+  --bulma-scheme-main-s: 25%;
+  --bulma-scheme-main-l: 10%;
+  --bulma-text: rgba(226, 232, 240, 0.86);
+  --bulma-text-strong: rgb(248, 250, 252);
+  --bulma-dark-h: 220;
+  --bulma-dark-s: 25%;
+  --bulma-dark-l: 10%;
   --bulma-hover-background-l-delta: 7.5%;
+
+  --tm-bg: #0a0d12;
+  --tm-surface: #141922;
+  --tm-surface-2: #1b2230;
+  --tm-sidebar-bg: #0e131b;
+  --tm-border: #232c3b;
+  --tm-border-strong: #334155;
+  --tm-text: #f1f5f9;
+  --tm-muted: #94a3b8;
+  --tm-vehicle-body: #cbd5e1;
+  --tm-accent: #3b82f6;
+  --tm-accent-soft: rgba(59, 130, 246, 0.16);
+  --tm-accent-fg: #ffffff;
+  --tm-shadow: 0 2px 10px rgba(0, 0, 0, 0.24);
+  --tm-chart-1: #3b82f6;
+  --tm-chart-2: #34d399;
+  --tm-chart-3: #f59e0b;
+  --tm-chart-4: #a78bfa;
+  --tm-chart-5: #fb7185;
+  --tm-chart-6: #38bdf8;
+
+  --bulma-body-background-color: var(--tm-bg);
+  --bulma-link: var(--tm-accent);
+  --bulma-link-text: var(--tm-accent);
+  --bulma-link-text-active: var(--tm-accent);
 
   .box,
   .card,
   .gf-panel {
-    border: 1px solid rgba(204, 204, 220, 0.12);
+    border: 1px solid var(--tm-border);
+    background-color: var(--tm-surface);
+    border-radius: 10px;
+    box-shadow: var(--tm-shadow);
   }
 
-  .tag:not([class*="is-"]) {
-    background-color: rgba(204, 204, 220, 0.14);
-    color: var(--bulma-text-strong);
-  }
-
+  .tag:not([class*="is-"]),
   .tag.is-light {
-    background-color: rgba(204, 204, 220, 0.14);
+    background-color: var(--tm-surface-2);
     color: var(--bulma-text-strong);
   }
 
   .tag.is-link.is-light {
-    background-color: rgba(110, 159, 255, 0.22);
-    color: #a9c6ff;
-  }
-
-  .navbar {
-    --bulma-navbar-dropdown-item-background-l: 13.5%;
-    --bulma-navbar-dropdown-boxed-shadow: rgb(1, 4, 9) 0px 8px 24px;
-    --bulma-navbar-burger-color: rgba(204, 204, 220, 0.65);
-  }
-
-  .navbar.is-dark {
-    border-bottom: 1px solid rgba(204, 204, 220, 0.12);
-
-    .navbar-dropdown {
-      background-color: #1c2026;
-      border: 1px solid rgba(204, 204, 220, 0.14);
-    }
+    background-color: var(--tm-accent-soft);
+    color: var(--tm-accent);
   }
 
   .gf-info-popover {
-    background-color: #1c2026;
-    border-color: rgba(204, 204, 220, 0.22);
+    background-color: var(--tm-surface-2);
+    border-color: var(--tm-border);
     color: var(--bulma-text);
   }
 
   .breadcrumb {
-    --bulma-breadcrumb-item-color: rgb(204, 204, 220);
-    --bulma-breadcrumb-item-active-color: rgba(204, 204, 220, 0.65);
-    --bulma-breadcrumb-item-hover-color: rgba(204, 204, 220, 0.65);
+    --bulma-breadcrumb-item-color: rgb(226, 232, 240);
+    --bulma-breadcrumb-item-active-color: var(--tm-muted);
+    --bulma-breadcrumb-item-hover-color: var(--tm-accent);
   }
 
-  // Monochrome dark filter strictly on base tiles & Leaflet controls so colored routes/pins/GCJ-02 stay intact
+  // Monochrome dark filter strictly on base OSM tiles & Leaflet controls
   .tm-osm-map.tm-osm-apply-dark .leaflet-tile-pane,
   .tm-osm-map .leaflet-control-zoom-in,
   .tm-osm-map .leaflet-control-zoom-out,
@@ -73,44 +78,106 @@
   }
 
   .leaflet-container {
-    background-color: var(--bulma-card-background-color);
+    background-color: var(--tm-surface);
   }
 
   .map-fullscreen-button {
-    --map-fullscreen-button-border-color: rgba(204, 204, 220, 0.14);
-    --map-fullscreen-button-background-color: rgba(24, 27, 33, 0.72);
-    --map-fullscreen-button-color: rgba(204, 204, 220, 0.82);
-    --map-fullscreen-button-shadow: 0 1px 6px rgba(0, 0, 0, 0.3);
-    --map-fullscreen-button-hover-border-color: rgba(204, 204, 220, 0.24);
-    --map-fullscreen-button-hover-background-color: rgba(34, 38, 46, 0.9);
-    --map-fullscreen-button-hover-color: rgb(204, 204, 220);
+    --map-fullscreen-button-border-color: var(--tm-border);
+    --map-fullscreen-button-background-color: rgba(19, 23, 32, 0.78);
+    --map-fullscreen-button-color: rgba(226, 232, 240, 0.88);
+    --map-fullscreen-button-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+    --map-fullscreen-button-hover-border-color: var(--tm-accent);
+    --map-fullscreen-button-hover-background-color: rgba(28, 34, 48, 0.94);
+    --map-fullscreen-button-hover-color: #ffffff;
   }
 }
 
-// Optional subtle accent presets layered cleanly over [data-theme]
 html[data-style-theme="midnight"][data-theme="dark"] {
-  --bulma-body-background-color: #090b10;
-  --bulma-scheme-main-h: 222;
-  --bulma-scheme-main-s: 28%;
-  --bulma-scheme-main-l: 10%;
-  --bulma-link: #38bdf8;
-  --bulma-link-text: #38bdf8;
+  --tm-bg: #070b14;
+  --tm-surface: #0f1626;
+  --tm-surface-2: #172138;
+  --tm-sidebar-bg: #0a101d;
+  --tm-border: #1e2d4a;
+  --tm-border-strong: #2d4269;
+  --tm-accent: #38bdf8;
+  --tm-accent-soft: rgba(56, 189, 248, 0.16);
+  --tm-accent-fg: #04131c;
+  --tm-chart-1: #38bdf8;
+  --tm-chart-2: #34d399;
+  --tm-chart-3: #818cf8;
+  --tm-chart-4: #fbbf24;
+  --tm-chart-5: #f472b6;
+  --tm-chart-6: #22d3ee;
+}
+
+html[data-style-theme="emerald"][data-theme="dark"] {
+  --tm-bg: #09100e;
+  --tm-surface: #111b18;
+  --tm-surface-2: #182723;
+  --tm-sidebar-bg: #0c1412;
+  --tm-border: #1e332d;
+  --tm-border-strong: #2b4a41;
+  --tm-accent: #10b981;
+  --tm-accent-soft: rgba(16, 185, 129, 0.16);
+  --tm-accent-fg: #ffffff;
+  --tm-chart-1: #10b981;
+  --tm-chart-2: #38bdf8;
+  --tm-chart-3: #f59e0b;
+  --tm-chart-4: #2dd4bf;
+  --tm-chart-5: #a78bfa;
+  --tm-chart-6: #fb7185;
+}
+
+html[data-style-theme="crimson"][data-theme="dark"] {
+  --tm-bg: #0e0b0d;
+  --tm-surface: #181316;
+  --tm-surface-2: #231b20;
+  --tm-sidebar-bg: #120e11;
+  --tm-border: #33222a;
+  --tm-border-strong: #4a313d;
+  --tm-accent: #f43f5e;
+  --tm-accent-soft: rgba(244, 63, 94, 0.16);
+  --tm-accent-fg: #ffffff;
+  --tm-chart-1: #f43f5e;
+  --tm-chart-2: #fb923c;
+  --tm-chart-3: #60a5fa;
+  --tm-chart-4: #34d399;
+  --tm-chart-5: #c084fc;
+  --tm-chart-6: #fbbf24;
 }
 
 html[data-style-theme="nord"][data-theme="dark"] {
-  --bulma-body-background-color: #0b1117;
-  --bulma-scheme-main-h: 205;
-  --bulma-scheme-main-s: 32%;
-  --bulma-scheme-main-l: 12%;
-  --bulma-link: #14b8a6;
-  --bulma-link-text: #14b8a6;
+  --tm-bg: #181d26;
+  --tm-surface: #212733;
+  --tm-surface-2: #2b3241;
+  --tm-sidebar-bg: #1b212c;
+  --tm-border: #333c4d;
+  --tm-border-strong: #445066;
+  --tm-accent: #88c0d0;
+  --tm-accent-soft: rgba(136, 192, 208, 0.18);
+  --tm-accent-fg: #181d26;
+  --tm-chart-1: #88c0d0;
+  --tm-chart-2: #a3be8c;
+  --tm-chart-3: #ebcb8b;
+  --tm-chart-4: #b48ead;
+  --tm-chart-5: #bf616a;
+  --tm-chart-6: #81a1c1;
 }
 
 html[data-style-theme="amber"][data-theme="dark"] {
-  --bulma-body-background-color: #0d0c0b;
-  --bulma-scheme-main-h: 30;
-  --bulma-scheme-main-s: 11%;
-  --bulma-scheme-main-l: 9%;
-  --bulma-link: #f59e0b;
-  --bulma-link-text: #f59e0b;
+  --tm-bg: #100e0c;
+  --tm-surface: #1a1713;
+  --tm-surface-2: #25201b;
+  --tm-sidebar-bg: #14120f;
+  --tm-border: #332b21;
+  --tm-border-strong: #4a3e30;
+  --tm-accent: #f59e0b;
+  --tm-accent-soft: rgba(245, 158, 11, 0.16);
+  --tm-accent-fg: #100e0c;
+  --tm-chart-1: #f59e0b;
+  --tm-chart-2: #34d399;
+  --tm-chart-3: #60a5fa;
+  --tm-chart-4: #fb7185;
+  --tm-chart-5: #a78bfa;
+  --tm-chart-6: #22d3ee;
 }

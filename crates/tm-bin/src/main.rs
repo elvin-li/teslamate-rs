@@ -182,6 +182,24 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
 
     let actor_handles = spawn_car_actors(Arc::clone(&state), mqtt_cmd_rx).await;
 
+    let hk_state = Arc::clone(&state);
+    let mut hk_shut = shutdown_rx.clone();
+    let hk_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = hk_shut.changed() => {
+                    if *hk_shut.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                    hk_state.grafana.cache.evict_expired().await;
+                    crate::grafana_store::trim_allocator_memory();
+                }
+            }
+        }
+    });
+
     let addr = cfg.http_socket_addr();
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(
@@ -215,6 +233,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(h) = backup_handle {
         let _ = h.await;
     }
+    let _ = hk_handle.await;
     pool.close().await;
     info!("teslamate-rs stopped cleanly");
     Ok(())

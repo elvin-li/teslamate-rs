@@ -3,11 +3,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use futures_util::TryStreamExt;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sqlx::{Column, PgPool, Row, TypeInfo};
+use sqlx::{Column, PgPool, Row, TypeInfo, ValueRef};
 use tokio::sync::Semaphore;
 
 use crate::error::Result;
@@ -48,6 +49,8 @@ pub struct NormalizedPanel {
     pub title: String,
     pub description: Option<String>,
     pub grid_pos: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_from: Option<String>,
     pub options: Value,
     pub field_config: Value,
     pub transformations: Vec<Value>,
@@ -213,20 +216,37 @@ pub fn normalize_dashboard(raw: &Value, folder: &str, source: &str) -> std::resu
         .unwrap_or_default();
 
     let mut out_panels = Vec::new();
+    let mut missing_gps: Vec<usize> = Vec::new();
     if let Some(panels) = raw.get("panels").and_then(|v| v.as_array()) {
         for p in panels {
             let p_type = p.get("type").and_then(|v| v.as_str()).unwrap_or("unknown");
             let p_id = p.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
             let collapsed = p.get("collapsed").and_then(|v| v.as_bool()).unwrap_or(false);
+            let has_gp = p.get("gridPos").is_some_and(|v| v.is_object());
+            let idx = out_panels.len();
             out_panels.push(extract_panel(p, collapsed, None));
+            if !has_gp && p_type != "row" {
+                missing_gps.push(idx);
+            }
             if p_type == "row"
                 && let Some(children) = p.get("panels").and_then(|v| v.as_array())
             {
                 for c in children {
+                    let c_type = c.get("type").and_then(|v| v.as_str()).unwrap_or("unknown");
+                    let c_has_gp = c.get("gridPos").is_some_and(|v| v.is_object());
+                    let c_idx = out_panels.len();
                     out_panels.push(extract_panel(c, collapsed, Some(p_id)));
+                    if !c_has_gp && c_type != "row" {
+                        missing_gps.push(c_idx);
+                    }
                 }
             }
         }
+    }
+
+    for idx in missing_gps {
+        let inferred = infer_missing_grid_pos(&out_panels, idx);
+        out_panels[idx].grid_pos = inferred;
     }
 
     Ok(NormalizedDashboard {
@@ -283,7 +303,16 @@ fn extract_panel(p: &Value, collapsed: bool, parent_row_id: Option<i64>) -> Norm
     let panel_type = p.get("type").and_then(|v| v.as_str()).unwrap_or("unknown").to_owned();
     let title = p.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned();
     let description = p.get("description").and_then(|v| v.as_str()).map(ToOwned::to_owned);
-    let grid_pos = p.get("gridPos").cloned().unwrap_or_else(|| serde_json::json!({ "x": 0, "y": 0, "w": 24, "h": 8 }));
+    let grid_pos = p
+        .get("gridPos")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({ "x": 0, "y": 0, "w": 24, "h": 6 }));
+    let time_from = p
+        .get("timeFrom")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let options = p.get("options").cloned().unwrap_or(Value::Object(Map::new()));
     let field_config = p.get("fieldConfig").cloned().unwrap_or(Value::Object(Map::new()));
     let transformations = p
@@ -326,6 +355,7 @@ fn extract_panel(p: &Value, collapsed: bool, parent_row_id: Option<i64>) -> Norm
         title,
         description,
         grid_pos,
+        time_from,
         options,
         field_config,
         transformations,
@@ -334,6 +364,45 @@ fn extract_panel(p: &Value, collapsed: bool, parent_row_id: Option<i64>) -> Norm
         collapsed,
         parent_row_id,
     }
+}
+
+/// Infer an appropriate gridPos when an upstream panel omits `gridPos` (e.g. locations.json P12).
+fn infer_missing_grid_pos(panels: &[NormalizedPanel], missing_idx: usize) -> Value {
+    let mut occupied_y0 = [false; 24];
+    let mut row0_heights = Vec::new();
+    let mut max_bottom = 0i64;
+    for (i, p) in panels.iter().enumerate() {
+        if i == missing_idx || p.panel_type == "row" {
+            continue;
+        }
+        let x = p.grid_pos.get("x").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 23);
+        let y = p.grid_pos.get("y").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+        let w = p.grid_pos.get("w").and_then(|v| v.as_i64()).unwrap_or(24).clamp(1, 24);
+        let h = p.grid_pos.get("h").and_then(|v| v.as_i64()).unwrap_or(6).max(1);
+        max_bottom = max_bottom.max(y + h);
+        if y == 0 {
+            row0_heights.push(h);
+            for slot in occupied_y0.iter_mut().skip(x as usize).take(w as usize) {
+                *slot = true;
+            }
+        }
+    }
+    if let Some(start_x) = occupied_y0.iter().position(|&used| !used) {
+        let mut span = 0usize;
+        while start_x + span < 24 && !occupied_y0[start_x + span] {
+            span += 1;
+        }
+        if span >= 2 {
+            let h = row0_heights.into_iter().min().unwrap_or(3).clamp(2, 6);
+            return serde_json::json!({ "x": start_x, "y": 0, "w": span, "h": h });
+        }
+    }
+    let fallback_h = if panels.get(missing_idx).is_some_and(|p| p.panel_type == "stat") {
+        3
+    } else {
+        6
+    };
+    serde_json::json!({ "x": 0, "y": max_bottom, "w": 24, "h": fallback_h })
 }
 
 /// Verify SQL is strictly a single read-only SELECT/WITH statement (no DDL/DML/multi-statement).
@@ -440,6 +509,8 @@ fn split_compact_interval(s: &str) -> Option<(u64, &'static str)> {
         "h" => "hours",
         "d" => "days",
         "w" => "weeks",
+        "M" => "months",
+        "y" => "years",
         _ => return None,
     };
     Some((num.max(1), unit))
@@ -786,6 +857,10 @@ pub async fn resolve_dashboard_vars(
     vars.insert("length_unit".to_owned(), len_u.to_owned());
     vars.insert("alternative_length_unit".to_owned(), alt_len_u.to_owned());
     vars.insert("distance_unit".to_owned(), len_u.to_owned());
+    vars.insert(
+        "speed_unit".to_owned(),
+        if len_u == "mi" { "mph".to_owned() } else { "km/h".to_owned() },
+    );
     vars.insert("temp_unit".to_owned(), temp_u.to_owned());
     vars.insert("pressure_unit".to_owned(), press_u.to_owned());
     vars.insert("preferred_range".to_owned(), pref_range.to_owned());
@@ -851,7 +926,11 @@ pub async fn resolve_dashboard_vars(
         let all_value = item.get("allValue").and_then(|v| v.as_str()).map(ToOwned::to_owned);
         let q_sql = item
             .get("query")
-            .and_then(|q| q.as_str().or_else(|| q.get("rawSql").and_then(|r| r.as_str())))
+            .and_then(|q| {
+                q.as_str()
+                    .or_else(|| q.get("rawSql").and_then(|r| r.as_str()))
+                    .or_else(|| q.get("query").and_then(|r| r.as_str()))
+            })
             .unwrap_or("")
             .to_owned();
         let cur_val = item.pointer("/current/value").and_then(val_to_var_string);
@@ -1069,12 +1148,32 @@ fn json_val_to_plain_str(v: &Value) -> String {
     }
 }
 
-/// Execute a single read-only SQL statement inside `BEGIN TRANSACTION READ ONLY` and build a Columnar DataFrame.
+/// Compact columnar vectors in-place by keeping even row indices (`len` halves).
+fn compact_cols_half(cols: &mut [Vec<Value>], row_count: &mut usize) {
+    let mut new_len = 0usize;
+    if let Some(first) = cols.first() {
+        new_len = (0..first.len()).step_by(2).len();
+    }
+    for col in cols.iter_mut() {
+        let mut write = 0usize;
+        for read in (0..col.len()).step_by(2) {
+            col.swap(write, read);
+            write += 1;
+        }
+        col.truncate(write);
+    }
+    *row_count = new_len;
+}
+
+/// Execute a single read-only SQL statement inside `BEGIN TRANSACTION READ ONLY` via row-capped streaming.
 pub async fn execute_readonly_query(
     pool: &PgPool,
     ref_id: &str,
     sql: &str,
 ) -> std::result::Result<ColumnarDataFrame, String> {
+    const MAX_FRAME_ROWS: usize = 3_000;
+    const MAX_STREAM_ROWS: usize = 25_000;
+
     let t0 = Instant::now();
     validate_read_only_sql(sql)?;
     if sql.trim().is_empty() {
@@ -1093,59 +1192,78 @@ pub async fn execute_readonly_query(
         .execute(&mut *conn)
         .await
         .map_err(|e| format!("tx begin error: {e}"))?;
-    let _ = sqlx::query("SET LOCAL statement_timeout = '8000ms'")
+    let _ = sqlx::query("SET LOCAL statement_timeout = '5000ms'")
         .execute(&mut *conn)
         .await;
 
-    let rows_res = sqlx::query(sql).fetch_all(&mut *conn).await;
-    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+    let mut col_defs: Vec<ColumnDef> = Vec::new();
+    let mut cols: Vec<Vec<Value>> = Vec::new();
+    let mut row_count = 0usize;
+    let mut seen = 0usize;
+    let mut stride = 1usize;
+    let mut query_err: Option<String> = None;
 
-    let rows = match rows_res {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(format!("{e}"));
-        }
-    };
+    {
+        let mut stream = sqlx::query(sql).fetch(&mut *conn);
+        loop {
+            match stream.try_next().await {
+                Ok(Some(row)) => {
+                    if col_defs.is_empty() {
+                        col_defs = row
+                            .columns()
+                            .iter()
+                            .map(|col| {
+                                let tname = col.type_info().name();
+                                let kind = match tname {
+                                    "TIMESTAMPTZ" | "TIMESTAMP" => "time",
+                                    "INT2" | "INT4" | "INT8" | "FLOAT4" | "FLOAT8" | "NUMERIC" => {
+                                        "number"
+                                    }
+                                    "BOOL" => "boolean",
+                                    _ => "string",
+                                };
+                                ColumnDef {
+                                    name: col.name().to_owned(),
+                                    kind: kind.to_owned(),
+                                }
+                            })
+                            .collect();
+                        cols = (0..col_defs.len())
+                            .map(|_| Vec::with_capacity(64))
+                            .collect();
+                    }
 
-    let row_count = rows.len();
-    let Some(first) = rows.first() else {
-        return Ok(ColumnarDataFrame {
-            ref_id: ref_id.to_owned(),
-            columns: Vec::new(),
-            cols: Vec::new(),
-            row_count: 0,
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-            error: None,
-        });
-    };
+                    seen += 1;
+                    let take = seen == 1 || (seen - 1).is_multiple_of(stride);
+                    if take {
+                        if row_count >= MAX_FRAME_ROWS {
+                            compact_cols_half(&mut cols, &mut row_count);
+                            stride *= 2;
+                        }
+                        for (c_idx, col) in row.columns().iter().enumerate() {
+                            let tname = col.type_info().name();
+                            cols[c_idx].push(decode_pg_cell(&row, c_idx, tname));
+                        }
+                        row_count += 1;
+                    }
+                    drop(row);
 
-    let col_defs: Vec<ColumnDef> = first
-        .columns()
-        .iter()
-        .map(|col| {
-            let tname = col.type_info().name();
-            let kind = match tname {
-                "TIMESTAMPTZ" | "TIMESTAMP" => "time",
-                "INT2" | "INT4" | "INT8" | "FLOAT4" | "FLOAT8" | "NUMERIC" => "number",
-                "BOOL" => "boolean",
-                _ => "string",
-            };
-            ColumnDef {
-                name: col.name().to_owned(),
-                kind: kind.to_owned(),
+                    if seen >= MAX_STREAM_ROWS {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    query_err = Some(format!("{e}"));
+                    break;
+                }
             }
-        })
-        .collect();
-
-    let n_cols = col_defs.len();
-    let mut cols: Vec<Vec<Value>> = (0..n_cols).map(|_| Vec::with_capacity(row_count)).collect();
-
-    for row in &rows {
-        for (c_idx, col) in row.columns().iter().enumerate() {
-            let tname = col.type_info().name();
-            let val = decode_pg_cell(row, c_idx, tname);
-            cols[c_idx].push(val);
         }
+    }
+
+    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+    if let Some(e) = query_err {
+        return Err(e);
     }
 
     Ok(ColumnarDataFrame {
@@ -1216,6 +1334,12 @@ fn decode_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, type_name: &str) -> V
             if let Ok(opt) = row.try_get::<Option<String>, _>(idx) {
                 return opt.map(Value::String).unwrap_or(Value::Null);
             }
+            if let Ok(raw) = row.try_get_raw(idx)
+                && !raw.is_null()
+                && let Ok(s) = raw.as_str()
+            {
+                return Value::String(s.to_owned());
+            }
             if let Ok(opt) = row.try_get::<Option<i64>, _>(idx) {
                 return opt.map(Value::from).unwrap_or(Value::Null);
             }
@@ -1240,28 +1364,34 @@ pub fn resolve_time_bounds(req: &GrafanaQueryRequest, default_from: &str) -> (i6
 
 fn parse_relative_time(expr: &str, now_ms: i64) -> i64 {
     let e = expr.trim();
-    if let Some(suffix) = e.strip_prefix("now-") {
-        if let Some((n, unit)) = split_compact_interval(suffix) {
-            let secs = match unit {
-                "seconds" => n as i64,
-                "minutes" => n as i64 * 60,
-                "hours" => n as i64 * 3600,
-                "days" => n as i64 * 86400,
-                "weeks" => n as i64 * 7 * 86400,
-                _ => 90 * 86400,
-            };
-            return now_ms - secs * 1000;
-        }
-        if let Some(ys) = suffix.strip_suffix('y')
-            && let Ok(n) = ys.parse::<i64>()
-        {
-            return now_ms - n * 365 * 86400 * 1000;
-        }
+    if let Some(suffix) = e.strip_prefix("now-")
+        && let Some((n, unit)) = split_compact_interval(suffix)
+    {
+        let secs = match unit {
+            "seconds" => n as i64,
+            "minutes" => n as i64 * 60,
+            "hours" => n as i64 * 3600,
+            "days" => n as i64 * 86400,
+            "weeks" => n as i64 * 7 * 86400,
+            "months" => n as i64 * 30 * 86400,
+            "years" => n as i64 * 365 * 86400,
+            _ => 90 * 86400,
+        };
+        return now_ms - secs * 1000;
     }
     now_ms - 90 * 86400 * 1000
 }
 
-/// Execute all requested panels of a Grafana dashboard with bounded concurrency and shared-panel dedup.
+fn parse_panel_time_from(tf: &str, to_ms: i64) -> i64 {
+    let normalized = if tf.starts_with("now-") {
+        tf.to_owned()
+    } else {
+        format!("now-{}", tf.trim())
+    };
+    parse_relative_time(&normalized, to_ms)
+}
+
+/// Execute all requested panels of a Grafana dashboard with bounded concurrency, per-panel timeFrom, and shared-target dedup.
 pub async fn query_grafana_dashboard(
     pool: &PgPool,
     raw_dash: &Value,
@@ -1270,16 +1400,137 @@ pub async fn query_grafana_dashboard(
 ) -> Result<GrafanaQueryResponse> {
     let t0 = Instant::now();
     let norm = normalize_dashboard(raw_dash, "", "builtin").map_err(crate::error::DbError::Config)?;
-    let (from_ms, to_ms) = resolve_time_bounds(req, &norm.time_from);
-    let (vars, trusted_raw, _) = resolve_dashboard_vars(pool, raw_dash, req, from_ms, to_ms).await;
+    let (mut from_ms, mut to_ms) = resolve_time_bounds(req, &norm.time_from);
+    let (mut vars, trusted_raw, _) = resolve_dashboard_vars(pool, raw_dash, req, from_ms, to_ms).await;
     let tz_mins = req.tz_offset_mins.unwrap_or(0);
+
+    // Scope internal detail dashboards automatically to the requested record OR latest record in [from_ms, to_ms]
+    let mut from_dt = DateTime::<Utc>::from_timestamp_millis(from_ms).map(|dt| dt.naive_utc());
+    let mut to_dt = DateTime::<Utc>::from_timestamp_millis(to_ms).map(|dt| dt.naive_utc());
+    if let (Some(f), Some(t)) = (from_dt, to_dt)
+        && f > t
+    {
+        from_dt = Some(t);
+        to_dt = Some(f);
+    }
+
+    if uid == "zm7wN6Zgz" {
+        let cid: i16 = vars.get("car_id").and_then(|s| s.parse().ok()).unwrap_or(1);
+        let req_did = req.vars.get("drive_id").and_then(|s| s.parse::<i32>().ok());
+        let valid_drive: Option<(i32, NaiveDateTime, Option<NaiveDateTime>)> = if let Some(did) = req_did {
+            sqlx::query_as(
+                "SELECT id, start_date, end_date FROM public.drives WHERE id = $1 AND car_id = $2",
+            )
+            .bind(did)
+            .bind(cid)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let target_drive = if valid_drive.is_some() {
+            valid_drive
+        } else {
+            let in_window: Option<(i32, NaiveDateTime, Option<NaiveDateTime>)> = if let (Some(f), Some(t)) = (from_dt, to_dt) {
+                sqlx::query_as(
+                    "SELECT id, start_date, end_date FROM public.drives WHERE car_id = $1 AND end_date IS NOT NULL AND start_date >= $2 AND start_date <= $3 ORDER BY start_date DESC LIMIT 1",
+                )
+                .bind(cid)
+                .bind(f)
+                .bind(t)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            if in_window.is_some() || req.from_ms.is_some() {
+                in_window
+            } else {
+                sqlx::query_as(
+                    "SELECT id, start_date, end_date FROM public.drives WHERE car_id = $1 AND end_date IS NOT NULL ORDER BY start_date DESC LIMIT 1",
+                )
+                .bind(cid)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten()
+            }
+        };
+        if let Some((did, sd, ed)) = target_drive {
+            vars.insert("drive_id".to_owned(), did.to_string());
+            from_ms = sd.and_utc().timestamp_millis() - 60_000;
+            to_ms = ed.unwrap_or(sd).and_utc().timestamp_millis() + 60_000;
+        } else {
+            vars.insert("drive_id".to_owned(), "-1".to_owned());
+        }
+    } else if uid == "BHhxFeZRz" {
+        let cid: i16 = vars.get("car_id").and_then(|s| s.parse().ok()).unwrap_or(1);
+        let req_chid = req
+            .vars
+            .get("charging_process_id")
+            .and_then(|s| s.parse::<i32>().ok());
+        let valid_charge: Option<(i32, NaiveDateTime, Option<NaiveDateTime>)> = if let Some(chid) = req_chid {
+            sqlx::query_as(
+                "SELECT id, start_date, end_date FROM public.charging_processes WHERE id = $1 AND car_id = $2",
+            )
+            .bind(chid)
+            .bind(cid)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let target_charge = if valid_charge.is_some() {
+            valid_charge
+        } else {
+            let in_window: Option<(i32, NaiveDateTime, Option<NaiveDateTime>)> = if let (Some(f), Some(t)) = (from_dt, to_dt) {
+                sqlx::query_as(
+                    "SELECT id, start_date, end_date FROM public.charging_processes WHERE car_id = $1 AND start_date >= $2 AND start_date <= $3 ORDER BY start_date DESC LIMIT 1",
+                )
+                .bind(cid)
+                .bind(f)
+                .bind(t)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            if in_window.is_some() || req.from_ms.is_some() {
+                in_window
+            } else {
+                sqlx::query_as(
+                    "SELECT id, start_date, end_date FROM public.charging_processes WHERE car_id = $1 ORDER BY start_date DESC LIMIT 1",
+                )
+                .bind(cid)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten()
+            }
+        };
+        if let Some((chid, sd, ed)) = target_charge {
+            vars.insert("charging_process_id".to_owned(), chid.to_string());
+            from_ms = sd.and_utc().timestamp_millis() - 60_000;
+            to_ms = ed.unwrap_or(sd).and_utc().timestamp_millis() + 60_000;
+        } else {
+            vars.insert("charging_process_id".to_owned(), "-1".to_owned());
+        }
+    }
 
     let filter_set: Option<HashSet<i64>> = req
         .panel_ids
         .as_ref()
         .map(|ids| ids.iter().copied().collect());
 
-    // First execute any non-shared panel referenced by another panel (or requested directly)
+    // Collect every panel referenced as a shared source (whether `-- Dashboard --` or `-- Mixed --` per-target)
     let mut source_panel_ids: HashSet<i64> = HashSet::new();
     for p in &norm.panels {
         if let Some(fs) = &filter_set
@@ -1287,32 +1538,47 @@ pub async fn query_grafana_dashboard(
         {
             continue;
         }
-        if p.datasource_shared {
-            if let Some(pid) = p.targets.first().and_then(|t| t.shared_panel_id) {
+        for t in &p.targets {
+            if let Some(pid) = t.shared_panel_id {
                 source_panel_ids.insert(pid);
             }
-        } else if !p.targets.is_empty() {
+        }
+        let has_mixed_shared = !p.datasource_shared && p.targets.iter().any(|t| t.shared_panel_id.is_some());
+        if !p.datasource_shared && !has_mixed_shared && !p.targets.is_empty() {
             source_panel_ids.insert(p.id);
         }
     }
 
-    let sem = Arc::new(Semaphore::new(3));
+    // Phase 1: execute standalone SQL source panels (max 2 concurrent queries to keep memory tiny)
+    let sem = Arc::new(Semaphore::new(2));
     let mut handles = Vec::new();
     for p in norm.panels.clone() {
-        if !source_panel_ids.contains(&p.id) || p.datasource_shared {
+        let has_mixed_shared = !p.datasource_shared && p.targets.iter().any(|t| t.shared_panel_id.is_some());
+        if !source_panel_ids.contains(&p.id) || p.datasource_shared || has_mixed_shared {
             continue;
         }
         let pool_c = pool.clone();
         let sem_c = Arc::clone(&sem);
         let vars_c = vars.clone();
         let trusted_c = trusted_raw.clone();
+        let panel_from_ms = p
+            .time_from
+            .as_deref()
+            .map(|tf| parse_panel_time_from(tf, to_ms))
+            .unwrap_or(from_ms);
         handles.push(tokio::spawn(async move {
             let _permit = sem_c.acquire_owned().await.ok();
             let mut frames = Vec::new();
             let mut panel_err: Option<String> = None;
             for t in &p.targets {
-                let compiled =
-                    compile_grafana_sql(&t.raw_sql, from_ms, to_ms, tz_mins, &vars_c, &trusted_c);
+                let compiled = compile_grafana_sql(
+                    &t.raw_sql,
+                    panel_from_ms,
+                    to_ms,
+                    tz_mins,
+                    &vars_c,
+                    &trusted_c,
+                );
                 match execute_readonly_query(&pool_c, &t.ref_id, &compiled).await {
                     Ok(df) => frames.push(df),
                     Err(e) => {
@@ -1347,6 +1613,7 @@ pub async fn query_grafana_dashboard(
         }
     }
 
+    // Phase 2: assemble shared (`-- Dashboard --`) and mixed (`-- Mixed --`) panels in target order
     let mut out_panels: HashMap<String, PanelQueryResult> = HashMap::new();
     for p in &norm.panels {
         if let Some(fs) = &filter_set
@@ -1354,6 +1621,7 @@ pub async fn query_grafana_dashboard(
         {
             continue;
         }
+        let has_mixed_shared = !p.datasource_shared && p.targets.iter().any(|t| t.shared_panel_id.is_some());
         if p.datasource_shared {
             if let Some(src_id) = p.targets.first().and_then(|t| t.shared_panel_id)
                 && let Some(src_res) = computed.get(&src_id)
@@ -1363,6 +1631,56 @@ pub async fn query_grafana_dashboard(
                 cloned.shared_from_panel_id = Some(src_id);
                 out_panels.insert(p.id.to_string(), cloned);
             }
+        } else if has_mixed_shared {
+            let panel_from_ms = p
+                .time_from
+                .as_deref()
+                .map(|tf| parse_panel_time_from(tf, to_ms))
+                .unwrap_or(from_ms);
+            let mut frames = Vec::new();
+            let mut panel_err: Option<String> = None;
+            for t in &p.targets {
+                if let Some(src_id) = t.shared_panel_id {
+                    if let Some(src_res) = computed.get(&src_id) {
+                        for mut df in src_res.frames.clone() {
+                            df.ref_id = t.ref_id.clone();
+                            frames.push(df);
+                        }
+                    }
+                } else if !t.raw_sql.trim().is_empty() {
+                    let compiled = compile_grafana_sql(
+                        &t.raw_sql,
+                        panel_from_ms,
+                        to_ms,
+                        tz_mins,
+                        &vars,
+                        &trusted_raw,
+                    );
+                    match execute_readonly_query(pool, &t.ref_id, &compiled).await {
+                        Ok(df) => frames.push(df),
+                        Err(e) => {
+                            panel_err = Some(e.clone());
+                            frames.push(ColumnarDataFrame {
+                                ref_id: t.ref_id.clone(),
+                                columns: Vec::new(),
+                                cols: Vec::new(),
+                                row_count: 0,
+                                elapsed_ms: 0,
+                                error: Some(e),
+                            });
+                        }
+                    }
+                }
+            }
+            out_panels.insert(
+                p.id.to_string(),
+                PanelQueryResult {
+                    panel_id: p.id,
+                    frames,
+                    error: panel_err,
+                    shared_from_panel_id: p.targets.iter().find_map(|t| t.shared_panel_id),
+                },
+            );
         } else if let Some(res) = computed.get(&p.id).cloned() {
             out_panels.insert(p.id.to_string(), res);
         }
@@ -1490,5 +1808,36 @@ mod tests {
         );
         assert!(compiled.starts_with("SELECT '2023-"));
         assert!(!compiled.contains("TIMESTAMPTZ"));
+    }
+
+    #[test]
+    fn infers_missing_gridpos_and_parses_months_and_object_queries() {
+        let loc_raw: Value = serde_json::from_str(include_str!("../../../dashboards_builtin/locations.json")).unwrap();
+        let norm_loc = normalize_dashboard(&loc_raw, "", "builtin").unwrap();
+        let p12 = norm_loc.panels.iter().find(|p| p.id == 12).unwrap();
+        assert_eq!(p12.grid_pos["x"], 0);
+        assert_eq!(p12.grid_pos["y"], 0);
+        assert_eq!(p12.grid_pos["w"], 6);
+        assert_eq!(p12.grid_pos["h"], 3);
+
+        let ds_raw: Value = serde_json::from_str(include_str!("../../../dashboards_builtin/drive-stats.json")).unwrap();
+        let norm_ds = normalize_dashboard(&ds_raw, "", "builtin").unwrap();
+        let p34 = norm_ds.panels.iter().find(|p| p.id == 34).unwrap();
+        let p35 = norm_ds.panels.iter().find(|p| p.id == 35).unwrap();
+        assert_eq!(p34.time_from.as_deref(), Some("7d"));
+        assert_eq!(p35.time_from.as_deref(), Some("30d"));
+
+        // Verify month parsing (`3M`, `6M`)
+        let to_ms = 1_700_000_000_000i64;
+        let from_6m = parse_relative_time("now-6M", to_ms);
+        assert_eq!(to_ms - from_6m, 6 * 30 * 86400 * 1000);
+        assert_eq!(split_compact_interval("3M"), Some((3, "months")));
+
+        // Verify compact_cols_half preserves half the rows uniformly
+        let mut cols = vec![(0..10).map(|i| serde_json::json!(i)).collect::<Vec<_>>()];
+        let mut rc = 10;
+        compact_cols_half(&mut cols, &mut rc);
+        assert_eq!(rc, 5);
+        assert_eq!(cols[0], vec![0, 2, 4, 6, 8]);
     }
 }

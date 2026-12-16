@@ -39,6 +39,8 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
   const [srcCar, setSrcCar] = useState<number>(cars[0]?.car.id ?? carId);
   const [dstCar, setDstCar] = useState<number>(cars[1]?.car.id ?? carId);
   const [deleteSourceCar, setDeleteSourceCar] = useState(true);
+  const [mergePage, setMergePage] = useState(0);
+  const [shortPage, setShortPage] = useState(0);
   const [confirmText, setConfirmText] = useState('');
   const [pendingAction, setPendingAction] = useState<{
     title: string;
@@ -200,11 +202,11 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
           <table class="table is-striped is-hoverable is-fullwidth is-narrow is-size-7 tm-resp-table">
             <thead>
               <tr>
-                <th>Filename</th>
-                <th>Size</th>
-                <th>Created</th>
-                <th>Integrity</th>
-                <th class="has-text-right">Actions</th>
+                <th>{t(lang, 'dm.th_file')}</th>
+                <th>{t(lang, 'cloud.th_raw')}</th>
+                <th>{t(lang, 'dm.th_created')}</th>
+                <th>{t(lang, 'dm.th_integrity')}</th>
+                <th class="has-text-right">{t(lang, 'cloud.th_actions')}</th>
               </tr>
             </thead>
             <tbody>
@@ -212,46 +214,50 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                 const v = verifyMap[f.filename];
                 return (
                   <tr key={f.filename}>
-                    <td data-label="Filename" class="is-tabular">{f.filename}</td>
-                    <td data-label="Size" class="is-tabular">{fmtBytes(f.size_bytes)}</td>
-                    <td data-label="Created" class="is-tabular">{fmtUnix(f.modified_unix)}</td>
-                    <td data-label="Integrity">
+                    <td data-label={t(lang, 'dm.th_file')} class="is-tabular">{f.filename}</td>
+                    <td data-label={t(lang, 'cloud.th_raw')} class="is-tabular">{fmtBytes(f.size_bytes)}</td>
+                    <td data-label={t(lang, 'dm.th_created')} class="is-tabular">{fmtUnix(f.modified_unix)}</td>
+                    <td data-label={t(lang, 'dm.th_integrity')}>
                       {v ? (
                         <span class={`tag is-light ${v.ok ? 'is-success' : 'is-danger'}`}>
-                          {v.ok ? `OK (${fmtBytes(v.uncompressed_bytes)})` : 'Failed'}
+                          {v.ok ? `OK (${fmtBytes(v.uncompressed_bytes)})` : lang === 'zh' ? '校验失败' : 'Failed'}
                         </span>
                       ) : (
-                        <span class="has-text-grey">Unverified</span>
+                        <span class="has-text-grey">{t(lang, 'dm.unverified')}</span>
                       )}
                     </td>
-                    <td data-label="Actions" class="has-text-right" style={{ whiteSpace: 'nowrap' }}>
+                    <td data-label={t(lang, 'cloud.th_actions')} class="has-text-right" style={{ whiteSpace: 'nowrap' }}>
                       <button
                         type="button"
                         disabled={busy === `verify:${f.filename}`}
                         onClick={() => handleVerify(f.filename)}
                         class="button is-small is-light mr-1"
                       >
-                        {busy === `verify:${f.filename}` ? 'Verifying…' : 'Verify'}
+                        {busy === `verify:${f.filename}` ? t(lang, 'dm.verifying') : t(lang, 'cloud.verify')}
                       </button>
                       <a
                         href={dataApi.backupDownloadUrl(f.filename)}
                         download={f.filename}
                         class="button is-small is-link is-light mr-1"
                       >
-                        Download
+                        {t(lang, 'cloud.download')}
                       </a>
                       <button
                         type="button"
                         onClick={() =>
-                          askConfirm('Delete Local Backup', `Permanently delete ${f.filename}?`, async () => {
-                            const next = await dataApi.deleteBackup(f.filename);
-                            setBackups(next);
-                            setNotice(`Deleted ${f.filename}`);
-                          })
+                          askConfirm(
+                            lang === 'zh' ? '删除本地备份' : 'Delete Local Backup',
+                            lang === 'zh' ? `确认永久删除 ${f.filename}？` : `Permanently delete ${f.filename}?`,
+                            async () => {
+                              const next = await dataApi.deleteBackup(f.filename);
+                              setBackups(next);
+                              setNotice(lang === 'zh' ? `已删除 ${f.filename}` : `Deleted ${f.filename}`);
+                            }
+                          )
                         }
                         class="button is-small is-danger is-light"
                       >
-                        Delete
+                        {t(lang, 'common.delete')}
                       </button>
                     </td>
                   </tr>
@@ -260,7 +266,7 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
               {(!backups || backups.files.length === 0) && (
                 <tr>
                   <td colSpan={5} class="has-text-centered has-text-grey py-4">
-                    No local backup files
+                    {t(lang, 'dm.empty_local')}
                   </td>
                 </tr>
               )}
@@ -269,88 +275,113 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
         </div>
       </div>
 
-      {report && (report.merge_drive_candidates.length > 0 || report.merge_charge_candidates.length > 0) && (
-        <div class="box">
-          <h3 class="title is-6 mb-3">Suggested Adjacent History Merges</h3>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-            {report.merge_drive_candidates.map((c) => (
-              <div
-                key={`md-${c.first_id}-${c.second_id}`}
-                class="box py-2 px-3 mb-0 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center"
-                style={{ gap: '0.5rem' }}
-              >
-                <div class="is-size-7">
-                  <strong class="has-text-link">Split Drives #{c.first_id} + #{c.second_id}</strong>{' '}
-                  <span class="has-text-grey">
-                    (gap {c.gap_min}m{c.gap_meters != null ? ` / ${c.gap_meters}m` : ''} · {c.combined_distance_km} km)
-                  </span>
-                  <div class="has-text-grey">
-                    {c.first_start} → {c.second_end} ({c.start_address || '—'} → {c.end_address || '—'})
+      {report && (report.merge_drive_candidates.length > 0 || report.merge_charge_candidates.length > 0) && (() => {
+        const mergeItems = [
+          ...report.merge_drive_candidates.map((c) => ({ kind: 'drive' as const, c })),
+          ...report.merge_charge_candidates.map((c) => ({ kind: 'charge' as const, c })),
+        ];
+        const pageSize = 10;
+        const totalPages = Math.max(1, Math.ceil(mergeItems.length / pageSize));
+        const safePage = Math.min(mergePage, totalPages - 1);
+        const visibleMerges = mergeItems.slice(safePage * pageSize, (safePage + 1) * pageSize);
+        return (
+          <div class="box">
+            <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
+              <h3 class="title is-6 mb-0">{t(lang, 'dm.merge_title')} ({mergeItems.length})</h3>
+              {totalPages > 1 && (
+                <div class="is-flex is-align-items-center is-size-7" style={{ gap: '0.4rem' }}>
+                  <button type="button" class="button is-small" disabled={safePage === 0} onClick={() => setMergePage((p) => Math.max(0, p - 1))}>{t(lang, 'dm.prev_page')}</button>
+                  <span class="has-text-grey is-tabular">{t(lang, 'dm.page_of', { p: safePage + 1, total: totalPages, n: mergeItems.length })}</span>
+                  <button type="button" class="button is-small" disabled={safePage >= totalPages - 1} onClick={() => setMergePage((p) => Math.min(totalPages - 1, p + 1))}>{t(lang, 'dm.next_page')}</button>
+                </div>
+              )}
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              {visibleMerges.map((item) =>
+                item.kind === 'drive' ? (
+                  <div
+                    key={`md-${item.c.first_id}-${item.c.second_id}`}
+                    class="box py-2 px-3 mb-0 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center"
+                    style={{ gap: '0.5rem' }}
+                  >
+                    <div class="is-size-7">
+                      <strong class="has-text-link">
+                        {lang === 'zh' ? `分段行程 #${item.c.first_id} + #${item.c.second_id}` : `Split Drives #${item.c.first_id} + #${item.c.second_id}`}
+                      </strong>{' '}
+                      <span class="has-text-grey">
+                        ({lang === 'zh' ? '间隔' : 'gap'} {item.c.gap_min}m{item.c.gap_meters != null ? ` / ${item.c.gap_meters}m` : ''} · {item.c.combined_distance_km} km)
+                      </span>
+                      <div class="has-text-grey">
+                        {item.c.first_start} → {item.c.second_end} ({item.c.start_address || '—'} → {item.c.end_address || '—'})
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        askConfirm(
+                          lang === 'zh' ? '合并相邻行程' : 'Merge Adjacent Drives',
+                          lang === 'zh'
+                            ? `合并行程 #${item.c.first_id} 与 #${item.c.second_id} 并重算里程、能耗和海拔？`
+                            : `Merge Drive #${item.c.first_id} and #${item.c.second_id} and recalculate distance, efficiency, and elevation?`,
+                          async () => {
+                            const res = await dataApi.mergeDrives([item.c.first_id, item.c.second_id]);
+                            setNotice(`Merged into Drive #${res.kept_drive_id} (${res.distance_km?.toFixed(2) ?? '—'} km)`);
+                            await refreshAll();
+                          }
+                        )
+                      }
+                      class="button is-small is-link"
+                    >
+                      {lang === 'zh' ? '合并行程' : 'Merge Drives'}
+                    </button>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    askConfirm(
-                      'Merge Adjacent Drives',
-                      `Merge Drive #${c.first_id} and #${c.second_id} and recalculate distance, efficiency, and elevation?`,
-                      async () => {
-                        const res = await dataApi.mergeDrives([c.first_id, c.second_id]);
-                        setNotice(`Merged into Drive #${res.kept_drive_id} (${res.distance_km?.toFixed(2) ?? '—'} km)`);
-                        await refreshAll();
+                ) : (
+                  <div
+                    key={`mc-${item.c.first_id}-${item.c.second_id}`}
+                    class="box py-2 px-3 mb-0 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center"
+                    style={{ gap: '0.5rem' }}
+                  >
+                    <div class="is-size-7">
+                      <strong class="has-text-warning">
+                        {lang === 'zh' ? `分段充电 #${item.c.first_id} + #${item.c.second_id}` : `Split Charges #${item.c.first_id} + #${item.c.second_id}`}
+                      </strong>{' '}
+                      <span class="has-text-grey">
+                        ({lang === 'zh' ? '间隔' : 'gap'} {item.c.gap_min}m · {item.c.combined_energy_kwh} kWh · {item.c.location || '—'})
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        askConfirm(
+                          lang === 'zh' ? '合并相邻充电' : 'Merge Adjacent Charges',
+                          lang === 'zh'
+                            ? `合并充电 #${item.c.first_id} 与 #${item.c.second_id} 并重算费用与效率？`
+                            : `Merge Charge #${item.c.first_id} and #${item.c.second_id} and recalculate cost & efficiency?`,
+                          async () => {
+                            const res = await dataApi.mergeCharges([item.c.first_id, item.c.second_id]);
+                            setNotice(`Merged into Charge #${res.kept_charge_id} (+${res.energy_added_kwh ?? '—'} kWh)`);
+                            await refreshAll();
+                          }
+                        )
                       }
-                    )
-                  }
-                  class="button is-small is-link"
-                >
-                  Merge Drives
-                </button>
-              </div>
-            ))}
-
-            {report.merge_charge_candidates.map((c) => (
-              <div
-                key={`mc-${c.first_id}-${c.second_id}`}
-                class="box py-2 px-3 mb-0 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center"
-                style={{ gap: '0.5rem' }}
-              >
-                <div class="is-size-7">
-                  <strong class="has-text-warning">Split Charges #{c.first_id} + #{c.second_id}</strong>{' '}
-                  <span class="has-text-grey">
-                    (gap {c.gap_min}m · {c.combined_energy_kwh} kWh · {c.location || 'Unknown'})
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    askConfirm(
-                      'Merge Adjacent Charges',
-                      `Merge Charge #${c.first_id} and #${c.second_id} and recalculate cost & efficiency?`,
-                      async () => {
-                        const res = await dataApi.mergeCharges([c.first_id, c.second_id]);
-                        setNotice(`Merged into Charge #${res.kept_charge_id} (+${res.energy_added_kwh ?? '—'} kWh)`);
-                        await refreshAll();
-                      }
-                    )
-                  }
-                  class="button is-small is-warning"
-                >
-                  Merge Charges
-                </button>
-              </div>
-            ))}
+                      class="button is-small is-warning"
+                    >
+                      {lang === 'zh' ? '合并充电' : 'Merge Charges'}
+                    </button>
+                  </div>
+                )
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {report && (report.orphan_drives.length > 0 || report.orphan_charges.length > 0) && (
         <div class="box">
           <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
             <div>
-              <h3 class="title is-6 mb-1">Orphan / Unclosed Record Cleanup</h3>
-              <p class="is-size-7 has-text-grey">
-                Closes drives/charges with recorded points or deletes empty 0-point shells safely.
-              </p>
+              <h3 class="title is-6 mb-1">{t(lang, 'dm.repair_title')}</h3>
+              <p class="is-size-7 has-text-grey">{t(lang, 'dm.repair_sub')}</p>
             </div>
             <div class="buttons mb-0">
               {report.orphan_drives.length > 0 && (
@@ -358,8 +389,10 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                   type="button"
                   onClick={() =>
                     askConfirm(
-                      'Repair Orphan Drives',
-                      `Close/clean ${report.orphan_drives.length} unclosed drive records?`,
+                      lang === 'zh' ? '修复未闭合行程' : 'Repair Orphan Drives',
+                      lang === 'zh'
+                        ? `补全或清理 ${report.orphan_drives.length} 条未闭合行程记录？`
+                        : `Close/clean ${report.orphan_drives.length} unclosed drive records?`,
                       async () => {
                         const res = await dataApi.repairOrphanDrives(report.orphan_drives.map((d) => d.id));
                         setNotice(`Repaired drives: ${res.closed} closed, ${res.deleted} empty removed`);
@@ -369,7 +402,7 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                   }
                   class="button is-small is-link mb-0"
                 >
-                  Repair All Drives ({report.orphan_drives.length})
+                  {t(lang, 'dm.repair_drives_btn', { n: report.orphan_drives.length })}
                 </button>
               )}
               {report.orphan_charges.length > 0 && (
@@ -377,8 +410,10 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                   type="button"
                   onClick={() =>
                     askConfirm(
-                      'Repair Orphan Charges',
-                      `Complete/clean ${report.orphan_charges.length} unclosed charge records?`,
+                      lang === 'zh' ? '修复未闭合充电' : 'Repair Orphan Charges',
+                      lang === 'zh'
+                        ? `补全或清理 ${report.orphan_charges.length} 条未闭合充电记录？`
+                        : `Complete/clean ${report.orphan_charges.length} unclosed charge records?`,
                       async () => {
                         const res = await dataApi.repairOrphanCharges(report.orphan_charges.map((c) => c.id));
                         setNotice(`Repaired charges: ${res.completed} completed, ${res.deleted} empty removed`);
@@ -388,7 +423,7 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                   }
                   class="button is-small is-warning mb-0"
                 >
-                  Repair All Charges ({report.orphan_charges.length})
+                  {t(lang, 'dm.repair_charges_btn', { n: report.orphan_charges.length })}
                 </button>
               )}
             </div>
@@ -396,76 +431,95 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
         </div>
       )}
 
-      {report && report.short_drives.length > 0 && (
-        <div class="box">
-          <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
+      {report && report.short_drives.length > 0 && (() => {
+        const sPageSize = 15;
+        const sPages = Math.max(1, Math.ceil(report.short_drives.length / sPageSize));
+        const sCur = Math.min(shortPage, sPages - 1);
+        const visibleShort = report.short_drives.slice(sCur * sPageSize, (sCur + 1) * sPageSize);
+        return (
+          <div class="box">
+            <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
+              <div>
+                <h3 class="title is-6 mb-1">{t(lang, 'dm.ghost_drives_title')} (&lt; 0.25 km / 0 min)</h3>
+                <p class="is-size-7 has-text-grey">
+                  {lang === 'zh' ? '仅清理空行程包裹记录，完整保留原始 GPS 采样点。' : 'Keeps raw GPS positions while removing empty drive wrappers.'}
+                </p>
+              </div>
+              <div class="buttons mb-0">
+                <button
+                  type="button"
+                  class="button is-small mb-0"
+                  onClick={() =>
+                    setSelectedShort(
+                      selectedShort.length === report.short_drives.length
+                        ? []
+                        : report.short_drives.map((d) => d.id)
+                    )
+                  }
+                >
+                  {selectedShort.length === report.short_drives.length
+                    ? (lang === 'zh' ? '取消全选' : 'Clear Selection')
+                    : (lang === 'zh' ? '全选' : 'Select All')}
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedShort.length === 0}
+                  onClick={() =>
+                    askConfirm(
+                      lang === 'zh' ? '删除极短行程' : 'Delete Short Drives',
+                      lang === 'zh'
+                        ? `确认删除选中的 ${selectedShort.length} 条极短行程记录？（原始 GPS 点仍保留）`
+                        : `Delete ${selectedShort.length} short drive records? (Raw positions remain intact.)`,
+                      async () => {
+                        const res = await dataApi.deleteDrives(selectedShort);
+                        setNotice(`Removed ${res.deleted} short drives`);
+                        await refreshAll();
+                      }
+                    )
+                  }
+                  class="button is-small is-danger mb-0"
+                >
+                  {lang === 'zh' ? `删除选中 (${selectedShort.length})` : `Delete Selected (${selectedShort.length})`}
+                </button>
+              </div>
+            </div>
             <div>
-              <h3 class="title is-6 mb-1">Short Ghost Drives (&lt; 0.25 km or 0 min)</h3>
-              <p class="is-size-7 has-text-grey">Keeps raw GPS positions while removing empty drive wrappers.</p>
+              {visibleShort.map((d) => (
+                <label key={d.id} class="is-flex is-justify-content-space-between is-align-items-center py-1 px-2 is-size-7" style={{ cursor: 'pointer' }}>
+                  <span>
+                    <input
+                      type="checkbox"
+                      class="mr-2"
+                      checked={selectedShort.includes(d.id)}
+                      onChange={() => toggleShort(d.id)}
+                    />
+                    #{d.id} · {d.start_date} · <span class="has-text-grey">{d.start_address || '—'}</span>
+                  </span>
+                  <span class="is-tabular has-text-grey">
+                    {(d.distance_km ?? 0).toFixed(2)} km · {d.duration_min ?? 0}m
+                  </span>
+                </label>
+              ))}
             </div>
-            <div class="buttons mb-0">
-              <button
-                type="button"
-                class="button is-small mb-0"
-                onClick={() =>
-                  setSelectedShort(
-                    selectedShort.length === report.short_drives.length
-                      ? []
-                      : report.short_drives.map((d) => d.id)
-                  )
-                }
-              >
-                {selectedShort.length === report.short_drives.length ? 'Clear Selection' : 'Select All'}
-              </button>
-              <button
-                type="button"
-                disabled={selectedShort.length === 0}
-                onClick={() =>
-                  askConfirm(
-                    'Delete Short Drives',
-                    `Delete ${selectedShort.length} short drive records? (Raw positions remain intact.)`,
-                    async () => {
-                      const res = await dataApi.deleteDrives(selectedShort);
-                      setNotice(`Removed ${res.deleted} short drives`);
-                      await refreshAll();
-                    }
-                  )
-                }
-                class="button is-small is-danger mb-0"
-              >
-                Delete Selected ({selectedShort.length})
-              </button>
-            </div>
+            {sPages > 1 && (
+              <div class="is-flex is-justify-content-flex-end is-align-items-center is-size-7 mt-2" style={{ gap: '0.4rem' }}>
+                <button type="button" class="button is-small" disabled={sCur === 0} onClick={() => setShortPage((p) => Math.max(0, p - 1))}>{t(lang, 'dm.prev_page')}</button>
+                <span class="has-text-grey is-tabular">{t(lang, 'dm.page_of', { p: sCur + 1, total: sPages, n: report.short_drives.length })}</span>
+                <button type="button" class="button is-small" disabled={sCur >= sPages - 1} onClick={() => setShortPage((p) => Math.min(sPages - 1, p + 1))}>{t(lang, 'dm.next_page')}</button>
+              </div>
+            )}
           </div>
-          <div style={{ maxHeight: '220px', overflowY: 'auto' }}>
-            {report.short_drives.map((d) => (
-              <label key={d.id} class="is-flex is-justify-content-space-between is-align-items-center py-1 px-2 is-size-7" style={{ cursor: 'pointer' }}>
-                <span>
-                  <input
-                    type="checkbox"
-                    class="mr-2"
-                    checked={selectedShort.includes(d.id)}
-                    onChange={() => toggleShort(d.id)}
-                  />
-                  #{d.id} · {d.start_date} · <span class="has-text-grey">{d.start_address || '—'}</span>
-                </span>
-                <span class="is-tabular has-text-grey">
-                  {(d.distance_km ?? 0).toFixed(2)} km · {d.duration_min ?? 0}m
-                </span>
-              </label>
-            ))}
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {cars.length > 1 && (
         <details class="box">
           <summary class="has-text-weight-semibold is-size-6" style={{ cursor: 'pointer' }}>
-            Cross-Vehicle Profile Merge
+            {t(lang, 'dm.cross_merge')}
           </summary>
           <div class="is-flex is-flex-wrap-wrap is-align-items-flex-end mt-3" style={{ gap: '0.75rem' }}>
             <div class="field mb-0">
-              <label class="label is-small">Source Vehicle</label>
+              <label class="label is-small">{t(lang, 'dm.src_car')}</label>
               <div class="select is-small">
                 <select value={srcCar} onChange={(e) => setSrcCar(Number(e.currentTarget.value))}>
                   {cars.map((c) => (
@@ -477,7 +531,7 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
               </div>
             </div>
             <div class="field mb-0">
-              <label class="label is-small">Target Vehicle</label>
+              <label class="label is-small">{t(lang, 'dm.dst_car')}</label>
               <div class="select is-small">
                 <select value={dstCar} onChange={(e) => setDstCar(Number(e.currentTarget.value))}>
                   {cars.map((c) => (
@@ -495,15 +549,17 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                 checked={deleteSourceCar}
                 onChange={(e) => setDeleteSourceCar(e.currentTarget.checked)}
               />
-              Delete source profile after merge
+              {t(lang, 'dm.del_src_car')}
             </label>
             <button
               type="button"
               disabled={srcCar === dstCar}
               onClick={() =>
                 askConfirm(
-                  'Merge Vehicles',
-                  `Move all drives, charges, positions, states and updates from Car #${srcCar} to Car #${dstCar}?`,
+                  t(lang, 'dm.cross_merge'),
+                  lang === 'zh'
+                    ? `确认将车辆 #${srcCar} 的全部行程、充电、轨迹与状态记录迁移到车辆 #${dstCar}？`
+                    : `Move all drives, charges, positions, states and updates from Car #${srcCar} to Car #${dstCar}?`,
                   async () => {
                     const res = await dataApi.mergeCars(srcCar, dstCar, deleteSourceCar);
                     setNotice(
@@ -517,7 +573,7 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
               }
               class="button is-small is-danger"
             >
-              Execute Merge
+              {t(lang, 'dm.exec_merge')}
             </button>
           </div>
         </details>
@@ -534,7 +590,7 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                 class="input is-small mb-3"
                 value={confirmText}
                 onInput={(e) => setConfirmText(e.currentTarget.value)}
-                placeholder={`Type ${pendingAction.requirePhrase} to confirm`}
+                placeholder={lang === 'zh' ? `请输入 ${pendingAction.requirePhrase} 确认` : `Type ${pendingAction.requirePhrase} to confirm`}
               />
             )}
             <div class="buttons is-right mb-0">
@@ -546,7 +602,7 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                   setPendingAction(null);
                 }}
               >
-                Cancel
+                {t(lang, 'common.cancel')}
               </button>
               <button
                 type="button"
@@ -557,7 +613,7 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                 onClick={confirmExecute}
                 class="button is-small is-link"
               >
-                Confirm
+                {t(lang, 'dm.confirm')}
               </button>
             </div>
           </div>

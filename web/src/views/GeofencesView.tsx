@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { api, Geofence, VehicleSummary } from '../lib/api';
 import { OsmMap } from '../components/GrafanaWidgets';
 import { Lang, t } from '../lib/i18n';
@@ -7,6 +7,7 @@ interface Props {
   geofences: Geofence[];
   summaries: Record<string, VehicleSummary>;
   lang: Lang;
+  initialRoute?: { editId?: number; lat?: number; lon?: number; nonce: number } | null;
   onNavigateHome: () => void;
   onUpdated: () => Promise<void>;
 }
@@ -21,7 +22,7 @@ const EMPTY_FORM: Omit<Geofence, 'id'> = {
   billing_type: 'per_kwh',
 };
 
-export function GeofencesView({ geofences, summaries, lang, onNavigateHome, onUpdated }: Props) {
+export function GeofencesView({ geofences, summaries, lang, initialRoute, onNavigateHome, onUpdated }: Props) {
   const firstSummary = Object.values(summaries)[0];
   const [editId, setEditId] = useState<number | null>(null);
   const [form, setForm] = useState<Omit<Geofence, 'id'>>(() => ({
@@ -31,6 +32,21 @@ export function GeofencesView({ geofences, summaries, lang, onNavigateHome, onUp
   }));
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!initialRoute) return;
+    if (initialRoute.editId != null) {
+      const target = geofences.find((g) => g.id === initialRoute.editId);
+      if (target) startEdit(target);
+    } else if (initialRoute.lat != null && initialRoute.lon != null) {
+      setEditId(null);
+      setForm({
+        ...EMPTY_FORM,
+        latitude: Number(initialRoute.lat.toFixed(6)),
+        longitude: Number(initialRoute.lon.toFixed(6)),
+      });
+    }
+  }, [initialRoute?.nonce, geofences.length]);
 
   function startNew() {
     setEditId(null);
@@ -199,8 +215,8 @@ export function GeofencesView({ geofences, summaries, lang, onNavigateHome, onUp
               />
             </div>
 
-            <div class="columns is-mobile mb-2">
-              <div class="column">
+            <div class="columns is-multiline mb-2">
+              <div class="column is-12-mobile is-4-tablet">
                 <label class="label is-small">{t(lang, 'geo.billing')}</label>
                 <div class="select is-small is-fullwidth">
                   <select
@@ -217,7 +233,7 @@ export function GeofencesView({ geofences, summaries, lang, onNavigateHome, onUp
                   </select>
                 </div>
               </div>
-              <div class="column">
+              <div class="column is-6-mobile is-4-tablet">
                 <label class="label is-small">{t(lang, 'geo.cost_unit')}</label>
                 <input
                   type="number"
@@ -231,7 +247,7 @@ export function GeofencesView({ geofences, summaries, lang, onNavigateHome, onUp
                   }}
                 />
               </div>
-              <div class="column">
+              <div class="column is-6-mobile is-4-tablet">
                 <label class="label is-small">{t(lang, 'geo.session_fee')}</label>
                 <input
                   type="number"

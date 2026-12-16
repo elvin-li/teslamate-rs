@@ -31,6 +31,14 @@ export interface ResolvedFieldConfig {
   align?: string;
   minWidth?: number;
   cellColorText: boolean;
+  cellGaugeMode?: 'basic' | 'gradient' | 'lcd';
+  axisPlacement?: 'auto' | 'left' | 'right' | 'hidden';
+  axisLabel?: string;
+  drawStyle?: 'line' | 'bars' | 'points';
+  fillOpacity?: number;
+  lineWidth?: number;
+  showPoints?: 'auto' | 'always' | 'never';
+  lineStyle?: string;
   links?: any[];
 }
 
@@ -84,17 +92,31 @@ export function joinFramesByField(frames: ColumnarDataFrame[], byField?: string)
     byKey.set(String(r[baseKeyIdx]), [...r]);
   }
 
-  let cols = [...base.columns];
+  const cols: TableColumn[] = [...base.columns];
+  const colIndexByName = new Map<string, number>();
+  cols.forEach((c, idx) => colIndexByName.set(c.name, idx));
+
   for (let fi = 1; fi < frames.length; fi++) {
     const cur = frameToRowTable(frames[fi]);
     const kIdx = cur.columns.findIndex((c) => c.name === keyName);
     if (kIdx < 0) continue;
-    const offset = cols.length;
-    const extraCols = cur.columns.filter((_, i) => i !== kIdx);
-    cols = cols.concat(extraCols);
-    for (const rowMap of byKey.values()) {
-      while (rowMap.length < cols.length) rowMap.push(null);
+
+    // Map each non-key column of `cur` either to an existing column of same name (coalesce)
+    // or append a new column slot (eliminates Statistics 4x duplicate 'display' column bug).
+    const dstIdxForCurCol: number[] = cur.columns.map((c, ci) => {
+      if (ci === kIdx) return baseKeyIdx;
+      const existing = colIndexByName.get(c.name);
+      if (existing != null) return existing;
+      const nextIdx = cols.length;
+      cols.push(c);
+      colIndexByName.set(c.name, nextIdx);
+      return nextIdx;
+    });
+
+    for (const rowArr of byKey.values()) {
+      while (rowArr.length < cols.length) rowArr.push(null);
     }
+
     for (const r of cur.rows) {
       const k = String(r[kIdx]);
       let target = byKey.get(k);
@@ -103,9 +125,15 @@ export function joinFramesByField(frames: ColumnarDataFrame[], byField?: string)
         target[baseKeyIdx] = r[kIdx];
         byKey.set(k, target);
       }
-      let w = offset;
       for (let i = 0; i < cur.columns.length; i++) {
-        if (i !== kIdx) target[w++] = r[i];
+        if (i === kIdx) continue;
+        const dst = dstIdxForCurCol[i];
+        const val = r[i];
+        if (target[dst] == null || target[dst] === '') {
+          target[dst] = val;
+        } else if (val != null && val !== '' && cols[dst]?.name !== 'display') {
+          target[dst] = val;
+        }
       }
     }
   }
@@ -250,10 +278,44 @@ function extractDynamicConfig(
   };
 }
 
+function resolveBinaryOperand(
+  operand: any,
+  columns: TableColumn[]
+): { kind: 'col'; idx: number } | { kind: 'fixed'; value: number } | null {
+  if (operand == null) return null;
+  if (typeof operand === 'string' || typeof operand === 'number') {
+    const s = String(operand);
+    const colIdx = columns.findIndex((c) => c.name === s);
+    if (colIdx >= 0) return { kind: 'col', idx: colIdx };
+    const n = Number(s);
+    if (!Number.isNaN(n) && s.trim() !== '') return { kind: 'fixed', value: n };
+    return null;
+  }
+  if (typeof operand === 'object') {
+    if (operand.fixed != null) {
+      const n = Number(operand.fixed);
+      if (!Number.isNaN(n)) return { kind: 'fixed', value: n };
+    }
+    const matcher = operand.matcher;
+    if (matcher) {
+      if (matcher.id === 'byName') {
+        const idx = columns.findIndex((c) => c.name === matcher.options);
+        if (idx >= 0) return { kind: 'col', idx };
+      } else if (matcher.id === 'byRegexp') {
+        const re = compileGrafanaPattern(matcher.options);
+        const idx = re ? columns.findIndex((c) => re.test(c.name)) : -1;
+        if (idx >= 0) return { kind: 'col', idx };
+      }
+    }
+  }
+  return null;
+}
+
 export function applyGrafanaTransformations(
   frames: ColumnarDataFrame[],
-  transformations: any[]
-): { table: TableRowFrame; dynamicConfig: DynamicPanelConfig } {
+  transformations: any[],
+  vars: Record<string, string> = {}
+): { table: TableRowFrame; dynamicConfig: DynamicPanelConfig; dataFrames: ColumnarDataFrame[] } {
   const { dataFrames, dynamicConfig } = extractDynamicConfig(frames, transformations);
   let table = mergeRowTables(dataFrames);
 
@@ -265,7 +327,27 @@ export function applyGrafanaTransformations(
     } else if (id === 'merge') {
       table = mergeRowTables(dataFrames);
     } else if (id === 'joinByField' || id === 'seriesToColumns') {
-      table = joinFramesByField(dataFrames, opt.byField);
+      const hasMultiFrames = dataFrames.length > 1;
+      if (hasMultiFrames) {
+        table = joinFramesByField(dataFrames, opt.byField);
+      } else if (opt.byField && table.columns.some((c) => c.name === opt.byField)) {
+        // Already merged table with repeated timestamps? Group & coalesce rows by opt.byField
+        const kIdx = table.columns.findIndex((c) => c.name === opt.byField);
+        const byK = new Map<string, any[]>();
+        for (const r of table.rows) {
+          const k = String(r[kIdx]);
+          let target = byK.get(k);
+          if (!target) {
+            target = [...r];
+            byK.set(k, target);
+          } else {
+            for (let i = 0; i < r.length; i++) {
+              if (target[i] == null || target[i] === '') target[i] = r[i];
+            }
+          }
+        }
+        table = { columns: table.columns, rows: Array.from(byK.values()) };
+      }
     } else if (id === 'filterFieldsByName') {
       const includeNames: string[] | undefined = opt.include?.names;
       const excludeNames: string[] | undefined = opt.exclude?.names;
@@ -312,16 +394,18 @@ export function applyGrafanaTransformations(
     } else if (id === 'calculateField') {
       if (opt.mode === 'binary') {
         const bin = opt.binary || {};
-        const leftIdx = table.columns.findIndex((c) => c.name === bin.left);
-        const rightIdx = table.columns.findIndex((c) => c.name === bin.right);
-        const rightConst = Number(bin.right);
+        const leftRef = resolveBinaryOperand(bin.left, table.columns);
+        const rightRef = resolveBinaryOperand(bin.right, table.columns);
         const op = bin.operator || '+';
-        const alias = opt.alias || `${bin.left || ''} ${op} ${bin.right || ''}`;
-        if (leftIdx >= 0) {
-          const nextCols = [...table.columns, { name: alias, kind: 'number' }];
-          const nextRows = table.rows.map((r) => {
-            const a = Number(r[leftIdx]);
-            const b = rightIdx >= 0 ? Number(r[rightIdx]) : rightConst;
+        const rawAlias = opt.alias || `${typeof bin.left === 'string' ? bin.left : bin.left?.matcher?.options || ''} ${op} ${typeof bin.right === 'string' ? bin.right : bin.right?.fixed ?? bin.right?.matcher?.options ?? ''}`;
+        const alias = interpolateVarString(rawAlias, vars);
+        if (leftRef && rightRef) {
+          const newCol: TableColumn = { name: alias, kind: 'number' };
+          const computedCol = table.rows.map((r) => {
+            const rawA = leftRef.kind === 'fixed' ? leftRef.value : r[leftRef.idx];
+            const rawB = rightRef.kind === 'fixed' ? rightRef.value : r[rightRef.idx];
+            const a = rawA == null || rawA === '' ? NaN : Number(rawA);
+            const b = rawB == null || rawB === '' ? NaN : Number(rawB);
             let res: number | null = null;
             if (!Number.isNaN(a) && !Number.isNaN(b)) {
               if (op === '+') res = a + b;
@@ -329,14 +413,24 @@ export function applyGrafanaTransformations(
               else if (op === '*') res = a * b;
               else if (op === '/') res = b !== 0 ? a / b : null;
             }
-            return [...r, res];
+            return res;
           });
-          table = { columns: nextCols, rows: nextRows };
+          if (opt.replaceFields) {
+            table = {
+              columns: [newCol],
+              rows: computedCol.map((v) => [v]),
+            };
+          } else {
+            table = {
+              columns: [...table.columns, newCol],
+              rows: table.rows.map((r, i) => [...r, computedCol[i]]),
+            };
+          }
         }
       } else if (opt.mode === 'reduceRow') {
         const reducer = opt.reduce?.reducer || 'sum';
         const includeFields: string[] | undefined = opt.reduce?.include;
-        const alias = opt.alias || reducer;
+        const alias = interpolateVarString(opt.alias || reducer, vars);
         const targetIdxs = table.columns
           .map((c, idx) => ({ c, idx }))
           .filter(({ c }) =>
@@ -345,9 +439,16 @@ export function applyGrafanaTransformations(
               : c.kind === 'number'
           )
           .map(({ idx }) => idx);
-        const nextCols = [...table.columns, { name: alias, kind: 'number' }];
-        const nextRows = table.rows.map((r) => [...r, reduceValuesList(targetIdxs.map((i) => r[i]), reducer)]);
-        table = { columns: nextCols, rows: nextRows };
+        const newCol: TableColumn = { name: alias, kind: 'number' };
+        const vals = table.rows.map((r) => reduceValuesList(targetIdxs.map((i) => r[i]), reducer));
+        if (opt.replaceFields) {
+          table = { columns: [newCol], rows: vals.map((v) => [v]) };
+        } else {
+          table = {
+            columns: [...table.columns, newCol],
+            rows: table.rows.map((r, i) => [...r, vals[i]]),
+          };
+        }
       }
     } else if (id === 'groupBy' && opt.fields) {
       const fieldsCfg: Record<string, { operation?: string; aggregations?: string[] }> = opt.fields;
@@ -380,7 +481,6 @@ export function applyGrafanaTransformations(
         const groups = new Map<string, { keyVals: any[]; rows: any[][] }>();
         for (const r of table.rows) {
           const keyVals = groupEntries.map((g) => r[g.colIdx]);
-          // Skip groups where primary groupby key is completely null/empty
           if (groupEntries.length > 0 && keyVals.every((v) => v == null || v === '')) continue;
           const k = keyVals.map((v) => String(v ?? '')).join('\u0000');
           let g = groups.get(k);
@@ -407,16 +507,29 @@ export function applyGrafanaTransformations(
       }
     } else if (id === 'reduce') {
       const reducers: string[] = opt.reducers || ['lastNotNull'];
-      const outCols: TableColumn[] = [
-        { name: 'Field', kind: 'string' },
-        ...reducers.map((r) => ({ name: r, kind: 'number' })),
-      ];
-      const outRows: any[][] = [];
-      table.columns.forEach((c, idx) => {
-        if (c.kind === 'time') return;
-        outRows.push([c.name, ...reducers.map((r) => reduceColumnValues(table.rows, idx, r))]);
-      });
-      table = { columns: outCols, rows: outRows };
+      if (opt.mode === 'reduceFields') {
+        const includeTime = Boolean(opt.includeTimeField);
+        const keptCols = table.columns
+          .map((c, idx) => ({ c, idx }))
+          .filter(({ c }) => includeTime || c.kind !== 'time');
+        const reducer = reducers[0] || 'lastNotNull';
+        const singleRow = keptCols.map(({ idx }) => reduceColumnValues(table.rows, idx, reducer));
+        table = {
+          columns: keptCols.map(({ c }) => c),
+          rows: [singleRow],
+        };
+      } else {
+        const outCols: TableColumn[] = [
+          { name: 'Field', kind: 'string' },
+          ...reducers.map((r) => ({ name: r, kind: 'number' })),
+        ];
+        const outRows: any[][] = [];
+        table.columns.forEach((c, idx) => {
+          if (c.kind === 'time') return;
+          outRows.push([c.name, ...reducers.map((r) => reduceColumnValues(table.rows, idx, r))]);
+        });
+        table = { columns: outCols, rows: outRows };
+      }
     } else if (id === 'sortBy' && Array.isArray(opt.sort) && opt.sort.length > 0) {
       const s = opt.sort[0];
       const idx = table.columns.findIndex((c) => c.name === s.field);
@@ -441,7 +554,7 @@ export function applyGrafanaTransformations(
     }
   }
 
-  return { table, dynamicConfig };
+  return { table, dynamicConfig, dataFrames };
 }
 
 function overrideMatchesColumn(matcher: any, col: TableColumn): boolean {
@@ -466,9 +579,11 @@ export function resolveFieldConfig(
   dynamicConfig?: DynamicPanelConfig
 ): ResolvedFieldConfig {
   const defs = panel.field_config?.defaults || {};
+  const defDisplayName = defs.displayName ? interpolateVarString(defs.displayName, vars) : undefined;
   const out: ResolvedFieldConfig = {
-    displayName: defs.displayName || undefined,
-    unit: defs.unit || undefined,
+    displayName:
+      defDisplayName && !defDisplayName.includes('__cell_') ? defDisplayName : undefined,
+    unit: defs.unit ? interpolateVarString(defs.unit, vars) : undefined,
     decimals: defs.decimals != null ? Number(defs.decimals) : undefined,
     color: defs.color?.fixedColor ? mapGrafanaColorName(defs.color.fixedColor) : undefined,
     thresholds: dynamicConfig?.thresholds || defs.thresholds,
@@ -480,6 +595,17 @@ export function resolveFieldConfig(
     align: defs.custom?.align,
     minWidth: defs.custom?.minWidth != null ? Number(defs.custom.minWidth) : undefined,
     cellColorText: defs.custom?.cellOptions?.type === 'color-text',
+    cellGaugeMode:
+      defs.custom?.cellOptions?.type === 'gauge'
+        ? defs.custom?.cellOptions?.mode || 'gradient'
+        : undefined,
+    axisPlacement: defs.custom?.axisPlacement,
+    axisLabel: defs.custom?.axisLabel,
+    drawStyle: defs.custom?.drawStyle,
+    fillOpacity: defs.custom?.fillOpacity != null ? Number(defs.custom.fillOpacity) : undefined,
+    lineWidth: defs.custom?.lineWidth != null ? Number(defs.custom.lineWidth) : undefined,
+    showPoints: defs.custom?.showPoints,
+    lineStyle: defs.custom?.lineStyle?.fill,
     links: Array.isArray(defs.links) ? defs.links : undefined,
   };
 
@@ -526,13 +652,33 @@ export function resolveFieldConfig(
           out.align = val;
           break;
         case 'custom.minWidth':
-          out.minWidth = Number(val);
-          break;
         case 'custom.width':
-          out.minWidth = Number(val);
+          out.minWidth = val != null ? Number(val) : out.minWidth;
           break;
         case 'custom.cellOptions':
           if (val?.type === 'color-text') out.cellColorText = true;
+          if (val?.type === 'gauge') out.cellGaugeMode = val.mode || 'gradient';
+          break;
+        case 'custom.axisPlacement':
+          out.axisPlacement = val;
+          break;
+        case 'custom.axisLabel':
+          out.axisLabel = val;
+          break;
+        case 'custom.drawStyle':
+          out.drawStyle = val;
+          break;
+        case 'custom.fillOpacity':
+          out.fillOpacity = val != null ? Number(val) : undefined;
+          break;
+        case 'custom.lineWidth':
+          out.lineWidth = val != null ? Number(val) : undefined;
+          break;
+        case 'custom.showPoints':
+          out.showPoints = val;
+          break;
+        case 'custom.lineStyle':
+          out.lineStyle = val?.fill || val;
           break;
       }
     }
@@ -547,14 +693,14 @@ function interpolateVarString(s: string, vars: Record<string, string>): string {
     .replace(/\$([a-zA-Z0-9_]+)/g, (_, k) => vars[k] ?? `$${k}`);
 }
 
-function applyValueMappings(val: any, mappings?: any[]): { text: string; color?: string } | null {
+export function applyValueMappings(val: any, mappings?: any[]): { text: string; color?: string } | null {
   if (!mappings || !mappings.length) return null;
   for (const m of mappings) {
     if (m.type === 'special' && m.options) {
       if (m.options.match === 'null' && (val == null || val === '')) {
         return {
           text: m.options.result?.text ?? '—',
-          color: m.options.result?.color ? mapGrafanaColorName(m.options.result.color) : undefined,
+          color: m.options.result?.color === 'transparent' ? 'transparent' : mapGrafanaColorName(m.options.result?.color),
         };
       }
       if (m.options.match === 'nan' && typeof val === 'number' && Number.isNaN(val)) {
@@ -563,9 +709,10 @@ function applyValueMappings(val: any, mappings?: any[]): { text: string; color?:
     } else if (m.type === 'value' && m.options && val != null) {
       const hit = m.options[String(val)];
       if (hit) {
+        const isTransparent = hit.color === 'transparent';
         return {
-          text: hit.text ?? String(val),
-          color: hit.color ? mapGrafanaColorName(hit.color) : undefined,
+          text: isTransparent && hit.text === '.' ? '' : (hit.text ?? String(val)),
+          color: isTransparent ? 'transparent' : (hit.color ? mapGrafanaColorName(hit.color) : undefined),
         };
       }
     }
@@ -752,6 +899,7 @@ export function mapGrafanaColorName(name?: string): string | undefined {
       return isLight ? '#b87a00' : '#fade2a';
     case 'orange':
     case 'semi-dark-orange':
+    case 'light-orange':
     case 'super-light-orange':
       return isLight ? '#cc5c00' : '#ff9830';
     case 'blue':
@@ -761,6 +909,9 @@ export function mapGrafanaColorName(name?: string): string | undefined {
     case 'super-light-blue':
       return isLight ? '#2463eb' : '#6e9fff';
     case 'purple':
+    case 'light-purple':
+    case 'semi-dark-purple':
+    case 'dark-purple':
       return '#b877d9';
     default:
       return name;

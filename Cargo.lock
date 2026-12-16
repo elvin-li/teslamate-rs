@@ -2481,6 +2481,7 @@ name = "tm-db"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "futures-util",
  "rust_decimal",
  "serde",
  "serde_json",

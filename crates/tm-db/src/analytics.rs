@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Utc};
+use futures_util::TryStreamExt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
@@ -102,7 +103,8 @@ pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<Columna
             tpms_pressure_rr::float8 AS tpms_rr
          FROM public.positions
          WHERE drive_id = $1
-         ORDER BY date ASC",
+         ORDER BY date ASC
+         LIMIT 25000",
     )
     .bind(drive_id)
     .fetch_all(pool)
@@ -232,7 +234,8 @@ pub async fn get_charge_telemetry(
             rated_battery_range_km::float8 AS rated_range_km
          FROM public.charges
          WHERE charging_process_id = $1
-         ORDER BY date ASC",
+         ORDER BY date ASC
+         LIMIT 25000",
     )
     .bind(charging_process_id)
     .fetch_all(pool)
@@ -1749,40 +1752,63 @@ pub async fn get_footprint(
 ) -> Result<FootprintResponse> {
     const MAX_TOTAL_POINTS: usize = 8000;
 
-    let rows: Vec<(i32, f64, f64)> = sqlx::query_as(
-        "SELECT
-            p.drive_id,
-            p.latitude::float8 AS lat,
-            p.longitude::float8 AS lon
-         FROM public.positions p
-         JOIN public.drives d ON d.id = p.drive_id
-         WHERE d.car_id = $1
-           AND d.start_date >= $2
-           AND d.start_date < $3
-           AND d.end_date IS NOT NULL
-         ORDER BY d.start_date ASC, p.date ASC, p.id ASC",
-    )
-    .bind(car_id)
-    .bind(from)
-    .bind(to)
-    .fetch_all(pool)
-    .await?;
-
     let mut raw_segments: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut current_drive: Option<i32> = None;
-    for (drive_id, lat, lon) in rows {
-        if current_drive != Some(drive_id) {
-            current_drive = Some(drive_id);
-            raw_segments.push(Vec::new());
+    let mut pending_last: Option<[f64; 2]> = None;
+
+    {
+        let mut stream = sqlx::query_as::<_, (i32, f64, f64)>(
+            "SELECT
+                p.drive_id,
+                p.latitude::float8 AS lat,
+                p.longitude::float8 AS lon
+             FROM public.positions p
+             JOIN public.drives d ON d.id = p.drive_id
+             WHERE d.car_id = $1
+               AND d.start_date >= $2
+               AND d.start_date < $3
+               AND d.end_date IS NOT NULL
+             ORDER BY d.start_date ASC, p.date ASC, p.id ASC",
+        )
+        .bind(car_id)
+        .bind(from)
+        .bind(to)
+        .fetch(pool);
+
+        while let Some((drive_id, lat, lon)) = stream.try_next().await? {
+            if current_drive != Some(drive_id) {
+                if let (Some(seg), Some(last_pt)) = (raw_segments.last_mut(), pending_last.take())
+                    && seg.last().copied() != Some(last_pt)
+                {
+                    seg.push(last_pt);
+                }
+                current_drive = Some(drive_id);
+                raw_segments.push(Vec::new());
+            }
+            if let Some(seg) = raw_segments.last_mut() {
+                let pt = [lat, lon];
+                if let Some(&prev) = seg.last() {
+                    if haversine_m(prev[0], prev[1], pt[0], pt[1]) >= 50.0 {
+                        seg.push(pt);
+                        pending_last = None;
+                    } else {
+                        pending_last = Some(pt);
+                    }
+                } else {
+                    seg.push(pt);
+                }
+            }
         }
-        if let Some(seg) = raw_segments.last_mut() {
-            seg.push([lat, lon]);
-        }
+    }
+    if let (Some(seg), Some(last_pt)) = (raw_segments.last_mut(), pending_last.take())
+        && seg.last().copied() != Some(last_pt)
+    {
+        seg.push(last_pt);
     }
 
     let drives_count = raw_segments.len() as i64;
     let mut min_dist_m = 50.0;
-    let mut segments = thin_segments(&raw_segments, min_dist_m);
+    let mut segments = raw_segments.clone();
     let mut total_points: usize = segments.iter().map(Vec::len).sum();
 
     while total_points > MAX_TOTAL_POINTS && min_dist_m < 50_000.0 {

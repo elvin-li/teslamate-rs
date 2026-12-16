@@ -7,13 +7,60 @@ import {
   VehicleSummary,
 } from './lib/api';
 import { TmLogoSvg } from './components/GrafanaWidgets';
-import { Lang, normalizeLang, t, translateDashboardTitle } from './lib/i18n';
+import { NavIcon, NavIconName, TeslaBrandEmblem, TeslaVehicleSvg } from './components/TeslaIcons';
+import { Lang, normalizeLang, t, translateDashboardTitle, translateVehicleState } from './lib/i18n';
 import { HomeView } from './views/HomeView';
 import { GeofencesView } from './views/GeofencesView';
 import { SettingsView } from './views/SettingsView';
 import { DashboardsHost } from './views/dashboards/DashboardsHost';
 
 type Section = 'home' | 'dashboards' | 'geofences' | 'settings';
+
+export const THEME_SWATCHES = [
+  { id: 'default', color: '#3b82f6', bgDark: '#0b0e14', surfaceDark: '#131720', bgLight: '#f2f5f9', labelKey: 'set.style_default' },
+  { id: 'midnight', color: '#38bdf8', bgDark: '#060913', surfaceDark: '#0d1323', bgLight: '#eef4fb', labelKey: 'set.style_midnight' },
+  { id: 'emerald', color: '#10b981', bgDark: '#0a110f', surfaceDark: '#111c19', bgLight: '#f2f8f5', labelKey: 'set.style_emerald' },
+  { id: 'crimson', color: '#f43f5e', bgDark: '#0f0c0e', surfaceDark: '#191417', bgLight: '#f9f5f6', labelKey: 'set.style_crimson' },
+  { id: 'nord', color: '#88c0d0', bgDark: '#1b202b', surfaceDark: '#232936', bgLight: '#eceff4', labelKey: 'set.style_nord' },
+  { id: 'amber', color: '#f59e0b', bgDark: '#12100e', surfaceDark: '#1c1915', bgLight: '#faf7f2', labelKey: 'set.style_amber' },
+] as const;
+
+interface SidebarDashSpec {
+  uid: string;
+  icon: NavIconName;
+}
+
+const DRIVING_GROUP: SidebarDashSpec[] = [
+  { uid: 'kOuP_Fggz', icon: 'overview' },
+  { uid: 'Y8upc6ZRk', icon: 'drives' },
+  { uid: '_7WkNSyWk', icon: 'stats' },
+  { uid: 'FkUpJpQZk', icon: 'trip' },
+  { uid: 'SUBgwtigz', icon: 'timeline' },
+  { uid: 'xo4BNRkZz', icon: 'states' },
+  { uid: 'zm7wN6Zgz', icon: 'drive-detail' },
+];
+
+const CHARGING_GROUP: SidebarDashSpec[] = [
+  { uid: 'jchmRiqUfXgTM', icon: 'battery' },
+  { uid: 'WopVO_mgz', icon: 'soc' },
+  { uid: 'TSmNYvRRk', icon: 'charges' },
+  { uid: '-pkIkhmRz', icon: 'charge-stats' },
+  { uid: 'zhHx2Fggk', icon: 'vampire' },
+  { uid: 'riqUfXgRz', icon: 'range' },
+  { uid: 'BHhxFeZRz', icon: 'charge-detail' },
+];
+
+const ANALYTICS_GROUP: SidebarDashSpec[] = [
+  { uid: 'fu4SiQgWz', icon: 'efficiency' },
+  { uid: 'teslamate-temperatures', icon: 'temp' },
+  { uid: '1EZnXszMk', icon: 'calendar' },
+  { uid: 'NjtMTFggz', icon: 'mileage' },
+  { uid: 'RG_DxSmgk', icon: 'map' },
+  { uid: 'ZzhF-aRWz', icon: 'pin' },
+  { uid: 'IiC07mgWz', icon: 'update' },
+];
+
+const HIDDEN_DASH_UIDS = new Set(['lBIoQIggk', 'be2m9kga7b8qoc']);
 
 function resolveTheme(mode: string | undefined): 'dark' | 'light' {
   if (mode === 'light') return 'light';
@@ -24,18 +71,87 @@ function resolveTheme(mode: string | undefined): 'dark' | 'light' {
   return 'dark';
 }
 
+function parseHashRoute(): {
+  section: Section;
+  dashUid?: string;
+  geoEditId?: number;
+  geoLat?: number;
+  geoLon?: number;
+} {
+  if (typeof window === 'undefined') return { section: 'home' };
+  const raw = (window.location.hash || '').replace(/^#\/?/, '');
+  const [path, qs] = raw.split('?');
+  const params = new URLSearchParams(qs || '');
+  if (!path || path === '') return { section: 'home' };
+  if (path.startsWith('dashboards/')) {
+    const uid = decodeURIComponent(path.slice('dashboards/'.length));
+    return { section: 'dashboards', dashUid: uid || 'kOuP_Fggz' };
+  }
+  if (path === 'dashboards') return { section: 'dashboards', dashUid: 'kOuP_Fggz' };
+  if (path.startsWith('geo-fences')) {
+    const mEdit = /^geo-fences\/(\d+)\/edit$/.exec(path);
+    const lat = params.get('lat') ? Number(params.get('lat')) : undefined;
+    const lng = params.get('lng') || params.get('lon');
+    const lon = lng ? Number(lng) : undefined;
+    return {
+      section: 'geofences',
+      geoEditId: mEdit ? Number(mEdit[1]) : undefined,
+      geoLat: Number.isFinite(lat) ? lat : undefined,
+      geoLon: Number.isFinite(lon) ? lon : undefined,
+    };
+  }
+  if (path === 'settings') return { section: 'settings' };
+  return { section: 'home' };
+}
+
 export function App() {
-  const [section, setSection] = useState<Section>('home');
-  const [dashUid, setDashUid] = useState<string>('kOuP_Fggz');
+  const initialRoute = parseHashRoute();
+  const [section, setSection] = useState<Section>(initialRoute.section);
+  const [dashUid, setDashUid] = useState<string>(initialRoute.dashUid || 'kOuP_Fggz');
+  const [geoInit, setGeoInit] = useState<{
+    editId?: number;
+    lat?: number;
+    lon?: number;
+    nonce: number;
+  } | null>(() =>
+    initialRoute.section === 'geofences' &&
+    (initialRoute.geoEditId != null || (initialRoute.geoLat != null && initialRoute.geoLon != null))
+      ? {
+          editId: initialRoute.geoEditId,
+          lat: initialRoute.geoLat,
+          lon: initialRoute.geoLon,
+          nonce: 1,
+        }
+      : null
+  );
   const [dashList, setDashList] = useState<GrafanaDashboardListItem[]>([]);
   const [boot, setBoot] = useState<BootstrapData | null>(null);
   const [carId, setCarId] = useState<number | null>(null);
   const [summaries, setSummaries] = useState<Record<string, VehicleSummary>>({});
   const [wsConnected, setWsConnected] = useState(false);
-  const [burgerOpen, setBurgerOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [navLayout, setNavLayout] = useState<'sidebar' | 'classic'>(() =>
+    typeof localStorage !== 'undefined' && localStorage.getItem('tm-nav-layout') === 'classic'
+      ? 'classic'
+      : 'sidebar'
+  );
   const [dashOpen, setDashOpen] = useState(false);
+  const [burgerOpen, setBurgerOpen] = useState(false);
+  const dashMenuRef = useRef<HTMLDivElement>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
+    () => typeof localStorage !== 'undefined' && localStorage.getItem('tm-sidebar-collapsed') === '1'
+  );
   const [styleTheme, setStyleTheme] = useState<string>(
     () => (typeof localStorage !== 'undefined' && localStorage.getItem('tm-theme-style')) || 'default'
+  );
+  const [density, setDensity] = useState<'comfortable' | 'compact'>(
+    () =>
+      typeof localStorage !== 'undefined' && localStorage.getItem('tm-density') === 'compact'
+        ? 'compact'
+        : 'comfortable'
+  );
+  const [defaultGcj, setDefaultGcj] = useState<boolean>(
+    () => typeof localStorage !== 'undefined' && localStorage.getItem('tm-map-gcj') === '1'
   );
   const [langOverride, setLangOverride] = useState<Lang | null>(() => {
     if (typeof localStorage !== 'undefined') {
@@ -44,10 +160,9 @@ export function App() {
     }
     return null;
   });
-  const dropdownRef = useRef<HTMLDivElement>(null);
-  const dashMenuRef = useRef<HTMLDivElement>(null);
 
   const lang: Lang = langOverride ?? normalizeLang(boot?.settings.language);
+  const resolvedThemeMode = resolveTheme(boot?.settings.theme_mode);
 
   useEffect(() => {
     document.documentElement.lang = lang;
@@ -58,6 +173,46 @@ export function App() {
     }
   }, [lang]);
 
+  useEffect(() => {
+    document.documentElement.setAttribute('data-density', density);
+    try {
+      localStorage.setItem('tm-density', density);
+    } catch {
+      // ignore
+    }
+  }, [density]);
+
+  function updateSidebarCollapsed(next: boolean) {
+    setSidebarCollapsed(next);
+    try {
+      localStorage.setItem('tm-sidebar-collapsed', next ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }
+
+  function updateNavLayout(next: 'sidebar' | 'classic') {
+    setNavLayout(next);
+    setDashOpen(false);
+    setBurgerOpen(false);
+    setDrawerOpen(false);
+    try {
+      localStorage.setItem('tm-nav-layout', next);
+    } catch {
+      // ignore
+    }
+  }
+
+  function updateDefaultGcj(next: boolean) {
+    setDefaultGcj(next);
+    try {
+      localStorage.setItem('tm-map-gcj', next ? '1' : '0');
+      window.dispatchEvent(new CustomEvent('tm-map-gcj-change'));
+    } catch {
+      // ignore
+    }
+  }
+
   async function toggleLanguage(nextLang?: Lang) {
     const target: Lang = nextLang ?? (lang === 'zh' ? 'en' : 'zh');
     setLangOverride(target);
@@ -66,6 +221,16 @@ export function App() {
       await refreshBootstrap();
     } catch {
       // keep optimistic UI language
+    }
+  }
+
+  async function toggleThemeMode() {
+    const next = resolvedThemeMode === 'dark' ? 'light' : 'dark';
+    try {
+      await api.updateSettings({ theme_mode: next });
+      await refreshBootstrap();
+    } catch {
+      document.documentElement.setAttribute('data-theme', next);
     }
   }
 
@@ -87,20 +252,41 @@ export function App() {
   }
 
   useEffect(() => {
-    if (dashOpen && dashMenuRef.current) {
-      dashMenuRef.current.scrollTop = 0;
-    }
-  }, [dashOpen]);
-
-  useEffect(() => {
     refreshBootstrap();
+    const onHash = () => {
+      const r = parseHashRoute();
+      setSection(r.section);
+      if (r.dashUid) setDashUid(r.dashUid);
+      if (
+        r.section === 'geofences' &&
+        (r.geoEditId != null || (r.geoLat != null && r.geoLon != null))
+      ) {
+        setGeoInit({
+          editId: r.geoEditId,
+          lat: r.geoLat,
+          lon: r.geoLon,
+          nonce: Date.now(),
+        });
+      }
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
   useEffect(() => {
-    if (dashOpen && dashMenuRef.current) {
-      dashMenuRef.current.scrollTop = 0;
-    }
-  }, [dashOpen]);
+    const curDash = dashList.find((d) => d.uid === dashUid);
+    const pageName =
+      section === 'home'
+        ? t(lang, 'nav.home')
+        : section === 'dashboards'
+        ? dashUid === 'monthly-report'
+          ? t(lang, 'nav.monthly_report')
+          : translateDashboardTitle(lang, curDash?.title || dashUid)
+        : section === 'geofences'
+        ? t(lang, 'nav.geofences')
+        : t(lang, 'nav.settings');
+    document.title = `${pageName} · TeslaMate`;
+  }, [section, dashUid, dashList, lang]);
 
   useEffect(() => {
     const mode = boot?.settings.theme_mode;
@@ -123,53 +309,30 @@ export function App() {
     if (mode === 'system' && typeof window !== 'undefined') {
       const mq = window.matchMedia('(prefers-color-scheme: light)');
       mq.addEventListener('change', apply);
-      const activeCarId =
-    carId ??
-    boot?.cars.find((c) => c.settings.enabled)?.car.id ??
-    boot?.cars[0]?.car.id ??
-    1;
-
-  return () => mq.removeEventListener('change', apply);
+      return () => mq.removeEventListener('change', apply);
     }
   }, [boot?.settings.theme_mode, styleTheme]);
 
   useEffect(() => {
-    if (dashOpen && dashMenuRef.current) {
-      dashMenuRef.current.scrollTop = 0;
-    }
-  }, [dashOpen]);
-
-  useEffect(() => {
-    function onDocClick(ev: MouseEvent) {
-      if (dropdownRef.current && !dropdownRef.current.contains(ev.target as Node)) {
-        setDashOpen(false);
-      }
-    }
-    function onKey(ev: KeyboardEvent) {
+    const onKey = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
+        setDrawerOpen(false);
         setDashOpen(false);
         setBurgerOpen(false);
       }
-    }
-    document.addEventListener('mousedown', onDocClick);
+    };
+    const onOutside = (ev: MouseEvent) => {
+      if (dashMenuRef.current && !dashMenuRef.current.contains(ev.target as Node)) {
+        setDashOpen(false);
+      }
+    };
     document.addEventListener('keydown', onKey);
-    const activeCarId =
-    carId ??
-    boot?.cars.find((c) => c.settings.enabled)?.car.id ??
-    boot?.cars[0]?.car.id ??
-    1;
-
-  return () => {
-      document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('mousedown', onOutside);
+    return () => {
       document.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onOutside);
     };
   }, []);
-
-  useEffect(() => {
-    if (dashOpen && dashMenuRef.current) {
-      dashMenuRef.current.scrollTop = 0;
-    }
-  }, [dashOpen]);
 
   useEffect(() => {
     let closed = false;
@@ -181,8 +344,10 @@ export function App() {
       ws.onopen = () => setWsConnected(true);
       ws.onmessage = (ev) => {
         try {
-          const sum = JSON.parse(ev.data) as VehicleSummary;
-          setSummaries((prev) => ({ ...prev, [String(sum.car_id)]: sum }));
+          const msg = JSON.parse(ev.data);
+          if (msg.car_id && msg.summary) {
+            setSummaries((prev) => ({ ...prev, [String(msg.car_id)]: msg.summary }));
+          }
         } catch {
           // ignore
         }
@@ -199,188 +364,568 @@ export function App() {
     };
   }, []);
 
+  function navigateSection(next: Section, hashStr: string) {
+    setSection(next);
+    setDrawerOpen(false);
+    setDashOpen(false);
+    setBurgerOpen(false);
+    if (typeof window !== 'undefined') {
+      window.location.hash = hashStr;
+    }
+  }
+
   function openDashboard(uid: string, cid?: number) {
     if (cid != null) setCarId(cid);
     setDashUid(uid);
-    setSection('dashboards');
-    setDashOpen(false);
-    setBurgerOpen(false);
+    navigateSection('dashboards', `#/dashboards/${encodeURIComponent(uid)}`);
+  }
+
+  function handleGeofenceLink(href: string) {
+    const cleaned = href.replace(/^https?:\/\/[^/]+/i, '').replace(/^#?\//, '');
+    const [path, qs] = cleaned.split('?');
+    const params = new URLSearchParams(qs || '');
+    const mEdit = /geo-fences\/(\d+)\/edit/.exec(path);
+    const lat = params.get('lat') ? Number(params.get('lat')) : undefined;
+    const lng = params.get('lng') || params.get('lon');
+    const lon = lng ? Number(lng) : undefined;
+    setGeoInit({
+      editId: mEdit ? Number(mEdit[1]) : undefined,
+      lat: Number.isFinite(lat) ? lat : undefined,
+      lon: Number.isFinite(lon) ? lon : undefined,
+      nonce: Date.now(),
+    });
+    const hash = mEdit
+      ? `#/geo-fences/${mEdit[1]}/edit`
+      : lat != null && lon != null
+      ? `#/geo-fences/new?lat=${lat}&lng=${lon}`
+      : '#/geo-fences';
+    navigateSection('geofences', hash);
   }
 
   if (!boot) {
     return (
       <section class="section">
-        <div class="container has-text-centered is-size-6 has-text-grey">Loading TeslaMate…</div>
+        <div class="container has-text-centered is-size-6 has-text-grey">
+          {t(lang, 'common.loading')}
+        </div>
       </section>
     );
   }
 
-  // Match upstream: show primary dashboards in main navbar dropdown (internal kept in dashboard switcher)
-  const navDashboards = dashList.filter((d) => d.folder !== 'Internal');
+  const dashByUid = new Map(dashList.map((d) => [d.uid, d]));
+  const knownGroupedUids = new Set([
+    ...DRIVING_GROUP.map((x) => x.uid),
+    ...CHARGING_GROUP.map((x) => x.uid),
+    ...ANALYTICS_GROUP.map((x) => x.uid),
+    'jchmDbInfo',
+  ]);
+  const extraCustomDashboards = dashList.filter(
+    (d) => !HIDDEN_DASH_UIDS.has(d.uid) && !knownGroupedUids.has(d.uid)
+  );
+  const sidebarDashboards = dashList.filter((d) => !HIDDEN_DASH_UIDS.has(d.uid));
 
   const activeCarId =
     carId ??
-    boot?.cars.find((c) => c.settings.enabled)?.car.id ??
-    boot?.cars[0]?.car.id ??
+    boot.cars.find((c) => c.settings.enabled)?.car.id ??
+    boot.cars[0]?.car.id ??
     1;
+  const activeCarObj = boot.cars.find((c) => c.car.id === activeCarId) || boot.cars[0];
+  const activeSummary = summaries[String(activeCarId)];
+  const activeState = activeSummary ? translateVehicleState(lang, activeSummary.state) : null;
+
+  const mobilePageTitle =
+    section === 'home'
+      ? t(lang, 'nav.home')
+      : section === 'dashboards'
+      ? dashUid === 'monthly-report'
+        ? t(lang, 'nav.monthly_report')
+        : translateDashboardTitle(lang, dashByUid.get(dashUid)?.title || dashUid)
+      : section === 'geofences'
+      ? t(lang, 'nav.geofences')
+      : t(lang, 'nav.settings');
+
+  const mainViews = (
+    <>
+      {section === 'home' && (
+        <HomeView
+          bootstrap={boot}
+          summaries={summaries}
+          lang={lang}
+          onRefreshBootstrap={refreshBootstrap}
+          onOpenDashboard={openDashboard}
+        />
+      )}
+
+      {section === 'dashboards' && (
+        <DashboardsHost
+          uid={dashUid}
+          dashboards={sidebarDashboards}
+          carId={activeCarId}
+          cars={boot.cars}
+          settings={boot.settings}
+          lang={lang}
+          showDashboardSelect={navLayout === 'classic'}
+          onNavigateHome={() => navigateSection('home', '#/')}
+          onSelectDashboard={(u) => openDashboard(u)}
+          onSelectCarId={(cid) => setCarId(cid)}
+          onOpenGeofenceLink={handleGeofenceLink}
+        />
+      )}
+
+      {section === 'geofences' && (
+        <GeofencesView
+          geofences={boot.geofences}
+          summaries={summaries}
+          lang={lang}
+          initialRoute={geoInit}
+          onNavigateHome={() => navigateSection('home', '#/')}
+          onUpdated={refreshBootstrap}
+        />
+      )}
+
+      {section === 'settings' && (
+        <SettingsView
+          bootstrap={boot}
+          selectedCarId={activeCarId}
+          styleTheme={styleTheme}
+          density={density}
+          navLayout={navLayout}
+          defaultGcj={defaultGcj}
+          lang={lang}
+          onChangeLang={toggleLanguage}
+          onChangeStyleTheme={setStyleTheme}
+          onChangeDensity={setDensity}
+          onChangeNavLayout={updateNavLayout}
+          onChangeDefaultGcj={updateDefaultGcj}
+          onSelectCarId={(cid) => setCarId(cid)}
+          onNavigateHome={() => navigateSection('home', '#/')}
+          onUpdated={refreshBootstrap}
+        />
+      )}
+    </>
+  );
+
+  if (navLayout === 'classic') {
+    return (
+      <>
+        <nav class="navbar is-dark" role="navigation" aria-label="main navigation">
+          <div class="container">
+            <div class="navbar-brand">
+              <a
+                class="navbar-item"
+                style={{ gap: '0.5rem' }}
+                onClick={() => navigateSection('home', '#/')}
+              >
+                <TeslaBrandEmblem size={22} />
+                <TmLogoSvg height={13} />
+                <span
+                  class={`ws-dot ${wsConnected ? 'is-online' : 'is-offline'}`}
+                  title={wsConnected ? t(lang, 'nav.ws_connected') : t(lang, 'nav.ws_reconnecting')}
+                />
+              </a>
+
+              <a
+                role="button"
+                class={`navbar-burger ${burgerOpen ? 'is-active' : ''}`}
+                aria-label="menu"
+                aria-expanded={burgerOpen}
+                onClick={() => setBurgerOpen((v) => !v)}
+              >
+                <span aria-hidden="true" />
+                <span aria-hidden="true" />
+                <span aria-hidden="true" />
+                <span aria-hidden="true" />
+              </a>
+            </div>
+
+            <div class={`navbar-menu ${burgerOpen ? 'is-active' : ''}`}>
+              <div class="navbar-start">
+                <div
+                  ref={dashMenuRef}
+                  class={`navbar-item has-dropdown ${dashOpen ? 'is-active' : ''}`}
+                >
+                  <a
+                    class="navbar-link"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setDashOpen((v) => !v);
+                    }}
+                  >
+                    {t(lang, 'nav.dashboards')}
+                  </a>
+                  <div class="navbar-dropdown tm-dash-dropdown">
+                    <a
+                      class={`navbar-item ${
+                        section === 'dashboards' && dashUid === 'monthly-report' ? 'is-active' : ''
+                      }`}
+                      onClick={() => openDashboard('monthly-report')}
+                    >
+                      {t(lang, 'nav.monthly_report')}
+                    </a>
+                    <hr class="navbar-divider" />
+                    {sidebarDashboards.map((d) => (
+                      <a
+                        key={d.uid}
+                        class={`navbar-item ${section === 'dashboards' && dashUid === d.uid ? 'is-active' : ''}`}
+                        onClick={() => openDashboard(d.uid)}
+                      >
+                        {translateDashboardTitle(lang, d.title)}
+                      </a>
+                    ))}
+                  </div>
+                </div>
+
+                <a
+                  class={`navbar-item ${section === 'geofences' ? 'is-active' : ''}`}
+                  onClick={() => {
+                    setGeoInit(null);
+                    navigateSection('geofences', '#/geo-fences');
+                  }}
+                >
+                  {t(lang, 'nav.geofences')}
+                </a>
+
+                <a
+                  class={`navbar-item ${section === 'settings' ? 'is-active' : ''}`}
+                  onClick={() => navigateSection('settings', '#/settings')}
+                >
+                  {t(lang, 'nav.settings')}
+                </a>
+              </div>
+
+              <div class="navbar-end">
+                <div class="navbar-item" style={{ gap: '0.45rem' }}>
+                  <button
+                    type="button"
+                    class="tm-mini-btn"
+                    title={resolvedThemeMode === 'dark' ? t(lang, 'nav.theme_light') : t(lang, 'nav.theme_dark')}
+                    onClick={toggleThemeMode}
+                  >
+                    <NavIcon name={resolvedThemeMode === 'dark' ? 'sun' : 'moon'} size={14} />
+                    <span>
+                      {resolvedThemeMode === 'dark' ? t(lang, 'nav.theme_light') : t(lang, 'nav.theme_dark')}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    class="tm-mini-btn"
+                    title={t(lang, 'nav.lang_title')}
+                    onClick={() => toggleLanguage()}
+                  >
+                    <NavIcon name="globe" size={14} />
+                    <span>{t(lang, 'nav.lang_toggle')}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </nav>
+
+        <main role="main" class="section">
+          <div class="container">{mainViews}</div>
+        </main>
+
+        <footer class="footer">
+          <div class="content has-text-centered is-size-7">{t(lang, 'footer.tagline')}</div>
+        </footer>
+      </>
+    );
+  }
 
   return (
-    <>
-      <nav class="navbar is-dark" role="navigation" aria-label="main navigation">
-        <div class="container">
-          <div class="navbar-brand">
-            <a
-              class="navbar-item"
-              onClick={() => {
-                setSection('home');
-                setDashOpen(false);
-                setBurgerOpen(false);
-              }}
-            >
-              <TmLogoSvg height={16} />
+    <div class="tm-shell">
+      <div
+        class={`tm-sidebar-backdrop ${drawerOpen ? 'is-open' : ''}`}
+        onClick={() => setDrawerOpen(false)}
+      />
+
+      <aside
+        class={`tm-sidebar ${sidebarCollapsed ? 'is-collapsed' : ''} ${
+          drawerOpen ? 'is-mobile-open' : ''
+        }`}
+        aria-label="Primary Sidebar"
+      >
+        <div class="tm-sidebar-brand">
+          <a class="tm-brand-link" onClick={() => navigateSection('home', '#/')}>
+            <TeslaBrandEmblem size={24} />
+            <span class="tm-brand-wordmark is-flex is-align-items-center">
+              <TmLogoSvg height={13} />
               <span
                 class={`ws-dot ${wsConnected ? 'is-online' : 'is-offline'}`}
                 title={wsConnected ? t(lang, 'nav.ws_connected') : t(lang, 'nav.ws_reconnecting')}
               />
-            </a>
+            </span>
+          </a>
 
-            <a
-              role="button"
-              class={`navbar-burger burger ${burgerOpen ? 'is-active' : ''}`}
-              aria-label="menu"
-              aria-expanded={burgerOpen}
-              onClick={() => setBurgerOpen((b) => !b)}
-            >
-              <span aria-hidden="true" />
-              <span aria-hidden="true" />
-              <span aria-hidden="true" />
-            </a>
-          </div>
+          <button
+            type="button"
+            class="tm-icon-btn is-hidden-touch"
+            title={sidebarCollapsed ? t(lang, 'nav.expand') : t(lang, 'nav.collapse')}
+            onClick={() => updateSidebarCollapsed(!sidebarCollapsed)}
+          >
+            <NavIcon name={sidebarCollapsed ? 'chevron-right' : 'chevron-left'} size={15} />
+          </button>
 
-          <div class={`navbar-menu ${burgerOpen ? 'is-active' : ''}`}>
-            <div class="navbar-end">
-              <div
-                ref={dropdownRef}
-                class={`navbar-item has-dropdown ${dashOpen ? 'is-active' : ''}`}
-              >
-                <a
-                  class="navbar-link is-arrowless"
-                  aria-expanded={dashOpen}
-                  onClick={() => setDashOpen((v) => !v)}
-                >
-                  <span>{t(lang, 'nav.dashboards')} ▾</span>
-                </a>
-                <div ref={dashMenuRef} class="navbar-dropdown is-boxed">
-                  {navDashboards.map((d) => (
-                    <a
-                      key={d.uid}
-                      class={`navbar-item ${section === 'dashboards' && dashUid === d.uid ? 'is-active' : ''}`}
-                      onClick={() => openDashboard(d.uid)}
-                    >
-                      {translateDashboardTitle(lang, d.title)}
-                    </a>
-                  ))}
-                  <hr class="navbar-divider" />
-                  <a
-                    class={`navbar-item ${section === 'dashboards' && dashUid === 'monthly-report' ? 'is-active' : ''}`}
-                    onClick={() => openDashboard('monthly-report')}
-                  >
-                    {t(lang, 'nav.monthly_report')}
-                  </a>
+          <button
+            type="button"
+            class="tm-icon-btn is-hidden-desktop"
+            title={t(lang, 'common.close')}
+            onClick={() => setDrawerOpen(false)}
+          >
+            <NavIcon name="close" size={15} />
+          </button>
+        </div>
+
+        {activeCarObj && (
+          <div class="tm-car-switcher">
+            <div class="tm-car-head">
+              <TeslaVehicleSvg
+                model={activeCarObj.car.model}
+                exteriorColor={activeCarObj.car.exterior_color}
+                state={activeSummary?.state}
+                width={sidebarCollapsed ? 40 : 56}
+              />
+              <div class="tm-car-meta">
+                <div class="tm-car-name">
+                  {activeCarObj.car.name || activeCarObj.car.vin}
+                </div>
+                <div class="tm-car-sub is-tabular">
+                  {activeState ? activeState.label : '—'}
+                  {activeSummary?.battery_level != null ? ` · ${activeSummary.battery_level}%` : ''}
                 </div>
               </div>
-
-              <a
-                class={`navbar-item mr-4 ${section === 'geofences' ? 'is-active' : ''}`}
-                onClick={() => {
-                  setSection('geofences');
-                  setDashOpen(false);
-                  setBurgerOpen(false);
-                }}
-              >
-                {t(lang, 'nav.geofences')}
-              </a>
-
-              <a
-                class={`navbar-item mr-2 ${section === 'settings' ? 'is-active' : ''}`}
-                onClick={() => {
-                  setSection('settings');
-                  setDashOpen(false);
-                  setBurgerOpen(false);
-                }}
-              >
-                {t(lang, 'nav.settings')}
-              </a>
-
-              <a
-                class="navbar-item mr-2 is-size-7"
-                title={t(lang, 'nav.lang_title')}
-                onClick={() => toggleLanguage()}
-              >
-                {t(lang, 'nav.lang_toggle')}
-              </a>
             </div>
+
+            {!sidebarCollapsed && boot.cars.length > 1 && (
+              <div class="tm-car-pills" role="group" aria-label="Select vehicle">
+                {[...boot.cars]
+                  .sort((a, b) => Number(b.settings.enabled) - Number(a.settings.enabled) || a.car.id - b.car.id)
+                  .map((c) => {
+                    const isActive = c.car.id === activeCarId;
+                    const modelTag = c.car.model ? ` · ${c.car.model}` : '';
+                    return (
+                      <button
+                        key={c.car.id}
+                        type="button"
+                        class={`tm-car-pill ${isActive ? 'is-active' : ''}`}
+                        style={!c.settings.enabled ? { opacity: 0.6 } : undefined}
+                        title={
+                          (c.car.name || c.car.vin) +
+                          (!c.settings.enabled ? ` (${t(lang, 'common.disabled')})` : '')
+                        }
+                        onClick={() => setCarId(c.car.id)}
+                      >
+                        {(c.car.name || c.car.vin).slice(0, 10)}
+                        {modelTag}
+                      </button>
+                    );
+                  })}
+              </div>
+            )}
+          </div>
+        )}
+
+        <nav class="tm-nav-scroll" aria-label="Sidebar Navigation">
+          <div class="tm-nav-group">
+            <div class="tm-nav-group-title">{t(lang, 'nav.group_main')}</div>
+            <button
+              type="button"
+              class={`tm-nav-item ${section === 'home' ? 'is-active' : ''}`}
+              title={t(lang, 'nav.home')}
+              onClick={() => navigateSection('home', '#/')}
+            >
+              <NavIcon name="home" size={16} />
+              <span class="tm-nav-label">{t(lang, 'nav.home')}</span>
+            </button>
+            <button
+              type="button"
+              class={`tm-nav-item ${section === 'dashboards' && dashUid === 'monthly-report' ? 'is-active' : ''}`}
+              title={t(lang, 'nav.monthly_report')}
+              onClick={() => openDashboard('monthly-report')}
+            >
+              <NavIcon name="report" size={16} />
+              <span class="tm-nav-label">{t(lang, 'nav.monthly_report')}</span>
+            </button>
+          </div>
+
+          <div class="tm-nav-group">
+            <div class="tm-nav-group-title">{t(lang, 'nav.group_driving')}</div>
+            {DRIVING_GROUP.map((item) => {
+              const d = dashByUid.get(item.uid);
+              if (!d) return null;
+              const label = translateDashboardTitle(lang, d.title);
+              return (
+                <button
+                  key={item.uid}
+                  type="button"
+                  class={`tm-nav-item ${section === 'dashboards' && dashUid === item.uid ? 'is-active' : ''}`}
+                  title={label}
+                  onClick={() => openDashboard(item.uid)}
+                >
+                  <NavIcon name={item.icon} size={16} />
+                  <span class="tm-nav-label">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div class="tm-nav-group">
+            <div class="tm-nav-group-title">{t(lang, 'nav.group_charging')}</div>
+            {CHARGING_GROUP.map((item) => {
+              const d = dashByUid.get(item.uid);
+              if (!d) return null;
+              const label = translateDashboardTitle(lang, d.title);
+              return (
+                <button
+                  key={item.uid}
+                  type="button"
+                  class={`tm-nav-item ${section === 'dashboards' && dashUid === item.uid ? 'is-active' : ''}`}
+                  title={label}
+                  onClick={() => openDashboard(item.uid)}
+                >
+                  <NavIcon name={item.icon} size={16} />
+                  <span class="tm-nav-label">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div class="tm-nav-group">
+            <div class="tm-nav-group-title">{t(lang, 'nav.group_analytics')}</div>
+            {ANALYTICS_GROUP.map((item) => {
+              const d = dashByUid.get(item.uid);
+              if (!d) return null;
+              const label = translateDashboardTitle(lang, d.title);
+              return (
+                <button
+                  key={item.uid}
+                  type="button"
+                  class={`tm-nav-item ${section === 'dashboards' && dashUid === item.uid ? 'is-active' : ''}`}
+                  title={label}
+                  onClick={() => openDashboard(item.uid)}
+                >
+                  <NavIcon name={item.icon} size={16} />
+                  <span class="tm-nav-label">{label}</span>
+                </button>
+              );
+            })}
+            {extraCustomDashboards.map((d) => {
+              const label = translateDashboardTitle(lang, d.title);
+              return (
+                <button
+                  key={d.uid}
+                  type="button"
+                  class={`tm-nav-item ${section === 'dashboards' && dashUid === d.uid ? 'is-active' : ''}`}
+                  title={label}
+                  onClick={() => openDashboard(d.uid)}
+                >
+                  <NavIcon name="overview" size={16} />
+                  <span class="tm-nav-label">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div class="tm-nav-group">
+            <div class="tm-nav-group-title">{t(lang, 'nav.group_system')}</div>
+            <button
+              type="button"
+              class={`tm-nav-item ${section === 'geofences' ? 'is-active' : ''}`}
+              title={t(lang, 'nav.geofences')}
+              onClick={() => {
+                setGeoInit(null);
+                navigateSection('geofences', '#/geo-fences');
+              }}
+            >
+              <NavIcon name="geofence" size={16} />
+              <span class="tm-nav-label">{t(lang, 'nav.geofences')}</span>
+            </button>
+            {dashByUid.has('jchmDbInfo') && (
+              <button
+                type="button"
+                class={`tm-nav-item ${section === 'dashboards' && dashUid === 'jchmDbInfo' ? 'is-active' : ''}`}
+                title={translateDashboardTitle(lang, dashByUid.get('jchmDbInfo')!.title)}
+                onClick={() => openDashboard('jchmDbInfo')}
+              >
+                <NavIcon name="database" size={16} />
+                <span class="tm-nav-label">
+                  {translateDashboardTitle(lang, dashByUid.get('jchmDbInfo')!.title)}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              class={`tm-nav-item ${section === 'settings' ? 'is-active' : ''}`}
+              title={t(lang, 'nav.settings')}
+              onClick={() => navigateSection('settings', '#/settings')}
+            >
+              <NavIcon name="settings" size={16} />
+              <span class="tm-nav-label">{t(lang, 'nav.settings')}</span>
+            </button>
+          </div>
+        </nav>
+
+        <div class="tm-sidebar-footer">
+          <div class="tm-footer-actions">
+            <button
+              type="button"
+              class="tm-mini-btn"
+              title={resolvedThemeMode === 'dark' ? t(lang, 'nav.theme_light') : t(lang, 'nav.theme_dark')}
+              onClick={toggleThemeMode}
+            >
+              <NavIcon name={resolvedThemeMode === 'dark' ? 'sun' : 'moon'} size={14} />
+              <span class="tm-footer-label">
+                {resolvedThemeMode === 'dark' ? t(lang, 'nav.theme_light') : t(lang, 'nav.theme_dark')}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              class="tm-mini-btn"
+              title={t(lang, 'nav.lang_title')}
+              onClick={() => toggleLanguage()}
+            >
+              <NavIcon name="globe" size={14} />
+              <span class="tm-footer-label">{t(lang, 'nav.lang_toggle')}</span>
+            </button>
           </div>
         </div>
-      </nav>
+      </aside>
 
-      <main role="main" class="section">
-        <div class={section === 'dashboards' ? 'container is-fluid tm-dash-container' : 'container'}>
-          {section === 'home' && (
-            <HomeView
-              bootstrap={boot}
-              summaries={summaries}
-              lang={lang}
-              onRefreshBootstrap={refreshBootstrap}
-              onOpenDashboard={openDashboard}
-            />
-          )}
+      <div class="tm-main">
+        <header class="tm-mobile-bar">
+          <div class="is-flex is-align-items-center" style={{ gap: '0.55rem', minWidth: 0 }}>
+            <button
+              type="button"
+              class="tm-icon-btn"
+              aria-label={t(lang, 'nav.menu')}
+              onClick={() => setDrawerOpen(true)}
+            >
+              <NavIcon name="menu" size={16} />
+            </button>
+            <TeslaBrandEmblem size={20} />
+            <strong class="is-size-6 is-truncated">{mobilePageTitle}</strong>
+          </div>
+          <div class="is-flex is-align-items-center" style={{ gap: '0.35rem' }}>
+            <button type="button" class="tm-icon-btn" onClick={toggleThemeMode}>
+              <NavIcon name={resolvedThemeMode === 'dark' ? 'sun' : 'moon'} size={15} />
+            </button>
+            <button type="button" class="tm-mini-btn" onClick={() => toggleLanguage()}>
+              {t(lang, 'nav.lang_toggle')}
+            </button>
+          </div>
+        </header>
 
-          {section === 'dashboards' && (
-            <DashboardsHost
-              uid={dashUid}
-              dashboards={dashList}
-              carId={activeCarId}
-              cars={boot.cars}
-              settings={boot.settings}
-              lang={lang}
-              onNavigateHome={() => setSection('home')}
-              onSelectDashboard={(u) => setDashUid(u)}
-              onSelectCarId={(cid) => setCarId(cid)}
-            />
-          )}
+        <main role="main" class="tm-content">
+          {mainViews}
+        </main>
 
-          {section === 'geofences' && (
-            <GeofencesView
-              geofences={boot.geofences}
-              summaries={summaries}
-              lang={lang}
-              onNavigateHome={() => setSection('home')}
-              onUpdated={refreshBootstrap}
-            />
-          )}
-
-          {section === 'settings' && (
-            <SettingsView
-              bootstrap={boot}
-              selectedCarId={activeCarId}
-              styleTheme={styleTheme}
-              lang={lang}
-              onChangeLang={toggleLanguage}
-              onChangeStyleTheme={setStyleTheme}
-              onSelectCarId={(cid) => setCarId(cid)}
-              onNavigateHome={() => setSection('home')}
-              onUpdated={refreshBootstrap}
-            />
-          )}
-        </div>
-      </main>
-
-      <footer class="footer">
-        <div class="content has-text-centered is-size-7">
-          {t(lang, 'footer.tagline')}
-        </div>
-      </footer>
-    </>
+        <footer class="footer">
+          <div class="content has-text-centered is-size-7">
+            {t(lang, 'footer.tagline')}
+          </div>
+        </footer>
+      </div>
+    </div>
   );
 }

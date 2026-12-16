@@ -9,8 +9,10 @@
         try {
           var mode = localStorage.getItem('tm-theme-mode') || 'system';
           var style = localStorage.getItem('tm-theme-style') || 'default';
+          var density = localStorage.getItem('tm-density') || 'comfortable';
           var lang = localStorage.getItem('tm-lang');
           if (lang) document.documentElement.lang = lang;
+          document.documentElement.setAttribute('data-density', density);
           var resolved =
             mode === 'light' || mode === 'dark'
               ? mode
@@ -25,6 +27,7 @@
       })();
     </script>
     <meta name="theme-color" content="#191c20" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='2' width='28' height='28' rx='8' fill='%232563eb'/%3E%3Cpath d='M8.5 11.2C11.2 9.4 20.8 9.4 23.5 11.2L22.2 13.6C19.8 12.6 17.8 12.4 16 12.4C14.2 12.4 12.2 12.6 9.8 13.6L8.5 11.2Z' fill='%23fff'/%3E%3Cpath d='M14.2 13.8H17.8L16.5 23.2H15.5Z' fill='%23fff'/%3E%3Ccircle cx='24.5' cy='7.5' r='2.3' fill='%2334d399'/%3E%3C/svg%3E" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <title>Home · TeslaMate</title>
   </head>

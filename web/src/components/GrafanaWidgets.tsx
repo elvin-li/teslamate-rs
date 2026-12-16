@@ -4,6 +4,7 @@ import type { OverviewStateSpan, TimeRangeQuery, VehicleSummary } from '../lib/a
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../lib/coords';
 import { addBaseTileLayer } from '../lib/tiles';
 import { Lang, t, translateVehicleState } from '../lib/i18n';
+import { StatusPill } from './TeslaIcons';
 
 /** Official TeslaMate wordmark SVG from elixir/priv/static/images/logo.svg */
 export function TmLogoSvg({ height = 16 }: { height?: number }) {
@@ -43,73 +44,91 @@ function StatusIcon({
 
 export function CarStatusIcons({ car, lang = 'en' }: { car: VehicleSummary; lang?: Lang }) {
   return (
-    <div class="icons is-flex is-align-items-center" style={{ gap: '0.25rem', flexWrap: 'wrap' }}>
+    <div class="icons is-flex is-align-items-center" style={{ gap: '0.32rem', flexWrap: 'wrap' }}>
       {car.is_climate_on && (
-        <StatusIcon
+        <StatusPill
           title={car.is_preconditioning ? t(lang, 'icon.preconditioning') : t(lang, 'icon.climate')}
-          colorClass="has-text-info"
-          path="M12 2a3 3 0 0 1 3 3c0 1.4-1 2.6-2.3 2.9l-.2 2.4l2.1-1.2a3 3 0 1 1 3 5.2c-1.2.7-2.7.4-3.6-.6l-2-1.2v2.4a3 3 0 1 1-2 0v-2.4l-2 1.2a3 3 0 1 1-3-5.2l2.1 1.2-.2-2.4A3 3 0 0 1 12 2Z"
-        />
+          tone="info"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+            <path d="M12 2v20M5.2 6l13.6 12M18.8 6L5.2 18" />
+          </svg>
+        </StatusPill>
       )}
       {car.sentry_mode && (
-        <StatusIcon
-          title={t(lang, 'icon.sentry')}
-          colorClass="has-text-danger"
-          path="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5M12 17a5 5 0 1 1 0-10a5 5 0 0 1 0 10m0-8a3 3 0 1 0 0 6a3 3 0 0 0 0-6Z"
-        />
+        <StatusPill title={t(lang, 'icon.sentry')} tone="danger">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+            <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="2" />
+            <circle cx="12" cy="12" r="4" fill="#ef4444" />
+            <circle cx="13.2" cy="10.8" r="1.2" fill="#ffffff" />
+          </svg>
+        </StatusPill>
       )}
       {car.plugged_in && (
-        <StatusIcon
+        <StatusPill
           title={car.charge_port_door_open ? t(lang, 'icon.plugged_open') : t(lang, 'icon.plugged')}
-          colorClass="has-text-success"
-          path="M16 7V3h-2v4h-4V3H8v4C6.9 7 6 7.9 6 9v5.5L9.5 18v3h5v-3l3.5-3.5V9c0-1.1-.9-2-2-2Z"
-        />
+          tone="success"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M9 3v4m6-4v4M7 7h10v3.5a5 5 0 0 1-10 0V7Zm5 8.5V21" />
+          </svg>
+        </StatusPill>
       )}
       {car.doors_open && (
-        <StatusIcon
-          title={t(lang, 'icon.doors_open')}
-          colorClass="has-text-warning"
-          path="M19 19V5a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v14H3v2h18v-2h-2m-4-6h-2v-2h2v2Z"
-        />
+        <StatusPill title={t(lang, 'icon.doors_open')} tone="warning">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M6 20V5a2 2 0 0 1 2-2h6l4 4v13H6Zm10-7h.01" />
+          </svg>
+        </StatusPill>
       )}
       {car.windows_open && (
-        <StatusIcon
-          title={t(lang, 'icon.windows_open')}
-          colorClass="has-text-warning"
-          path="M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2m0 16H5v-6h14v6m0-8H5V5h14v6Z"
-        />
+        <StatusPill title={t(lang, 'icon.windows_open')} tone="warning">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <rect x="4" y="4" width="16" height="16" rx="2" />
+            <path d="M4 12h16M12 4v8" />
+          </svg>
+        </StatusPill>
       )}
       {(car.trunk_open || car.frunk_open) && (
-        <StatusIcon
+        <StatusPill
           title={car.trunk_open ? t(lang, 'icon.trunk_open') : t(lang, 'icon.frunk_open')}
-          colorClass="has-text-warning"
-          path="M18.92 6.01C18.72 5.42 18.16 5 17.5 5h-11c-.66 0-1.21.42-1.42 1.01L3 12v8a1 1 0 0 0 1 1h1a1 1 0 0 0 1-1v-1h12v1a1 1 0 0 0 1 1h1a1 1 0 0 0 1-1v-8l-2.08-5.99M6.5 16a1.5 1.5 0 1 1 0-3a1.5 1.5 0 0 1 0 3m11 0a1.5 1.5 0 1 1 0-3a1.5 1.5 0 0 1 0 3M5 11l1.5-4.5h11L19 11H5Z"
-        />
+          tone="warning"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M4 15h16l-2-5H6l-2 5Zm0 0v3m16-3v3M8 10V6l6-2" />
+          </svg>
+        </StatusPill>
       )}
       {car.locked !== null && (
-        <StatusIcon
+        <StatusPill
           title={car.locked ? t(lang, 'icon.locked') : t(lang, 'icon.unlocked')}
-          colorClass={car.locked ? '' : 'has-text-warning'}
-          path={
-            car.locked
-              ? 'M12 1a5 5 0 0 1 5 5v3h1a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h1V6a5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3v3h6V6a3 3 0 0 0-3-3Z'
-              : 'M18 1a5 5 0 0 1 5 5v3h-2V6a3 3 0 0 0-6 0v3h1a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h9V6a5 5 0 0 1 5-5Z'
-          }
-        />
+          tone={car.locked ? 'neutral' : 'warning'}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            {car.locked ? (
+              <path d="M7 11V7a5 5 0 0 1 10 0v4M5 11h14v9H5v-9Z" />
+            ) : (
+              <path d="M7 11V7a5 5 0 0 1 9.5-2M5 11h14v9H5v-9Z" />
+            )}
+          </svg>
+        </StatusPill>
       )}
       {car.update_available && (
-        <StatusIcon
+        <StatusPill
           title={`${t(lang, 'icon.update')}${car.update_version ? `: ${car.update_version}` : ''}`}
-          colorClass="has-text-success"
-          path="M12 2a10 10 0 1 0 0 20a10 10 0 0 0 0-20m1 10h3l-4 4l-4-4h3V8h2v4Z"
-        />
+          tone="success"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M12 4v10m0 0-4-4m4 4 4-4M5 18h14" />
+          </svg>
+        </StatusPill>
       )}
       {!car.healthy && (
-        <StatusIcon
-          title={t(lang, 'icon.unhealthy')}
-          colorClass="has-text-danger"
-          path="M13 13h-2V7h2m0 10h-2v-2h2M12 2L1 21h22L12 2Z"
-        />
+        <StatusPill title={t(lang, 'icon.unhealthy')} tone="danger">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M12 9v4m0 4h.01M10.3 3.9 2.2 18a2 2 0 0 0 1.7 3h16.2a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+          </svg>
+        </StatusPill>
       )}
     </div>
   );
@@ -153,45 +172,118 @@ export function StateTimelinePanel({
   title = 'States',
   spans,
   lang = 'en',
+  height = 104,
 }: {
   title?: string;
   spans: OverviewStateSpan[];
   lang?: Lang;
+  height?: number;
 }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [hoverInfo, setHoverInfo] = useState<string | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !spans.length) return;
+
+    const draw = () => {
+      const parent = canvas.parentElement;
+      const cssW = Math.max(240, parent?.clientWidth || canvas.clientWidth || 600);
+      const cssH = 26;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      canvas.width = Math.floor(cssW * dpr);
+      canvas.height = Math.floor(cssH * dpr);
+      canvas.style.width = `${cssW}px`;
+      canvas.style.height = `${cssH}px`;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, cssW, cssH);
+
+      const minMs = spans[0].start_ms;
+      const maxMs = Math.max(...spans.map((s) => s.end_ms), minMs + 1);
+      const total = Math.max(1, maxMs - minMs);
+
+      for (const s of spans) {
+        const x0 = ((s.start_ms - minMs) / total) * cssW;
+        const x1 = ((s.end_ms - minMs) / total) * cssW;
+        const w = Math.max(1.2, x1 - x0);
+        ctx.fillStyle = STATE_COLORS[s.state] || '#5794f2';
+        ctx.fillRect(x0, 0, w, cssH);
+      }
+    };
+
+    draw();
+    const ro = new ResizeObserver(draw);
+    if (canvas.parentElement) ro.observe(canvas.parentElement);
+    return () => ro.disconnect();
+  }, [spans]);
+
   if (!spans.length) {
     return (
-      <div class="gf-panel">
-        <div class="gf-panel-title">{title}</div>
+      <div class="gf-panel" style={{ height: '100%' }}>
+        {title && <div class="gf-panel-head"><div class="gf-panel-title">{title}</div></div>}
         <div class="is-size-7 has-text-centered py-4 has-text-grey">{t(lang, 'common.no_data')}</div>
       </div>
     );
   }
+
   const minMs = spans[0].start_ms;
   const maxMs = Math.max(...spans.map((s) => s.end_ms), minMs + 1);
-  const total = maxMs - minMs;
+  const presentStates = Array.from(new Set(spans.map((s) => s.state)));
+  const legendKeys = presentStates.length ? presentStates : Object.keys(STATE_COLORS);
+
+  function onMouseMove(e: MouseEvent) {
+    const canvas = canvasRef.current;
+    if (!canvas || !spans.length) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ts = minMs + ratio * (maxMs - minMs);
+    // Binary search or scan last span starting <= ts
+    let lo = 0;
+    let hi = spans.length - 1;
+    let hit = spans[0];
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (spans[mid].start_ms <= ts) {
+        hit = spans[mid];
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const mins = Math.max(1, Math.round((hit.end_ms - hit.start_ms) / 60_000));
+    const stLbl = translateVehicleState(lang, hit.state).label;
+    setHoverInfo(`${stLbl} · ${new Date(hit.start_ms).toLocaleString()} (${mins} min)`);
+  }
 
   return (
-    <div class="gf-panel">
-      <div class="gf-panel-title">{title}</div>
-      <div class="gf-state-ribbon">
-        {spans.map((s, idx) => {
-          const pct = Math.max(0.25, ((s.end_ms - s.start_ms) / total) * 100);
-          return (
-            <div
-              key={`${s.start_ms}-${idx}`}
-              style={{
-                width: `${pct}%`,
-                backgroundColor: STATE_COLORS[s.state] || '#5794f2',
-              }}
-              title={`${translateVehicleState(lang, s.state).label}: ${new Date(s.start_ms).toLocaleString()} → ${new Date(s.end_ms).toLocaleString()}`}
-            />
-          );
-        })}
+    <div class="gf-panel" style={{ height: '100%', minHeight: `${Math.min(96, height)}px`, justifyContent: 'space-between' }}>
+      {title && (
+        <div class="gf-panel-head">
+          <div class="gf-panel-title">{title}</div>
+        </div>
+      )}
+      <div style={{ width: '100%' }}>
+        <div class="gf-state-ribbon" style={{ position: 'relative' }}>
+          <canvas
+            ref={canvasRef}
+            onMouseMove={onMouseMove}
+            onMouseLeave={() => setHoverInfo(null)}
+            style={{ display: 'block', cursor: 'crosshair' }}
+          />
+        </div>
+        <div class="is-flex is-justify-content-space-between is-size-7 has-text-grey mt-1 is-tabular" style={{ fontSize: '0.68rem' }}>
+          <span>{new Date(minMs).toLocaleDateString()} {new Date(minMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+          <span class="has-text-weight-medium" style={{ color: 'var(--bulma-text-strong)' }}>{hoverInfo || ''}</span>
+          <span>{new Date(maxMs).toLocaleDateString()} {new Date(maxMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+        </div>
       </div>
-      <div class="is-flex is-flex-wrap-wrap mt-2 is-size-7" style={{ gap: '0.75rem' }}>
-        {Object.entries(STATE_COLORS).map(([k, col]) => (
+      <div class="is-flex is-flex-wrap-wrap mt-1 is-size-7" style={{ gap: '0.65rem' }}>
+        {legendKeys.map((k) => (
           <span key={k} class="is-inline-flex is-align-items-center" style={{ gap: '0.3rem' }}>
-            <span style={{ width: '9px', height: '9px', background: col, borderRadius: '2px', display: 'inline-block' }} />
+            <span style={{ width: '9px', height: '9px', background: STATE_COLORS[k] || '#5794f2', borderRadius: '2px', display: 'inline-block' }} />
             <span>{translateVehicleState(lang, k).label}</span>
           </span>
         ))}
@@ -202,10 +294,12 @@ export function StateTimelinePanel({
 
 export function TimeRangeBar({
   value,
+  defaultRangeKey,
   onChange,
   lang = 'en',
 }: {
   value: TimeRangeQuery;
+  defaultRangeKey?: string;
   onChange: (next: TimeRangeQuery) => void;
   lang?: Lang;
 }) {
@@ -221,17 +315,28 @@ export function TimeRangeBar({
   const [fromIn, setFromIn] = useState(value.from || '');
   const [toIn, setToIn] = useState(value.to || '');
 
+  useEffect(() => {
+    setFromIn(value.from || '');
+    setToIn(value.to || '');
+  }, [value.from, value.to]);
+
+  const activeKey = value.range || defaultRangeKey || '30d';
+
   return (
-    <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.5rem' }}>
+    <div class="is-flex is-flex-wrap-wrap is-align-items-center" style={{ gap: '0.45rem' }}>
       <div class="buttons has-addons mb-0">
         {presets.map((p) => {
-          const active = (value.range || '90d') === p.key && !value.from;
+          const active = activeKey === p.key && !value.from && !value.to;
           return (
             <button
               key={p.key}
               type="button"
               class={`button is-small mb-0 ${active ? 'is-link is-selected' : ''}`}
-              onClick={() => onChange({ range: p.key })}
+              onClick={() => {
+                setFromIn('');
+                setToIn('');
+                onChange({ range: p.key });
+              }}
             >
               {p.label}
             </button>
@@ -245,6 +350,7 @@ export function TimeRangeBar({
             class="input is-small"
             value={fromIn}
             onInput={(e) => setFromIn((e.target as HTMLInputElement).value)}
+            onChange={(e) => setFromIn((e.target as HTMLInputElement).value)}
           />
         </div>
         <div class="control">
@@ -253,11 +359,13 @@ export function TimeRangeBar({
             class="input is-small"
             value={toIn}
             onInput={(e) => setToIn((e.target as HTMLInputElement).value)}
+            onChange={(e) => setToIn((e.target as HTMLInputElement).value)}
           />
         </div>
         <div class="control">
           <button
             type="button"
+            disabled={!fromIn && !toIn}
             class="button is-small"
             onClick={() => {
               if (fromIn || toIn) {
@@ -317,8 +425,23 @@ export function OsmMap({
   const tileRef = useRef<L.TileLayer | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
   const cursorMarkerRef = useRef<L.CircleMarker | null>(null);
-  const [gcj02, setGcj02] = useState(initialGcj02);
+  const canvasRendererRef = useRef<L.Canvas | null>(null);
+  const [gcj02, setGcj02] = useState(
+    () =>
+      initialGcj02 ||
+      (typeof localStorage !== 'undefined' && localStorage.getItem('tm-map-gcj') === '1')
+  );
   const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    const syncPref = () => {
+      if (typeof localStorage !== 'undefined') {
+        setGcj02(localStorage.getItem('tm-map-gcj') === '1');
+      }
+    };
+    window.addEventListener('tm-map-gcj-change', syncPref);
+    return () => window.removeEventListener('tm-map-gcj-change', syncPref);
+  }, []);
 
   const gcjRef = useRef(gcj02);
   gcjRef.current = gcj02;
@@ -332,10 +455,15 @@ export function OsmMap({
     const el = hostRef.current;
     if (!el || mapRef.current) return;
     const initCenter = center ? toMapCoord(center[0], center[1]) : ([31.23, 121.47] as [number, number]);
+    const canvasRenderer = L.canvas({ padding: 0.5 });
+    canvasRendererRef.current = canvasRenderer;
     const map = L.map(el, {
       center: initCenter,
       zoom,
       preferCanvas: true,
+      renderer: canvasRenderer,
+      zoomAnimation: false,
+      fadeAnimation: false,
       attributionControl: true,
     });
     tileRef.current = addBaseTileLayer(map, gcj02);
@@ -353,24 +481,35 @@ export function OsmMap({
     }
 
     let alive = true;
-    const ro = new ResizeObserver(() => {
+    const kickSize = () => {
       if (!alive || !mapRef.current) return;
       try {
         map.invalidateSize({ animate: false });
       } catch {
         // ignore torn-down map
       }
-    });
+    };
+    const ro = new ResizeObserver(kickSize);
     ro.observe(el);
+    const raf = requestAnimationFrame(kickSize);
+    const mountTimer = window.setTimeout(kickSize, 180);
 
     return () => {
       alive = false;
+      cancelAnimationFrame(raf);
+      window.clearTimeout(mountTimer);
       ro.disconnect();
       mapRef.current = null;
       tileRef.current = null;
       layerGroupRef.current = null;
       cursorMarkerRef.current = null;
+      const cr = canvasRendererRef.current as any;
+      canvasRendererRef.current = null;
       try {
+        if (cr?._redrawRequest) {
+          L.Util.cancelAnimFrame(cr._redrawRequest);
+          cr._redrawRequest = null;
+        }
         map.stop();
         map.off();
         map.remove();
@@ -473,13 +612,33 @@ export function OsmMap({
       if (mapRef.current === map) {
         try {
           map.invalidateSize({ animate: false });
+          if (boundsPts.length >= 2) {
+            map.fitBounds(L.latLngBounds(boundsPts), { padding: [20, 20], maxZoom: 15, animate: false });
+          } else if (boundsPts.length === 1) {
+            map.setView(boundsPts[0], zoom, { animate: false });
+          } else if (center) {
+            map.setView(toMapCoord(center[0], center[1]), zoom, { animate: false });
+          }
         } catch {
           // ignore
         }
       }
-    }, 60);
+    }, 100);
     return () => window.clearTimeout(t);
   }, [center?.[0], center?.[1], heading, circleMeters, polyline, polylines, pins, gcj02, zoom, expanded]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const t = window.setTimeout(() => {
+      try {
+        map.invalidateSize({ animate: false });
+      } catch {
+        // ignore
+      }
+    }, 80);
+    return () => window.clearTimeout(t);
+  }, [height, expanded]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -512,8 +671,8 @@ export function OsmMap({
         expanded
           ? undefined
           : fillParent
-          ? { minHeight: `${height}px`, height: '100%' }
-          : { height: `${height}px` }
+          ? { minHeight: `${height}px`, height: '100%', flex: 1 }
+          : { height: `${height}px`, flex: 1 }
       }
     >
       <div

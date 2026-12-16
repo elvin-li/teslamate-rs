@@ -16,15 +16,22 @@ import {
   triggerImport,
 } from '../lib/api';
 import { DataManagementView } from './DataManagementView';
+import { THEME_SWATCHES } from '../App';
 import { Lang, t, translateDashboardTitle } from '../lib/i18n';
 
 interface Props {
   bootstrap: BootstrapData;
   selectedCarId: number;
   styleTheme: string;
+  density: 'comfortable' | 'compact';
+  navLayout: 'sidebar' | 'classic';
+  defaultGcj: boolean;
   lang: Lang;
   onChangeLang: (lang: Lang) => Promise<void>;
   onChangeStyleTheme: (style: string) => void;
+  onChangeDensity: (d: 'comfortable' | 'compact') => void;
+  onChangeNavLayout: (l: 'sidebar' | 'classic') => void;
+  onChangeDefaultGcj: (gcj: boolean) => void;
   onSelectCarId: (carId: number) => void;
   onNavigateHome: () => void;
   onUpdated: () => Promise<void>;
@@ -43,9 +50,15 @@ export function SettingsView({
   bootstrap,
   selectedCarId,
   styleTheme,
+  density,
+  navLayout,
+  defaultGcj,
   lang,
   onChangeLang,
   onChangeStyleTheme,
+  onChangeDensity,
+  onChangeNavLayout,
+  onChangeDefaultGcj,
   onSelectCarId,
   onNavigateHome,
   onUpdated,
@@ -418,8 +431,8 @@ export function SettingsView({
                         value={lang}
                         onChange={(e) => onChangeLang((e.target as HTMLSelectElement).value as Lang)}
                       >
-                        <option value="en">Language: English</option>
-                        <option value="zh">语言：简体中文</option>
+                        <option value="en">English</option>
+                        <option value="zh">简体中文</option>
                       </select>
                     </div>
                   </div>
@@ -435,19 +448,103 @@ export function SettingsView({
                       </select>
                     </div>
                   </div>
-                  <div class="control">
-                    <div class="select">
-                      <select
-                        value={styleTheme}
-                        onChange={(e) => onChangeStyleTheme((e.target as HTMLSelectElement).value)}
-                      >
-                        <option value="default">{t(lang, 'set.style_default')}</option>
-                        <option value="midnight">{t(lang, 'set.style_midnight')}</option>
-                        <option value="nord">{t(lang, 'set.style_nord')}</option>
-                        <option value="amber">{t(lang, 'set.style_amber')}</option>
-                      </select>
-                    </div>
-                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="field is-horizontal">
+              <div class="field-label is-normal">
+                <label class="label">{t(lang, 'set.palette')}</label>
+              </div>
+              <div class="field-body">
+                <div class="tm-theme-grid" style={{ width: '100%' }}>
+                  {THEME_SWATCHES.map((sw) => (
+                    <button
+                      key={sw.id}
+                      type="button"
+                      class={`tm-theme-card ${styleTheme === sw.id ? 'is-active' : ''}`}
+                      onClick={() => onChangeStyleTheme(sw.id)}
+                    >
+                      <span class="tm-theme-preview" aria-hidden="true">
+                        <span style={{ backgroundColor: sw.bgDark }} />
+                        <span style={{ backgroundColor: sw.surfaceDark }} />
+                        <span style={{ backgroundColor: sw.color }} />
+                      </span>
+                      <span>{t(lang, sw.labelKey)}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div class="field is-horizontal center-vertically">
+              <div class="field-label is-normal">
+                <label class="label">{t(lang, 'set.nav_layout')}</label>
+              </div>
+              <div class="field-body">
+                <div class="buttons has-addons mb-0">
+                  <button
+                    type="button"
+                    class={`button is-small mb-0 ${navLayout === 'sidebar' ? 'is-link is-selected' : ''}`}
+                    onClick={() => onChangeNavLayout('sidebar')}
+                  >
+                    {t(lang, 'set.layout_sidebar')}
+                  </button>
+                  <button
+                    type="button"
+                    class={`button is-small mb-0 ${navLayout === 'classic' ? 'is-link is-selected' : ''}`}
+                    onClick={() => onChangeNavLayout('classic')}
+                  >
+                    {t(lang, 'set.layout_classic')}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="field is-horizontal center-vertically">
+              <div class="field-label is-normal">
+                <label class="label">{t(lang, 'set.density')}</label>
+              </div>
+              <div class="field-body">
+                <div class="buttons has-addons mb-0">
+                  <button
+                    type="button"
+                    class={`button is-small mb-0 ${density === 'comfortable' ? 'is-link is-selected' : ''}`}
+                    onClick={() => onChangeDensity('comfortable')}
+                  >
+                    {t(lang, 'set.density_comfortable')}
+                  </button>
+                  <button
+                    type="button"
+                    class={`button is-small mb-0 ${density === 'compact' ? 'is-link is-selected' : ''}`}
+                    onClick={() => onChangeDensity('compact')}
+                  >
+                    {t(lang, 'set.density_compact')}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="field is-horizontal center-vertically">
+              <div class="field-label is-normal">
+                <label class="label">{t(lang, 'set.map_coord')}</label>
+              </div>
+              <div class="field-body">
+                <div class="buttons has-addons mb-0">
+                  <button
+                    type="button"
+                    class={`button is-small mb-0 ${!defaultGcj ? 'is-link is-selected' : ''}`}
+                    onClick={() => onChangeDefaultGcj(false)}
+                  >
+                    {t(lang, 'set.map_wgs')}
+                  </button>
+                  <button
+                    type="button"
+                    class={`button is-small mb-0 ${defaultGcj ? 'is-link is-selected' : ''}`}
+                    onClick={() => onChangeDefaultGcj(true)}
+                  >
+                    {t(lang, 'set.map_gcj')}
+                  </button>
                 </div>
               </div>
             </div>
@@ -522,7 +619,7 @@ export function SettingsView({
 
             <div class="field is-horizontal center-vertically">
               <div class="field-label is-normal">
-                <label class="label">Base URL</label>
+                <label class="label">{t(lang, 'set.base_url_label')}</label>
               </div>
               <div class="field-body">
                 <input
@@ -545,15 +642,16 @@ export function SettingsView({
         <div class="columns">
           <div class="column is-6">
             <div class="box">
-              <h2 class="title is-5 mb-2">Tesla Account Tokens (Cloak AES.GCM.V1)</h2>
+              <h2 class="title is-5 mb-2">{t(lang, 'auth.title')}</h2>
               <p class="is-size-7 mb-3">
-                Status:{' '}
-                <strong class={bootstrap.token_status.has_tokens ? 'has-text-success' : 'has-text-danger'}>
-                  {bootstrap.token_status.has_tokens ? 'Signed in' : 'No tokens'}
-                </strong>{' '}
-                · Vault:{' '}
+                {bootstrap.token_status.has_tokens ? (
+                  <strong class="has-text-success">{t(lang, 'auth.signed_in')}</strong>
+                ) : (
+                  <strong class="has-text-danger">{t(lang, 'auth.not_signed_in')}</strong>
+                )}{' '}
+                · {t(lang, 'auth.vault_status')}:{' '}
                 <strong class={bootstrap.token_status.encryption_configured ? 'has-text-success' : 'has-text-warning'}>
-                  {bootstrap.token_status.encryption_configured ? 'Encrypted' : 'ENCRYPTION_KEY unset'}
+                  {bootstrap.token_status.encryption_configured ? t(lang, 'auth.encrypted') : t(lang, 'auth.unconfigured')}
                 </strong>
               </p>
 
@@ -563,7 +661,7 @@ export function SettingsView({
                     type="password"
                     required
                     class="input is-small is-tabular"
-                    placeholder="Tesla OAuth Access Token"
+                    placeholder={t(lang, 'auth.paste_access')}
                     value={accessToken}
                     onInput={(e) => setAccessToken((e.target as HTMLInputElement).value)}
                   />
@@ -573,14 +671,14 @@ export function SettingsView({
                     type="password"
                     required
                     class="input is-small is-tabular"
-                    placeholder="Tesla OAuth Refresh Token"
+                    placeholder={t(lang, 'auth.paste_refresh')}
                     value={refreshToken}
                     onInput={(e) => setRefreshToken((e.target as HTMLInputElement).value)}
                   />
                 </div>
                 <div class="buttons">
                   <button type="submit" disabled={busy} class="button is-small is-link">
-                    Save Tokens
+                    {t(lang, 'auth.save_btn')}
                   </button>
                   <button
                     type="button"
@@ -591,7 +689,7 @@ export function SettingsView({
                       try {
                         await api.refreshTokens();
                         await onUpdated();
-                        setMsg('Access token refreshed.');
+                        setMsg(lang === 'zh' ? '已刷新访问令牌。' : 'Access token refreshed.');
                       } catch (e: any) {
                         setMsg(e?.message || String(e));
                       } finally {
@@ -599,25 +697,25 @@ export function SettingsView({
                       }
                     }}
                   >
-                    Refresh Now
+                    {t(lang, 'auth.refresh_now')}
                   </button>
                   <button
                     type="button"
                     disabled={busy || !bootstrap.token_status.has_tokens}
                     class="button is-small is-danger is-light"
                     onClick={async () => {
-                      if (!confirm('Sign out and clear stored tokens?')) return;
+                      if (!confirm(t(lang, 'auth.sign_out_confirm'))) return;
                       setBusy(true);
                       try {
                         await api.clearTokens();
                         await onUpdated();
-                        setMsg('Tokens cleared.');
+                        setMsg(lang === 'zh' ? '已清除存储的令牌。' : 'Tokens cleared.');
                       } finally {
                         setBusy(false);
                       }
                     }}
                   >
-                    Sign Out
+                    {t(lang, 'auth.sign_out')}
                   </button>
                 </div>
               </form>
@@ -626,17 +724,21 @@ export function SettingsView({
 
           <div class="column is-6">
             <div class="box">
-              <h2 class="title is-5 mb-2">TeslaFi CSV Import</h2>
+              <h2 class="title is-5 mb-2">{t(lang, 'auth.import_title')}</h2>
               {!imp ? (
-                <p class="is-size-7 has-text-grey">Checking import directory…</p>
+                <p class="is-size-7 has-text-grey">{t(lang, 'auth.import_checking')}</p>
               ) : (
                 <div>
                   <p class="is-size-7 mb-2">
-                    Directory: <code>{imp.import_dir || 'Disabled (set IMPORT_DIR)'}</code>
+                    {t(lang, 'auth.import_dir')}：<code>{imp.import_dir || t(lang, 'auth.import_disabled')}</code>
                   </p>
                   <p class="is-size-7 has-text-grey mb-3">
-                    Status: {imp.status || 'idle'} · Available: {imp.available_files ?? 0} · Completed:{' '}
-                    {imp.completed_files ?? 0} · Pending: {imp.pending_files ?? 0}
+                    {t(lang, 'auth.import_status', {
+                      status: imp.status || 'idle',
+                      avail: imp.available_files ?? 0,
+                      done: imp.completed_files ?? 0,
+                      pending: imp.pending_files ?? 0,
+                    })}
                   </p>
                   <button
                     type="button"
@@ -653,7 +755,7 @@ export function SettingsView({
                       }
                     }}
                   >
-                    {imp.running ? 'Importing…' : 'Run CSV Import'}
+                    {imp.running ? t(lang, 'auth.import_running') : t(lang, 'auth.import_btn')}
                   </button>
                 </div>
               )}
@@ -720,8 +822,13 @@ export function SettingsView({
                 </div>
                 {cloudProg.chunks_total > 0 && (
                   <div class="mt-1 is-tabular">
-                    Chunks: {cloudProg.chunks_total} ({cloudProg.chunks_reused} reused, {cloudProg.chunks_uploaded} uploaded) · Dedup:{' '}
-                    <strong>{cloudProg.dedup_pct.toFixed(1)}%</strong> · Uploaded delta: {fmtBytes(cloudProg.bytes_uploaded)}
+                    {t(lang, 'cloud.chunks_stat', {
+                      total: cloudProg.chunks_total,
+                      reused: cloudProg.chunks_reused,
+                      up: cloudProg.chunks_uploaded,
+                      dedup: cloudProg.dedup_pct.toFixed(1),
+                      bytes: fmtBytes(cloudProg.bytes_uploaded),
+                    })}
                   </div>
                 )}
               </div>
@@ -770,7 +877,7 @@ export function SettingsView({
                   {cloudForm.provider === 'gcs' && (
                     <>
                       <div class="column is-4">
-                        <label class="label is-small">GCS Bucket</label>
+                        <label class="label is-small">{t(lang, 'cloud.bucket')}</label>
                         <input
                           type="text"
                           class="input is-small"
@@ -781,14 +888,14 @@ export function SettingsView({
                       <div class="column is-8">
                         <label class="label is-small">
                           Service Account JSON{' '}
-                          {cloudCfg.has_gcs_service_account_json && <span class="tag is-success is-light">Saved</span>}
+                          {cloudCfg.has_gcs_service_account_json && <span class="tag is-success is-light">{t(lang, 'cloud.saved')}</span>}
                         </label>
                         <textarea
                           rows={2}
                           class="textarea is-small is-tabular"
                           placeholder={
                             cloudCfg.has_gcs_service_account_json
-                              ? 'Leave blank to keep existing Service Account JSON'
+                              ? t(lang, 'cloud.kept')
                               : '{"type":"service_account","client_email":...}'
                           }
                           value={cloudForm.gcs_service_account_json || ''}
@@ -803,7 +910,7 @@ export function SettingsView({
                   {cloudForm.provider === 'gdrive' && (
                     <>
                       <div class="column is-3">
-                        <label class="label is-small">OAuth Client ID</label>
+                        <label class="label is-small">{t(lang, 'cloud.oauth_client')}</label>
                         <input
                           type="text"
                           class="input is-small"
@@ -815,12 +922,13 @@ export function SettingsView({
                       </div>
                       <div class="column is-3">
                         <label class="label is-small">
-                          Client Secret {cloudCfg.has_gdrive_client_secret && <span class="tag is-success is-light">Saved</span>}
+                          {t(lang, 'cloud.client_secret')}{' '}
+                          {cloudCfg.has_gdrive_client_secret && <span class="tag is-success is-light">{t(lang, 'cloud.saved')}</span>}
                         </label>
                         <input
                           type="password"
                           class="input is-small"
-                          placeholder={cloudCfg.has_gdrive_client_secret ? '•••• (kept)' : ''}
+                          placeholder={cloudCfg.has_gdrive_client_secret ? t(lang, 'cloud.kept') : ''}
                           value={cloudForm.gdrive_client_secret || ''}
                           onInput={(e) =>
                             setCloudForm({ ...cloudForm, gdrive_client_secret: (e.target as HTMLInputElement).value })
@@ -829,12 +937,13 @@ export function SettingsView({
                       </div>
                       <div class="column is-3">
                         <label class="label is-small">
-                          Refresh Token {cloudCfg.has_gdrive_refresh_token && <span class="tag is-success is-light">Saved</span>}
+                          {t(lang, 'cloud.refresh_tok')}{' '}
+                          {cloudCfg.has_gdrive_refresh_token && <span class="tag is-success is-light">{t(lang, 'cloud.saved')}</span>}
                         </label>
                         <input
                           type="password"
                           class="input is-small"
-                          placeholder={cloudCfg.has_gdrive_refresh_token ? '•••• (kept)' : ''}
+                          placeholder={cloudCfg.has_gdrive_refresh_token ? t(lang, 'cloud.kept') : ''}
                           value={cloudForm.gdrive_refresh_token || ''}
                           onInput={(e) =>
                             setCloudForm({ ...cloudForm, gdrive_refresh_token: (e.target as HTMLInputElement).value })
@@ -842,7 +951,7 @@ export function SettingsView({
                         />
                       </div>
                       <div class="column is-3">
-                        <label class="label is-small">Folder ID (optional)</label>
+                        <label class="label is-small">{t(lang, 'cloud.folder_id')}</label>
                         <input
                           type="text"
                           class="input is-small"
@@ -859,7 +968,7 @@ export function SettingsView({
                   {cloudForm.provider === 's3' && (
                     <>
                       <div class="column is-4">
-                        <label class="label is-small">Endpoint URL</label>
+                        <label class="label is-small">{t(lang, 'cloud.endpoint')}</label>
                         <input
                           type="url"
                           class="input is-small"
@@ -869,7 +978,7 @@ export function SettingsView({
                         />
                       </div>
                       <div class="column is-2">
-                        <label class="label is-small">Region</label>
+                        <label class="label is-small">{t(lang, 'cloud.region')}</label>
                         <input
                           type="text"
                           class="input is-small"
@@ -878,7 +987,7 @@ export function SettingsView({
                         />
                       </div>
                       <div class="column is-2">
-                        <label class="label is-small">Bucket</label>
+                        <label class="label is-small">{t(lang, 'cloud.bucket')}</label>
                         <input
                           type="text"
                           class="input is-small"
@@ -887,7 +996,7 @@ export function SettingsView({
                         />
                       </div>
                       <div class="column is-2">
-                        <label class="label is-small">Access Key</label>
+                        <label class="label is-small">{t(lang, 'cloud.access_key')}</label>
                         <input
                           type="text"
                           class="input is-small"
@@ -899,12 +1008,13 @@ export function SettingsView({
                       </div>
                       <div class="column is-2">
                         <label class="label is-small">
-                          Secret {cloudCfg.has_s3_secret_access_key && <span class="tag is-success is-light">Saved</span>}
+                          {t(lang, 'cloud.secret_key')}{' '}
+                          {cloudCfg.has_s3_secret_access_key && <span class="tag is-success is-light">{t(lang, 'cloud.saved')}</span>}
                         </label>
                         <input
                           type="password"
                           class="input is-small"
-                          placeholder={cloudCfg.has_s3_secret_access_key ? '•••• (kept)' : ''}
+                          placeholder={cloudCfg.has_s3_secret_access_key ? t(lang, 'cloud.kept') : ''}
                           value={cloudForm.s3_secret_access_key || ''}
                           onInput={(e) =>
                             setCloudForm({ ...cloudForm, s3_secret_access_key: (e.target as HTMLInputElement).value })
@@ -917,7 +1027,7 @@ export function SettingsView({
                   {cloudForm.provider === 'webdav' && (
                     <>
                       <div class="column is-6">
-                        <label class="label is-small">WebDAV URL</label>
+                        <label class="label is-small">{t(lang, 'cloud.webdav_url')}</label>
                         <input
                           type="url"
                           class="input is-small"
@@ -927,7 +1037,7 @@ export function SettingsView({
                         />
                       </div>
                       <div class="column is-3">
-                        <label class="label is-small">Username</label>
+                        <label class="label is-small">{t(lang, 'cloud.username')}</label>
                         <input
                           type="text"
                           class="input is-small"
@@ -939,12 +1049,13 @@ export function SettingsView({
                       </div>
                       <div class="column is-3">
                         <label class="label is-small">
-                          Password {cloudCfg.has_webdav_password && <span class="tag is-success is-light">Saved</span>}
+                          {t(lang, 'cloud.password')}{' '}
+                          {cloudCfg.has_webdav_password && <span class="tag is-success is-light">{t(lang, 'cloud.saved')}</span>}
                         </label>
                         <input
                           type="password"
                           class="input is-small"
-                          placeholder={cloudCfg.has_webdav_password ? '•••• (kept)' : ''}
+                          placeholder={cloudCfg.has_webdav_password ? t(lang, 'cloud.kept') : ''}
                           value={cloudForm.webdav_password || ''}
                           onInput={(e) =>
                             setCloudForm({ ...cloudForm, webdav_password: (e.target as HTMLInputElement).value })
@@ -957,7 +1068,7 @@ export function SettingsView({
 
                 <div class="buttons">
                   <button type="submit" disabled={busy} class="button is-small is-link">
-                    Save Cloud Config
+                    {t(lang, 'cloud.save_cfg')}
                   </button>
                   <button
                     type="button"
@@ -967,7 +1078,11 @@ export function SettingsView({
                       setBusy(true);
                       try {
                         const res = await cloudBackupApi.prune();
-                        setMsg(`GC complete: pruned ${res.deleted_chunks} unreferenced chunks (${res.kept_chunks} active kept).`);
+                        setMsg(
+                          lang === 'zh'
+                            ? `清理完成：已移除 ${res.deleted_chunks} 个未引用分片（保留 ${res.kept_chunks} 个有效分片）。`
+                            : `GC complete: pruned ${res.deleted_chunks} unreferenced chunks (${res.kept_chunks} active kept).`
+                        );
                       } catch (e: any) {
                         setMsg(e?.message || String(e));
                       } finally {
@@ -975,7 +1090,7 @@ export function SettingsView({
                       }
                     }}
                   >
-                    Prune Orphan Chunks
+                    {t(lang, 'cloud.prune')}
                   </button>
                 </div>
               </form>
@@ -1003,14 +1118,14 @@ export function SettingsView({
                   )}
                   {cloudSnaps.map((s) => (
                     <tr key={s.id}>
-                      <td data-label="ID" class="is-tabular">{s.id}</td>
-                      <td data-label="Created" class="is-tabular">{s.created_at.slice(0, 19).replace('T', ' ')}</td>
-                      <td data-label="Raw" class="is-tabular">{fmtBytes(s.total_raw_bytes)}</td>
-                      <td data-label="Uploaded" class="is-tabular">{fmtBytes(s.uploaded_bytes)}</td>
-                      <td data-label="Dedup" class="is-tabular">
+                      <td data-label={t(lang, 'cloud.th_id')} class="is-tabular">{s.id}</td>
+                      <td data-label={t(lang, 'cloud.th_created')} class="is-tabular">{s.created_at.slice(0, 19).replace('T', ' ')}</td>
+                      <td data-label={t(lang, 'cloud.th_raw')} class="is-tabular">{fmtBytes(s.total_raw_bytes)}</td>
+                      <td data-label={t(lang, 'cloud.th_delta')} class="is-tabular">{fmtBytes(s.uploaded_bytes)}</td>
+                      <td data-label={t(lang, 'cloud.th_dedup')} class="is-tabular">
                         <span class="tag is-success is-light">{s.dedup_pct.toFixed(1)}%</span>
                       </td>
-                      <td data-label="Actions" class="has-text-right" style={{ whiteSpace: 'nowrap' }}>
+                      <td data-label={t(lang, 'cloud.th_actions')} class="has-text-right" style={{ whiteSpace: 'nowrap' }}>
                         <button
                           type="button"
                           disabled={busy}
@@ -1019,7 +1134,11 @@ export function SettingsView({
                             setBusy(true);
                             try {
                               const res = await cloudBackupApi.verify(s.id);
-                              setMsg(`Verified ${res.id}: ${res.chunks_verified} chunks (${fmtBytes(res.total_raw_bytes)}) OK.`);
+                              setMsg(
+                                lang === 'zh'
+                                  ? `校验通过 ${res.id}：${res.chunks_verified} 个分片（${fmtBytes(res.total_raw_bytes)}）完整。`
+                                  : `Verified ${res.id}: ${res.chunks_verified} chunks (${fmtBytes(res.total_raw_bytes)}) OK.`
+                              );
                             } catch (e: any) {
                               setMsg(e?.message || String(e));
                             } finally {
@@ -1027,17 +1146,17 @@ export function SettingsView({
                             }
                           }}
                         >
-                          Verify
+                          {t(lang, 'cloud.verify')}
                         </button>
                         <a href={cloudBackupApi.downloadUrl(s.id)} class="button is-small is-link is-light mr-1">
-                          Download .sql.gz
+                          {t(lang, 'cloud.download')}
                         </a>
                         <button
                           type="button"
                           disabled={busy}
                           class="button is-small is-danger is-light"
                           onClick={async () => {
-                            if (!confirm(`Delete cloud snapshot ${s.id}? (Run Prune afterwards to reclaim chunk storage.)`)) return;
+                            if (!confirm(lang === 'zh' ? `确认删除云端快照 ${s.id}？` : `Delete cloud snapshot ${s.id}? (Run Prune afterwards to reclaim chunk storage.)`)) return;
                             setBusy(true);
                             try {
                               await cloudBackupApi.deleteSnapshot(s.id);
@@ -1047,7 +1166,7 @@ export function SettingsView({
                             }
                           }}
                         >
-                          Delete
+                          {t(lang, 'cloud.delete')}
                         </button>
                       </td>
                     </tr>

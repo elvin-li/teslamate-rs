@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
@@ -26,11 +27,51 @@ pub struct DashboardListItem {
     pub panel_count: usize,
 }
 
+const MAX_CACHE_ENTRIES: usize = 16;
+const MAX_CACHE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SINGLE_ENTRY_BYTES: usize = 512 * 1024;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
+}
+
+/// Ask the platform allocator to return freed arena/large-block pages to the OS.
+pub fn trim_allocator_memory() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+fn estimate_response_bytes(resp: &GrafanaQueryResponse) -> usize {
+    resp.panels
+        .values()
+        .map(|p| {
+            p.frames
+                .iter()
+                .map(|f| 64 + f.columns.len() * 24 + f.row_count * f.columns.len() * 24)
+                .sum::<usize>()
+        })
+        .sum::<usize>()
+        + 512
+}
+
 #[derive(Clone, Debug)]
 struct CachedEntry {
     inserted_at: Instant,
     ttl: Duration,
-    resp: GrafanaQueryResponse,
+    approx_bytes: usize,
+    resp: Arc<GrafanaQueryResponse>,
 }
 
 pub struct DashCache {
@@ -46,44 +87,84 @@ impl DashCache {
 
     pub async fn clear(&self) {
         self.entries.write().await.clear();
+        trim_allocator_memory();
+    }
+
+    pub async fn evict_expired(&self) -> usize {
+        let now = Instant::now();
+        let evicted = {
+            let mut map = self.entries.write().await;
+            let before = map.len();
+            map.retain(|_, v| now.duration_since(v.inserted_at) < v.ttl);
+            before.saturating_sub(map.len())
+        };
+        if evicted > 0 {
+            trim_allocator_memory();
+        }
+        evicted
     }
 
     async fn get(&self, key: &str) -> Option<GrafanaQueryResponse> {
-        let map = self.entries.read().await;
-        if let Some(entry) = map.get(key)
+        let entry = {
+            let map = self.entries.read().await;
+            map.get(key).cloned()
+        };
+        if let Some(entry) = entry
             && entry.inserted_at.elapsed() < entry.ttl
         {
-            let mut r = entry.resp.clone();
+            let mut r = (*entry.resp).clone();
             r.cached = true;
             return Some(r);
         }
         None
     }
 
-    async fn put(&self, key: String, resp: GrafanaQueryResponse, is_historical: bool) {
-        let mut map = self.entries.write().await;
-        let now = Instant::now();
-        map.retain(|_, v| now.duration_since(v.inserted_at) < v.ttl);
-        if map.len() >= 64
-            && let Some(oldest_k) = map
-                .iter()
-                .min_by_key(|(_, v)| v.inserted_at)
-                .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest_k);
+    async fn put(&self, key: String, resp: Arc<GrafanaQueryResponse>, approx_bytes: usize, is_historical: bool) {
+        if approx_bytes > MAX_SINGLE_ENTRY_BYTES {
+            return;
         }
-        map.insert(
-            key,
-            CachedEntry {
-                inserted_at: now,
-                ttl: if is_historical {
-                    Duration::from_secs(300)
+        let mut evicted_any = false;
+        {
+            let mut map = self.entries.write().await;
+            let now = Instant::now();
+            let before = map.len();
+            map.retain(|_, v| now.duration_since(v.inserted_at) < v.ttl);
+            if map.len() < before {
+                evicted_any = true;
+            }
+            let mut total_bytes: usize = map.values().map(|e| e.approx_bytes).sum();
+            while (map.len() >= MAX_CACHE_ENTRIES || total_bytes + approx_bytes > MAX_CACHE_TOTAL_BYTES)
+                && !map.is_empty()
+            {
+                if let Some(oldest_k) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.inserted_at)
+                    .map(|(k, _)| k.clone())
+                    && let Some(removed) = map.remove(&oldest_k)
+                {
+                    total_bytes = total_bytes.saturating_sub(removed.approx_bytes);
+                    evicted_any = true;
                 } else {
-                    Duration::from_secs(60)
+                    break;
+                }
+            }
+            map.insert(
+                key,
+                CachedEntry {
+                    inserted_at: now,
+                    ttl: if is_historical {
+                        Duration::from_secs(180)
+                    } else {
+                        Duration::from_secs(45)
+                    },
+                    approx_bytes,
+                    resp,
                 },
-                resp,
-            },
-        );
+            );
+        }
+        if evicted_any {
+            trim_allocator_memory();
+        }
     }
 }
 
@@ -246,9 +327,14 @@ impl GrafanaStore {
         let resp = query_grafana_dashboard(pool, &raw, uid, req)
             .await
             .map_err(|e| e.to_string())?;
+        let approx_bytes = estimate_response_bytes(&resp);
+        let arc_resp = Arc::new(resp.clone());
         let now_ms = chrono::Utc::now().timestamp_millis();
         let is_historical = req.to_ms.is_some_and(|t| t < now_ms - 300_000);
-        self.cache.put(cache_key, resp.clone(), is_historical).await;
+        self.cache.put(cache_key, arc_resp, approx_bytes, is_historical).await;
+        if approx_bytes > 100 * 1024 {
+            trim_allocator_memory();
+        }
         Ok(resp)
     }
 
@@ -456,4 +542,66 @@ fn build_cache_key(uid: &str, req: &GrafanaQueryRequest) -> String {
         })
         .unwrap_or_default();
     format!("{uid}|{bucket_from}|{bucket_to}|{}|{vars_str}|{pids}", req.tz_offset_mins.unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tm_db::grafana_engine::{ColumnDef, ColumnarDataFrame, PanelQueryResult};
+
+    fn dummy_resp(rows: usize) -> Arc<GrafanaQueryResponse> {
+        let mut panels = HashMap::new();
+        panels.insert(
+            "1".to_owned(),
+            PanelQueryResult {
+                panel_id: 1,
+                frames: vec![ColumnarDataFrame {
+                    ref_id: "A".to_owned(),
+                    columns: vec![
+                        ColumnDef { name: "time".to_owned(), kind: "time".to_owned() },
+                        ColumnDef { name: "val".to_owned(), kind: "number".to_owned() },
+                    ],
+                    cols: vec![
+                        (0..rows).map(|i| serde_json::json!(i)).collect(),
+                        (0..rows).map(|i| serde_json::json!(i)).collect(),
+                    ],
+                    row_count: rows,
+                    elapsed_ms: 1,
+                    error: None,
+                }],
+                error: None,
+                shared_from_panel_id: None,
+            },
+        );
+        Arc::new(GrafanaQueryResponse {
+            uid: "test".to_owned(),
+            from_ms: 0,
+            to_ms: 1000,
+            resolved_vars: HashMap::new(),
+            panels,
+            elapsed_ms: 1,
+            cached: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn dash_cache_enforces_entry_and_byte_budget() {
+        let cache = DashCache::new();
+        // Oversized single entry (>512KB) must not be cached
+        let huge = dummy_resp(15_000);
+        let huge_bytes = estimate_response_bytes(&huge);
+        assert!(huge_bytes > MAX_SINGLE_ENTRY_BYTES);
+        cache.put("huge".to_owned(), huge, huge_bytes, false).await;
+        assert!(cache.get("huge").await.is_none());
+
+        // Inserting more than MAX_CACHE_ENTRIES evicts oldest entries cleanly
+        for i in 0..24 {
+            let small = dummy_resp(10);
+            let b = estimate_response_bytes(&small);
+            cache.put(format!("k{i}"), small, b, false).await;
+        }
+        let len = cache.entries.read().await.len();
+        assert!(len <= MAX_CACHE_ENTRIES);
+        assert!(cache.get("k23").await.is_some());
+    }
 }

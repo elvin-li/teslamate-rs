@@ -80,6 +80,9 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
     const chart = echarts.init(el, undefined, { renderer: 'canvas' });
     chartRef.current = chart;
     chart.setOption(option, true);
+    const raf = requestAnimationFrame(() => {
+      if (chartRef.current === chart) chart.resize();
+    });
 
     chart.on('updateAxisPointer', (ev: any) => {
       if (!hoverRef.current) return;
@@ -98,6 +101,7 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
     ro.observe(el);
 
     return () => {
+      cancelAnimationFrame(raf);
       ro.disconnect();
       chart.dispose();
       chartRef.current = null;
@@ -107,8 +111,9 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
   useEffect(() => {
     if (chartRef.current) {
       chartRef.current.setOption(option, true);
+      chartRef.current.resize();
     }
-  }, [option]);
+  }, [option, height]);
 
   return <div ref={hostRef} style={{ width: '100%', height: `${height}px` }} />;
 }

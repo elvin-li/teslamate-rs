@@ -1198,6 +1198,7 @@ export interface NormalizedPanel {
   title: string;
   description: string | null;
   grid_pos: { x: number; y: number; w: number; h: number };
+  time_from?: string | null;
   options: any;
   field_config: any;
   transformations: any[];
