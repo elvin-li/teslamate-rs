@@ -212,7 +212,7 @@ export function TeslaVehicleSvg({
   const mKey = normalizeTeslaModel(model);
   const gen = detectTeslaGeneration(model, vin, marketingName, wheelType);
   const { src, filter } = resolveVehiclePortrait(gen, exteriorColor);
-  const imgW = width < 70 ? Math.max(46, width) : Math.max(92, width);
+  const imgW = width < 70 ? Math.max(36, width) : Math.max(92, width);
   const imgH = Math.round(imgW * 0.5);
   const label = isModelYL(model, wheelType, marketingName)
     ? 'Tesla Model Y L'

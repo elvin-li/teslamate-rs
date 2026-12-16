@@ -57,7 +57,7 @@ function SidebarCarHead({
         marketingName={car.marketing_name}
         wheelType={car.wheel_type}
         state={summary?.state}
-        width={collapsed ? 44 : 58}
+        width={collapsed ? 40 : 58}
       />
       <div class="tm-car-meta">
         <div class="tm-car-name">{car.name || car.vin}</div>

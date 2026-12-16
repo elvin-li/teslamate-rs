@@ -560,6 +560,18 @@ label.checkbox {
   }
 }
 
+dialog:not([open]) {
+  display: none !important;
+}
+
+dialog[open].box {
+  margin: auto;
+  border: 1px solid var(--tm-border);
+  background: var(--tm-surface);
+  color: var(--tm-text);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+
 dialog::backdrop {
   background: rgba(0, 0, 0, 0.55);
 }
@@ -977,8 +989,21 @@ button:focus-visible {
     }
 
     .tm-car-switcher {
-      padding: 0.45rem;
+      margin: 0.6rem 6px 0.35rem;
+      padding: 6px 4px;
+      align-items: center;
       justify-content: center;
+    }
+
+    .tm-car-head {
+      justify-content: center;
+      gap: 0;
+      width: 100%;
+
+      > .tm-vehicle-tile {
+        margin-inline: auto;
+        max-width: 100%;
+      }
     }
   }
 }
@@ -1288,6 +1313,21 @@ html[data-style-theme="graphite"][data-theme="light"] {
       .tm-nav-item {
         justify-content: flex-start;
         padding: 0.42rem 0.62rem;
+      }
+
+      .tm-car-switcher {
+        margin: 0.6rem 0.65rem 0.35rem;
+        padding: 0.55rem 0.65rem;
+        align-items: stretch;
+      }
+
+      .tm-car-head {
+        justify-content: flex-start;
+        gap: 0.5rem;
+
+        > .tm-vehicle-tile {
+          margin-inline: 0;
+        }
       }
     }
   }
