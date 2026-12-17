@@ -8,7 +8,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[Why TeslaMate-RS](#why-teslamate-rs) · [Screenshots](#screenshots--theme-gallery) · [Features](#key-features) · [30s Migration](#30-second-lossless-migration-instant-rollback) · [Install](#deployment-options) · [API & Env](#key-http-api-endpoints) · [FAQ](#faq) · [Architecture](#architecture--workspace-layout)
+[Why TeslaMate-RS](#why-teslamate-rs) · [Performance](#why-its-so-fast) · [Screenshots](#screenshots--theme-gallery) · [Features](#key-features) · [30s Migration](#30-second-lossless-migration-instant-rollback) · [Install](#deployment-options) · [API & Env](#key-http-api-endpoints) · [FAQ](#faq) · [Architecture](#architecture--working-principle)
 
 [![CI](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml)
 [![Release Containers & HA Add-on](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml)
@@ -53,6 +53,35 @@ Verified against a production PostgreSQL database (`11.18M+` rows in `positions`
 | **1-Year Analytics Speed** | Grafana panel-by-panel SQL (`12,358 ms` on 1y Drive Details) | Built-in `BEGIN TRANSACTION READ ONLY` + `ETag`/gzip engine (`124 ms` 1y `Drive Details`, `135 ms` `Drive Stats`, `136 ms` `Projected Range`, **`1.1 ms`** cached) |
 | **PostgreSQL & Schema** | PG 15–17 (`public.schema_migrations` + `AES.GCM.V1`) | **PG 15–19** (`109` Ecto migrations directly, zero `_sqlx_migrations`, `3` small additive `tm_*` tables only; zero re-login) |
 | **UI, Themes & Tariffs** | English-only Grafana UI, flat geofence pricing | **English / 简体中文**, **6 Light + Dark themes**, **3 density modes** (`Compact` / `Comfortable` / `Large Text`), **TOU tariffs**, **live MQTT/HA status**, **GPX/CSV export** |
+
+### Why It's So Fast
+
+| **`~100×`** Faster 1-Year Analytics | **`~130×+`** Lower Idle RAM | **`85%+`** Fewer Disk Writes | **`0`** Idle DB Connections |
+| :---: | :---: | :---: | :---: |
+| **`124 ms`** cold (`1.1 ms` cached)<br />vs. `12,358 ms` (`4.4M+` pts) | **`4.1 MB`** idle · **`11.0 MB`** heavy 1y load<br />vs. `~550–650 MB` BEAM + Grafana | `PositionBatcher` **`UNNEST`** micro-batches<br />(15 frames / 5s / state change / `SIGTERM`) | `min_connections = 0`, `idle_timeout = 60s`<br />+ **`0 B`** SRTM heap (`8B` disk seeks) |
+
+```text
+1-Year Drive Details Query Latency (4.4M+ position rows)
+  Official TeslaMate + Grafana  ████████████████████  12,358 ms
+  TeslaMate-RS (cold query)     ▏                       124 ms  (~100x faster; Drive Stats 135 ms, Projected Range 136 ms)
+  TeslaMate-RS (ETag cache hit) ▏                       1.1 ms  (304 Not Modified)
+
+Application Resident Memory (excluding PostgreSQL)
+  Official BEAM + Grafana       ████████████████████   ~600 MB  (~550-650 MB)
+  TeslaMate-RS (1y heavy load)  ▍                      11.0 MB  (~50-60x smaller)
+  TeslaMate-RS (idle)           ▏                       4.1 MB  (~130x+ smaller)
+
+Frontend Payload (compressed)
+  Grafana + Phoenix Assets      ████████████████████  ~300 MB+
+  TeslaMate-RS Brotli-11 SPA    ▏                     420.2 KB  (strict lazy-loaded ECharts 6 + Leaflet 1.9 Canvas)
+```
+
+Why there is no magic — just less overhead on every path:
+- **Zero IPC & Serialization Hops**: Queries run in-process inside `BEGIN TRANSACTION READ ONLY` with server-side downsampling instead of passing JSON across Phoenix → HTTP → Grafana → Browser.
+- **Zero-Copy Streaming & Caching**: Monotonic `ETag` + `304 Not Modified` + on-the-fly `gzip` serve repeated dashboard opens in **`1.1 ms`**, while the `420.2 KB` Brotli-11 frontend skips parsing heavy ECharts bundles until a chart view opens.
+- **Batched Writes (`85%+` Fewer TXNs)**: `PositionBatcher` merges high-frequency frames into single `UNNEST` array inserts instead of one PostgreSQL transaction per second, preserving SD cards and SSD endurance.
+- **Scale-to-Zero & Bounded Runtime**: A fixed 2-worker Tokio runtime (`512 KiB` stack) and `rustls` (zero OpenSSL) let `min_connections = 0` drop database connections to `0` whenever the car sleeps.
+- **Zero-Heap SRTM Elevation**: `8-byte` `read_exact_at` file offsets read cached `.hgt` elevation tiles directly from disk without loading multi-megabyte terrain grids into RAM.
 
 ---
 
@@ -200,9 +229,17 @@ PostgreSQL **15–19** with `contrib` extensions **`cube`** and **`earthdistance
 
 ### Option A: One-Line Docker Installer (Linux / VPS / NAS)
 ```bash
+# Quick install (auto-detects host TZ, generates random secrets, starts low-RAM PG17 stack):
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh
+
+# Custom port, built-in Mosquitto MQTT broker, and Basic Auth protection:
+curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- \
+  --port 4000 --with-mqtt --with-auth
+
+# Upgrade an existing install in place (preserves .env and volumes):
+curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- --upgrade
 ```
-Supports `--dir <path>`, `--port <port>`, `--version <tag>`, and `--no-start` (auto-generates `.env` with secure keys and starts the low-RAM stack).
+Also supports `--dir <path>`, `--version <tag>` (`0.8.1` or `v0.8.1`), `--tz <zone>`, `--external-db` (`--db-host`), `--status`, `--logs`, `--uninstall` (`--purge`), and `--no-start`.
 
 ### Option B: Home Assistant Add-on (`embedded` Low-RAM PG17 or `external` DB)
 1. Click the **Add Repository** badge at the top or add `https://github.com/elvin-li/teslamate-rs` in **Settings → Add-ons → Add-on Store → Repositories**.
@@ -215,20 +252,23 @@ See [teslamate-rs/DOCS.md](teslamate-rs/DOCS.md) for every add-on option.
 ### Option C: Docker Compose (Multi-Arch `amd64` / `arm64`)
 ```bash
 cp .env.example .env
-# Edit ENCRYPTION_KEY, POSTGRES_PASSWORD / DATABASE_PASS, and TZ (e.g. America/New_York, Europe/Berlin, Asia/Shanghai)
+# Edit ENCRYPTION_KEY, POSTGRES_PASSWORD / DATABASE_PASS, and TZ (defaults to UTC)
 docker compose up -d
 
-# Optional built-in Mosquitto MQTT broker:
+# Optional built-in Mosquitto MQTT broker (set DISABLE_MQTT=false in .env first; binds 127.0.0.1:1883 by default):
 docker compose --profile mqtt up -d
 ```
-- Default [docker-compose.yml](docker-compose.yml) deploys tuned `postgres:17-alpine` (`mem_limit: 192m`, `shared_buffers=32MB`, `jit=off`) + `ghcr.io/elvin-li/teslamate-rs:latest` (`mem_limit: 64m`, `read_only: true`, built-in `/health/ready` check).
+- Default [docker-compose.yml](docker-compose.yml) deploys tuned `postgres:17-alpine` (`mem_limit: 192m`, `shared_buffers=32MB`, `jit=off`) + `ghcr.io/elvin-li/teslamate-rs:latest` (`mem_limit: 64m`, `read_only: true`, `./backups`, `./import`, and `./srtm` mounted with built-in `/health/ready` check).
 - Connecting to an existing PostgreSQL server or official TeslaMate DB? Run:
   ```bash
   docker compose -f deploy/docker-compose.external-db.yml up -d
   ```
 
-### Option D: Prebuilt Static Linux Binaries & PostgreSQL Setup Script
-Download standalone static `teslamate-rs-v0.8.1-linux-amd64` or `teslamate-rs-v0.8.1-linux-arm64` (plus `.sha256` checksums) from the [latest GitHub Release](https://github.com/elvin-li/teslamate-rs/releases/latest).
+### Option D: Static Linux Binary (`systemd`) & PostgreSQL Setup Script
+Install or upgrade the verified static Linux binary (`linux-amd64` / `linux-arm64`, SHA-256 checked against [latest GitHub Release](https://github.com/elvin-li/teslamate-rs/releases/latest)) with one command:
+```bash
+curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install-binary.sh | sh -s -- --with-systemd
+```
 
 Need a tuned PostgreSQL instance on Linux, Raspberry Pi, Armbian, or macOS? Use the automated setup script:
 ```bash
@@ -238,12 +278,38 @@ chmod +x scripts/setup-postgres.sh
 # Non-interactive minimal setup for Raspberry Pi / Armbian:
 ./scripts/setup-postgres.sh --profile ultra-lean --non-interactive
 
-# Existing PostgreSQL host (skip package installation, only configure DB & tune):
-./scripts/setup-postgres.sh --skip-install --non-interactive
+# Existing / shared PostgreSQL host (e.g. alongside Immich/Nextcloud: create role/DB without global tuning):
+./scripts/setup-postgres.sh --skip-install --no-tune --non-interactive
+
+# Optionally drop SUPERUSER after initial Ecto migration completes (>= 109 migrations):
+./scripts/setup-postgres.sh --revoke-superuser --user teslamate --db teslamate
 ```
 Standalone config and SQL templates: [deploy/postgres-lowmem.conf](deploy/postgres-lowmem.conf), [deploy/init-teslamate-db.sql](deploy/init-teslamate-db.sql), and [.env.example](.env.example).
 
-> **Note on `SUPERUSER`**: Upstream migration `20240929084639_recreate_geo_extensions.sql` runs `DROP EXTENSION IF EXISTS cube CASCADE; CREATE EXTENSION earthdistance`, and `earthdistance` is non-trusted in modern PostgreSQL. After the initial migration completes, you can revoke `SUPERUSER` (`sudo -u postgres psql -c "ALTER ROLE teslamate NOSUPERUSER;"`).
+#### Standalone PostgreSQL 18 / 19 (Dedicated or Shared)
+Bundled Docker Compose and the Home Assistant Add-on default to **`PostgreSQL 17`** for zero-setup portability (and to match the container's bundled `pg_dump 17`). When deploying **separately / natively** on bare metal, a VPS, macOS, or a NAS, **PostgreSQL 18 or 19** runs smoothly with zero container overlay overhead, shared OS page cache, optional Unix domain sockets (`DATABASE_SOCKET_DIR`), matching `pg_dump 19`, and modern PG 18/19 I/O and vacuum improvements:
+
+- **macOS (Homebrew)**: install & initialize PG 19 cleanly in one command (`--skip-install` also auto-detects installed PG `19 / 18 / 17`):
+  ```bash
+  ./scripts/setup-postgres.sh --pg-version 19
+  ```
+- **Debian / Ubuntu (PGDG repo)**: install `postgresql-19 postgresql-contrib-19` from the official PostgreSQL APT repo (`apt.postgresql.org`), then initialize the DB & `.env` (add `--no-tune` when **sharing** one PG 19 server with Immich, Nextcloud, or other apps):
+  ```bash
+  ./scripts/setup-postgres.sh --skip-install --no-tune --non-interactive
+  ```
+- **Docker pointing at external PG 19**: run `scripts/install.sh --external-db --db-host <host>` against host PG 19 or an external `postgres:19-alpine` container.
+
+> **PG 18/19 Notes**: (1) Never point a new PG 19 binary at an existing PG 17 data directory — migrate major versions with `pg_dump` / restore or `pg_upgrade`. (2) When Docker `teslamate-rs` (which bundles `pg_dump 17`) connects to an external PG 18/19 server, take backups using host `pg_dump 18/19` or run the native binary with `PG_DUMP_BIN`.
+
+#### Helper Scripts Reference
+
+| Script | Purpose |
+| --- | --- |
+| [`scripts/install.sh`](scripts/install.sh) | One-line Docker stack installer, `--upgrade`, `--external-db`, `--with-mqtt`, `--with-auth`, `--status`, `--logs`, `--uninstall` |
+| [`scripts/install-binary.sh`](scripts/install-binary.sh) | Downloads static Linux binary + `.sha256` verification + optional `systemd` service setup & in-place restart |
+| [`scripts/setup-postgres.sh`](scripts/setup-postgres.sh) | Installs PostgreSQL 15–19 + `contrib`, tunes low-RAM hosts (`--no-tune` for shared DBs), creates DB & `.env`, `--revoke-superuser` |
+| [`scripts/doctor.sh`](scripts/doctor.sh) | Read-only diagnostic checker (`.env`, `/health/ready`, `/api/bootstrap`, MQTT, PG extensions & migrations, `pg_dump` version, writable dirs) |
+| [`scripts/sync_upstream_check.sh`](scripts/sync_upstream_check.sh) | Compares migrations, thresholds, and dashboards against upstream [teslamate-org/teslamate](https://github.com/teslamate-org/teslamate) |
 
 ### Option E: Build from Source (`macOS launchd` / `Linux systemd`)
 ```bash
@@ -321,28 +387,92 @@ All environment variables are parsed by [`crates/tm-bin/src/config.rs`](crates/t
 - **Will TeslaMate-RS wake up my sleeping Tesla?**
   No. `tm-core` enforces strict anti-vampire invariants: during `TryingToSleep`, `Asleep`, and `Offline`, it only polls non-waking vehicle summary metadata, disconnects streaming on sleep/offline, and honors `retry_after` deadlines.
 - **Is migrating from official TeslaMate reversible?**
-  Yes. Stop the official container, start TeslaMate-RS against the same database and `ENCRYPTION_KEY`, and verify everything works. If you ever switch back, official TeslaMate will read the exact `public.*` tables without issues (`tm_*` helper tables do not interfere).
+  Yes. Stop the official container, start TeslaMate-RS against the same database and `ENCRYPTION_KEY`, and verify everything works. If you ever switch back, official TeslaMate reads `public.*` tables untouched (`tm_*` helper tables do not interfere).
+- **How do I obtain a Tesla OAuth refresh token safely?**
+  Generate your access/refresh token pair locally with an offline open-source tool such as [Tesla Auth](https://github.com/adriankumpf/tesla_auth) and paste it into **Settings → Accounts**. Never enter your Tesla credentials on untrusted websites.
 - **Does it work with both Global and China Tesla accounts?**
-  Yes. Account JWTs are auto-inspected to route between global (`owner-api.teslamotors.com` / `streaming.vn.teslamotors.com`) and China (`owner-api.vn.cloud.tesla.cn` / `streaming.vn.cloud.tesla.cn`) endpoints automatically, and multiple accounts can be managed concurrently.
+  Yes. Account JWTs are auto-inspected to route between global (`owner-api.teslamotors.com`) and China (`owner-api.vn.cloud.tesla.cn`) endpoints automatically, and multiple accounts can run concurrently.
 - **Do maps require an API key?**
   No. Built-in Leaflet 1.9 maps work out of the box with standard `WGS-84` OpenStreetMap tiles, with an optional `GCJ-02` coordinate toggle available in Settings.
+- **Why was elevation flat or missing on a drive?**
+  TeslaMate-RS decodes both `Text` and `Binary` streaming frames and falls back to local SRTM `.hgt` tiles (`SRTM_CACHE_DIR=/srtm`). Make sure `./srtm:/srtm` is mounted in Docker Compose (included by default now).
+- **Why does the UI show a yellow "MQTT Disconnected" badge?**
+  If you do not run an MQTT broker, set `DISABLE_MQTT=true` in `.env` and restart (enabled automatically by `install.sh` unless `--with-mqtt` is passed).
+- **Can I share PostgreSQL 15–19 with other apps or drop `SUPERUSER`?**
+  Yes — pass `--no-tune` to `setup-postgres.sh` on shared DB hosts, and run `./scripts/setup-postgres.sh --revoke-superuser` after first boot (`109` migrations). Note: if Docker (`pg_dump` v17) connects to external PG 18/19, run `pg_dump` on the DB host or use a native binary with `PG_DUMP_BIN`.
+
+> Read the **[Full FAQ, Reverse Proxy (Nginx/Caddy/Traefik), Backup/Restore & Troubleshooting Guide](docs/FAQ.md)** ([简体中文](docs/FAQ.zh-CN.md)).
 
 ---
 
-## Architecture & Workspace Layout
+## Architecture & Working Principle
+
+### 1. Runtime Architecture & Fast Read/Write Dataflow
 
 ```mermaid
 flowchart LR
-  Tesla["Tesla Owner API / Streaming WS"] --> API["tm-crypto-api<br/>(Vault AES-GCM &amp; OAuth)"]
-  API --> Core["tm-core<br/>(Pure-Function State Machine)"]
-  Core --> DB["tm-db<br/>(Scale-to-Zero PG Pool, Batcher, Analytics)"]
-  Core --> IO["tm-io<br/>(MQTT, SRTM 8B Reader, Geocoder)"]
-  DB --> PG["PostgreSQL 15-19<br/>(Ecto Schema Compatible)"]
-  IO --> Broker["MQTT Broker / Home Assistant"]
-  Bin["tm-bin<br/>(2-Worker Tokio, Axum WS, Brotli SPA, Cloud Backup)"] --> Core
-  Bin --> DB
-  Bin --> IO
+  subgraph Cloud["Tesla Cloud & Clients"]
+    Tesla["Tesla Owner API & Streaming WS<br/>Text + Binary JSON · Global / CN Auto-Route"]
+    Browser["Web Browser / HA Ingress<br/>HTTP/2 · /ws/live · ETag 304 · Gzip"]
+  end
+
+  subgraph Bin["TeslaMate-RS Single Binary (~7.8-10 MB · 4.1 MB Idle · 2-Worker Tokio)"]
+    API["tm-crypto-api<br/>Cloak AES.GCM.V1 · rustls · OAuth Refresh"]
+    Core["tm-core (Zero I/O)<br/>Pure-Function Anti-Wakeup FSM"]
+    Batcher["PositionBatcher (Write Path)<br/>UNNEST Micro-Batches: 15 frames / 5s / SIGTERM<br/>(85%+ Fewer Write TXNs)"]
+    Dash["Grafana Engine (Read Path)<br/>25 Built-in Dashboards · READ ONLY + ETag/Gzip<br/>(124 ms 1y Cold / 1.1 ms Cached)"]
+    SPA["Embedded Brotli-11 SPA<br/>420.2 KB · Lazy ECharts 6 + Leaflet Canvas"]
+    IO["tm-io<br/>MQTT/HA FxHashMap · SRTM 8B Disk Seeks · Geocoder"]
+    Pool["Scale-to-Zero PG Pool<br/>min=0, max=3, idle=60s (0 Conns Asleep)"]
+  end
+
+  subgraph Storage["Storage & External Systems"]
+    PG["PostgreSQL 15-19<br/>109 Ecto Migrations + 3 Additive tm_* Tables"]
+    Broker["MQTT Broker / Home Assistant"]
+    Disk["Local Disk<br/>backups/ · import/ · srtm/ (.hgt)"]
+    CloudBak["Encrypted Cloud Backup<br/>FastCDC + AES-256-GCM (GCS/GDrive/S3/WebDAV)"]
+  end
+
+  Tesla <-->|"Non-waking sleep guard"| API
+  API --> Core
+  Core --> Batcher
+  Core --> IO
+  Batcher --> Pool
+  Dash -->|"READ ONLY SQL"| Pool
+  Pool <-->|"TCP or Unix Socket"| PG
+  IO <-->|"60+ topics / Discovery"| Broker
+  IO <-->|"8-byte read_exact_at"| Disk
+  SPA <-->|"REST + /ws/live"| Browser
+  Dash --> SPA
+  Pool -->|"pg_dump / chunks"| CloudBak
 ```
+
+### 2. Database Deployment Topology (Bundled PG 17 vs. Standalone / Shared PG 19)
+
+```mermaid
+flowchart TB
+  subgraph M1["Mode 1: All-in-One (Docker / HA Add-on)"]
+    A1["teslamate-rs container<br/>mem_limit: 64m · read_only: true"] -->|"Docker bridge network"| D1["Bundled PostgreSQL 17-alpine<br/>32 MB buffers · jit=off · pg_dump 17"]
+  end
+
+  subgraph M2["Mode 2: Standalone PG 18 / 19 (Peak Speed)"]
+    A2["teslamate-rs native binary<br/>systemd / launchd (~4.1-11 MB RAM)"] -->|"Local TCP or Unix Domain Socket<br/>Zero container overlay"| D2["Dedicated Host PostgreSQL 18 / 19<br/>PG 19 I/O & storage gains · matching pg_dump 19"]
+  end
+
+  subgraph M3["Mode 3: Shared Single PG 19 (Multi-App)"]
+    A3["teslamate-rs<br/>(--no-tune + --revoke-superuser)"] --> D3["Single Shared PostgreSQL 19 Instance<br/>db: teslamate | db: immich | db: app_db"]
+    B3["Immich / VectorChord"] --> D3
+    C3["Nextcloud / Other Apps"] --> D3
+  end
+```
+
+| Deployment Topology | PostgreSQL Version | Best For | Key Advantage | Setup / Backup Command |
+| --- | --- | --- | --- | --- |
+| **All-in-One (Docker / HA Add-on)** | Bundled PG 17 | Raspberry Pi, Home Assistant, quick VPS deploy | Zero manual DB setup; isolated `/data/pgdata` or volume | `install.sh` or HA Add-on `embedded` |
+| **Standalone Host PG 18 / 19** | Host PG 18 or 19 | Enthusiasts wanting max I/O speed & minimal overhead | No Docker FS overlay, Unix socket support, native `pg_dump 19` | `setup-postgres.sh --pg-version 19` + `install-binary.sh` |
+| **Shared Multi-App PG 19** | Shared Host PG 19 | Home servers already running Immich, Nextcloud, etc. | One DB engine shares OS page cache & saves container RAM | `setup-postgres.sh --skip-install --no-tune` + `--revoke-superuser` |
+
+### 3. Rust Workspace Crates & Modules
 
 | Crate | Responsibility | Key Modules |
 | --- | --- | --- |
@@ -354,6 +484,17 @@ flowchart LR
 
 ### Tracking Upstream TeslaMate
 Baseline upstream commit metadata is tracked in [UPSTREAM_COMMIT](UPSTREAM_COMMIT) (`v4.5.0`, plus upstream PR fixes through `#6092` / `#5867` / `#5637`). Use `./scripts/sync_upstream_check.sh` and [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) to diff upstream migrations, vehicle thresholds, MQTT topics, and dashboard SQL.
+
+---
+
+## Troubleshooting & Support
+
+- Run the read-only health & configuration checker anytime (redacts all secrets):
+  ```bash
+  ./scripts/doctor.sh --dir ./teslamate-rs
+  ```
+- Consult the [Full FAQ & Troubleshooting Guide](docs/FAQ.md) for reverse proxy templates, manual `.sql.gz` restore commands, and common error fixes.
+- Opening an issue on [GitHub Issues](https://github.com/elvin-li/teslamate-rs/issues)? Include `doctor.sh` output and container logs, and **never** attach `.env`, `ENCRYPTION_KEY`, or Tesla OAuth tokens.
 
 ---
 

@@ -40,3 +40,9 @@ Ultra-lean single-binary Rust drop-in implementation of TeslaMate (`~7.8 MB` mac
 | `backup_retention_count` | `14` | Maximum local `.sql.gz` backups kept (`0` keeps all) |
 | `disable_terrain` | `false` | Disable SRTM elevation lookups |
 | `tz` | `Asia/Shanghai` | Container timezone (e.g. `UTC`, `America/New_York`, `Europe/Berlin`, `Asia/Shanghai`) |
+
+## Troubleshooting & FAQ
+
+- **External PostgreSQL 18 / 19 backups**: The add-on image ships `postgresql17-client`. When connecting in `external` mode to PostgreSQL 18 or 19, take SQL snapshots directly on your PostgreSQL host with matching `pg_dump` 18/19.
+- **`earthdistance` error on first boot (`external` mode)**: Grant temporary `SUPERUSER` to the PostgreSQL role before first boot so `20240929084639_recreate_geo_extensions.sql` succeeds, then optionally revoke it afterward.
+- Full guides: [FAQ & Troubleshooting (English)](https://github.com/elvin-li/teslamate-rs/blob/main/docs/FAQ.md) · [常见问题与排查 (简体中文)](https://github.com/elvin-li/teslamate-rs/blob/main/docs/FAQ.zh-CN.md)

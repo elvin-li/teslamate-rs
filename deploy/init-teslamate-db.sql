@@ -1,22 +1,30 @@
 -- Standalone PostgreSQL database initialization script for TeslaMate-RS
--- Use on existing PostgreSQL 15-17 servers (Synology, QNAP, Unraid, 1Panel, PVE, external DB)
+-- Use on existing PostgreSQL 15-19 servers (Synology, QNAP, Unraid, 1Panel, PVE, external DB)
 -- Usage:
---   psql -U postgres -v teslamate_pass="'change_me_strong_password'" -f deploy/init-teslamate-db.sql
+--   psql -U postgres -v teslamate_pass='change_me_strong_password' -f deploy/init-teslamate-db.sql
+
+\set ON_ERROR_STOP on
 
 \if :{?teslamate_pass}
 \else
-  \set teslamate_pass '''teslamate'''
+  \set teslamate_pass 'teslamate'
 \endif
 
+SELECT set_config('tm.pass', :'teslamate_pass', false);
+
 DO $$
+DECLARE
+  v_pass text := current_setting('tm.pass');
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'teslamate') THEN
-    CREATE ROLE teslamate WITH LOGIN SUPERUSER PASSWORD :'teslamate_pass';
+    EXECUTE format('CREATE ROLE teslamate WITH LOGIN SUPERUSER PASSWORD %L', v_pass);
   ELSE
-    ALTER ROLE teslamate WITH LOGIN SUPERUSER PASSWORD :'teslamate_pass';
+    EXECUTE format('ALTER ROLE teslamate WITH LOGIN SUPERUSER PASSWORD %L', v_pass);
   END IF;
 END
 $$;
+
+SELECT set_config('tm.pass', '', false);
 
 SELECT 'CREATE DATABASE teslamate OWNER teslamate ENCODING ''UTF8'''
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'teslamate')\gexec
@@ -25,7 +33,7 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'teslamate')\gexec
 
 ALTER SCHEMA public OWNER TO teslamate;
 
--- Verify contrib extensions required by Ecto migrations (earthdistance requires SUPERUSER on PG17)
+-- Verify contrib extensions required by Ecto migrations (earthdistance requires SUPERUSER on PG 15-19)
 SELECT name, default_version, installed_version
 FROM pg_available_extensions
 WHERE name IN ('cube', 'earthdistance')

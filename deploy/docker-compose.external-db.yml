@@ -15,23 +15,39 @@ services:
       DATABASE_PORT: ${DATABASE_PORT:-5432}
       DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-3}
       DATABASE_SSL: ${DATABASE_SSL:-false}
+      DISABLE_MQTT: ${DISABLE_MQTT:-false}
       MQTT_HOST: ${MQTT_HOST:-host.docker.internal}
       MQTT_PORT: ${MQTT_PORT:-1883}
       MQTT_USERNAME: ${MQTT_USERNAME:-}
       MQTT_PASSWORD: ${MQTT_PASSWORD:-}
       MQTT_NAMESPACE: ${MQTT_NAMESPACE:-}
+      MQTT_TLS: ${MQTT_TLS:-false}
+      MQTT_TLS_ACCEPT_INVALID_CERTS: ${MQTT_TLS_ACCEPT_INVALID_CERTS:-false}
       MQTT_HOME_ASSISTANT_DISCOVERY: ${MQTT_HOME_ASSISTANT_DISCOVERY:-false}
+      MQTT_HOME_ASSISTANT_DISCOVERY_PREFIX: ${MQTT_HOME_ASSISTANT_DISCOVERY_PREFIX:-homeassistant}
+      SRTM_CACHE_DIR: ${SRTM_CACHE_DIR:-/srtm}
+      DISABLE_TERRAIN: ${DISABLE_TERRAIN:-false}
+      DISABLE_TESLA_API: ${DISABLE_TESLA_API:-false}
       BACKUP_DIR: /backups
       BACKUP_SCHEDULE_HOURS: ${BACKUP_SCHEDULE_HOURS:-0}
       BACKUP_RETENTION_COUNT: ${BACKUP_RETENTION_COUNT:-14}
       IMPORT_DIR: /import
-      TZ: ${TZ:-Asia/Shanghai}
+      TZ: ${TZ:-UTC}
       PORT: ${PORT:-4000}
+      AUTH_USERNAME: ${AUTH_USERNAME:-admin}
+      AUTH_PASSWORD: ${AUTH_PASSWORD:-}
     volumes:
       - ../backups:/backups
       - ../import:/import
+      - ../srtm:/srtm
     ports:
       - "${PORT:-4000}:${PORT:-4000}"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- \"http://127.0.0.1:$${PORT:-4000}/health/ready\" >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     extra_hosts:
       - "host.docker.internal:host-gateway"
     cap_drop:

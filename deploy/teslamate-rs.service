@@ -11,6 +11,7 @@ EnvironmentFile=/etc/teslamate/teslamate.env
 ExecStart=/usr/local/bin/teslamate-rs
 Restart=on-failure
 RestartSec=5
+StateDirectory=teslamate
 MemoryMax=64M
 MemoryHigh=32M
 NoNewPrivileges=true

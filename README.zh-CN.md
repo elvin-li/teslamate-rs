@@ -8,7 +8,7 @@
 
 [English](README.md) | **简体中文**
 
-[核心优势](#核心优势) · [界面与主题](#界面展示与主题矩阵) · [功能特性](#核心功能一览) · [30秒无损迁移](#30-秒无损平滑迁移随时回滚) · [安装部署](#部署方式选择) · [接口与环境变量](#常用-http-api-接口) · [常见问题](#常见问题) · [架构说明](#系统架构与-workspace-模块)
+[核心优势](#核心优势) · [为什么这么快](#为什么这么快) · [界面与主题](#界面展示与主题矩阵) · [功能特性](#核心功能一览) · [30秒无损迁移](#30-秒无损平滑迁移随时回滚) · [安装部署](#部署方式选择) · [接口与环境变量](#常用-http-api-接口) · [常见问题](#常见问题) · [架构原理](#架构原理与-workspace-模块)
 
 [![CI](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml)
 [![Release Containers & HA Add-on](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml)
@@ -53,6 +53,35 @@
 | **1 年跨度分析耗时** | Grafana 逐面板串行 SQL（1y `行程详情` `12,358 ms`） | 内置只读事务 + `ETag`/gzip 缓存引擎（1y `行程详情` **`124 ms`**、`行程统计` **`135 ms`**、`满电续航估算` **`136 ms`**，缓存命中 **`1.1 ms`**） |
 | **PostgreSQL 与结构** | PG 15–17（`public.schema_migrations` + `AES.GCM.V1`） | 支持 **PG 15–19**（直接执行 `109` 条 Ecto 迁移，不建 `_sqlx_migrations`，仅增 `3` 张 `tm_*` 辅助表，原库零改动、免重登） |
 | **界面、主题与电价** | 仅英文界面、单一固定围栏电价 | **简体中文 / English**、**6 套明暗双色主题**、**3 档字号密度**（标准 / 紧凑 / 大字护眼）、**峰谷分时电价**、**MQTT/HA 实时状态**、**GPX/CSV 导出** |
+
+### 为什么这么快
+
+| **`~100×`** 1 年查询提速 | **`~130×+`** 空闲内存降幅 | **`85%+`** 磁盘写事务减少 | **`0`** 休眠期 DB 连接 |
+| :---: | :---: | :---: | :---: |
+| **`124 ms`** 冷查询（缓存 **`1.1 ms`**）<br />对比原版 `12,358 ms`（`440 万+` 点） | **`4.1 MB`** 空闲 · **`11.0 MB`** 1 年重负载<br />对比原版 `~550–650 MB` BEAM + Grafana | `PositionBatcher` **`UNNEST`** 微批写入<br />（满 15 帧 / 5 秒 / 切状态 / `SIGTERM`） | `min_connections = 0`、`idle_timeout = 60s`<br />+ **`0 B`** SRTM 堆内存（`8B` 磁盘偏移直读） |
+
+```text
+1 年跨度「行程详情」查询耗时（440 万+ 行 positions 实测）
+  官方原版 (Elixir + Grafana)   ████████████████████  12,358 ms
+  TeslaMate-RS（冷查询）        ▏                       124 ms  （提速 ~100 倍；行程统计 135 ms / 续航估算 136 ms）
+  TeslaMate-RS（ETag 缓存命中） ▏                       1.1 ms  （304 Not Modified）
+
+应用常驻物理内存（不含 PostgreSQL）
+  官方 BEAM + Grafana           ████████████████████   ~600 MB  （~550–650 MB）
+  TeslaMate-RS（1 年重负载后）  ▍                      11.0 MB  （降低 ~50–60 倍）
+  TeslaMate-RS（车辆休眠空闲）  ▏                       4.1 MB  （降低 ~130 倍+）
+
+前端资源体量（预压缩）
+  Grafana + Phoenix 前端        ████████████████████  ~300 MB+
+  TeslaMate-RS Brotli-11 SPA    ▏                     420.2 KB  （ECharts 6 按需懒加载 + Leaflet 1.9 Canvas 渲染）
+```
+
+没有任何玄学——核心在于消除了每一层的无效开销：
+- **零跨进程序列化跳转**：看板 SQL 直接在进程内通过 `BEGIN TRANSACTION READ ONLY` 与服务端降采样执行，告别 Phoenix → HTTP → Grafana → 浏览器多跳转发。
+- **毫秒级缓存与极简前端**：单调 `ETag` + `304` + 实时 `gzip` 让二次打开低至 **`1.1 ms`**；内嵌 **`420.2 KB`** Brotli-11 SPA 严格按需异步加载 ECharts，首屏秒开。
+- **`UNNEST` 批量原子落盘（写事务 `-85%+`）**：`PositionBatcher` 把高频坐标打包为数组一次写入，显著减少 WAL 写入放大，延长树莓派 SD 卡与 SSD 寿命。
+- **连接池休眠归零与受限运行时**：2-Worker Tokio（`512 KiB` 栈）搭配 `rustls`（零 OpenSSL），车辆休眠 60 秒后连接池自动缩容至 **`0`**。
+- **零堆内存地形直读**：SRTM `.hgt` 瓦片通过 `8 字节` `read_exact_at` 偏移直读，不把整块高程网格加载进内存。
 
 ---
 
@@ -200,9 +229,17 @@
 
 ### 方式 A：一键 Docker 安装脚本（Linux / VPS / NAS）
 ```bash
+# 一键安装（自动识别宿主机 TZ 时区、生成随机密钥并拉起低内存 PG17 栈）：
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh
+
+# 自定义端口、同时启用内置 Mosquitto 与网页 Basic Auth 密码保护：
+curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- \
+  --port 4000 --with-mqtt --with-auth
+
+# 原地升级镜像并平滑重建容器（自动保留现有 .env 与数据卷）：
+curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- --upgrade
 ```
-支持 `--dir <目录>`、`--port <端口>`、`--version <版本>` 与 `--no-start`（自动生成安全随机 `.env` 密钥并启动容器）。
+同时支持 `--dir <目录>`、`--version <版本>`（`0.8.1` 或 `v0.8.1`）、`--tz <时区>`、`--external-db`（`--db-host`）、`--status`、`--logs`、`--uninstall`（`--purge`）与 `--no-start`。
 
 ### 方式 B：Home Assistant Add-on 加载项（内置 PG17 或连接外部库）
 1. 点击顶部 **Add Repository** 徽章，或在 HA **设置 → 加载项 → 加载项商店 → 仓库** 中添加 `https://github.com/elvin-li/teslamate-rs`。
@@ -215,20 +252,23 @@ curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/
 ### 方式 C：Docker Compose（多架构 `amd64` / `arm64`）
 ```bash
 cp .env.example .env
-# 编辑 ENCRYPTION_KEY、POSTGRES_PASSWORD / DATABASE_PASS 与 TZ（如 Asia/Shanghai）
+# 编辑 ENCRYPTION_KEY、POSTGRES_PASSWORD / DATABASE_PASS 与 TZ（默认为 UTC，如改为 Asia/Shanghai）
 docker compose up -d
 
-# 如需同时拉起内置 Mosquitto MQTT 服务：
+# 如需同时拉起内置 Mosquitto MQTT 服务（需先在 .env 中设置 DISABLE_MQTT=false，默认仅绑定 127.0.0.1:1883）：
 docker compose --profile mqtt up -d
 ```
-- 默认 [docker-compose.yml](docker-compose.yml) 启动调优版 `postgres:17-alpine`（`mem_limit: 192m`）与 `ghcr.io/elvin-li/teslamate-rs:latest`（`mem_limit: 64m`、`read_only: true`）。
+- 默认 [docker-compose.yml](docker-compose.yml) 启动调优版 `postgres:17-alpine`（`mem_limit: 192m`）与 `ghcr.io/elvin-li/teslamate-rs:latest`（`mem_limit: 64m`、`read_only: true`，并自动挂载 `./backups`、`./import` 与 `./srtm` 高程缓存目录）。
 - 连接宿主机/NAS 已有数据库请使用：
   ```bash
   docker compose -f deploy/docker-compose.external-db.yml up -d
   ```
 
-### 方式 D：预编译静态二进制 & 一键部署 PostgreSQL 脚本
-可直接在 [最新 Release 页面](https://github.com/elvin-li/teslamate-rs/releases/latest) 下载开箱即用的 `linux-amd64` / `linux-arm64` 静态二进制文件及 `.sha256` 校验。
+### 方式 D：静态二进制一键部署（`systemd`）& 数据库初始化脚本
+可从 [最新 Release 页面](https://github.com/elvin-li/teslamate-rs/releases/latest) 自动下载对应架构静态二进制（`linux-amd64` / `linux-arm64`），校验 SHA-256 并配置 `systemd` 托管：
+```bash
+curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install-binary.sh | sh -s -- --with-systemd
+```
 
 如需在 Linux / 树莓派 / Armbian / macOS 上快速初始化低内存 PostgreSQL：
 ```bash
@@ -238,12 +278,38 @@ chmod +x scripts/setup-postgres.sh
 # 树莓派 / Armbian 非交互式超低内存档：
 ./scripts/setup-postgres.sh --profile ultra-lean --non-interactive
 
-# 已有 PostgreSQL（跳过软件安装，仅建库与调优）：
-./scripts/setup-postgres.sh --skip-install --non-interactive
+# 已有 / 共享 PostgreSQL（如与 Immich / Nextcloud 同库，只建库授权、不修改全局参数）：
+./scripts/setup-postgres.sh --skip-install --no-tune --non-interactive
+
+# 首次启动完成迁移后（>= 109 条），按需一键收回 SUPERUSER 权限：
+./scripts/setup-postgres.sh --revoke-superuser --user teslamate --db teslamate
 ```
 配套配置与 SQL 模板见 [deploy/postgres-lowmem.conf](deploy/postgres-lowmem.conf)、[deploy/init-teslamate-db.sql](deploy/init-teslamate-db.sql) 与 [.env.example](.env.example)。
 
-> **关于 `SUPERUSER` 说明**：官方迁移 `20240929084639_recreate_geo_extensions.sql` 会重建 `cube` 与非受信任扩展 `earthdistance`。首次迁移完成后可根据需要收回权限：`sudo -u postgres psql -c "ALTER ROLE teslamate NOSUPERUSER;"`。
+#### 独立部署 PostgreSQL 18 / 19（专库或与多应用合一共享）
+Docker Compose 与 HA 加载项内置版默认选用 **`PostgreSQL 17`**，兼顾开箱即用稳定性与容器内 `pg_dump 17` 匹配。如果你采用 **独立/原生部署**（物理机、VPS、macOS 或 NAS），完全可以直接搭配最新的 **PostgreSQL 18 或 19**，获得零容器文件系统损耗、共享操作系统页缓存、可选 Unix Domain Socket 直连（`DATABASE_SOCKET_DIR`）、同版本 `pg_dump 19` 备份以及 PG 18/19 在异步 I/O、Vacuum 与存储压缩上的全部红利：
+
+- **macOS（Homebrew）**：一条命令自动安装并初始化 PG 19（加 `--skip-install` 时也会优先自动识别本机已装的 PG `19 / 18 / 17`）：
+  ```bash
+  ./scripts/setup-postgres.sh --pg-version 19
+  ```
+- **Debian / Ubuntu（PGDG 官方源）**：先从 PostgreSQL 官方源（`apt.postgresql.org`）安装 `postgresql-19 postgresql-contrib-19`，再执行一键建库（若该 PG 19 实例同时给 **Immich、Nextcloud 等其他服务共用**，务必加上 `--no-tune` 避免覆盖全局连接数与内存设置）：
+  ```bash
+  ./scripts/setup-postgres.sh --skip-install --no-tune --non-interactive
+  ```
+- **Docker 连接宿主机外部 PG 19**：执行 `scripts/install.sh --external-db --db-host <宿主机地址>` 指向本地 PG 19 或外部 `postgres:19-alpine` 容器。
+
+> **PG 18/19 注意事项**：① 切勿把 PG 19 直接挂载到旧版 PG 17 数据目录上，跨大版本升级请使用 `pg_dump` 导出恢复或 `pg_upgrade`。② Docker 版 `teslamate-rs` 内置的是 `pg_dump 17`，若连接外部 PG 18/19，请使用宿主机 `pg_dump 18/19` 备份，或改用原生二进制运行并通过 `PG_DUMP_BIN` 指定对应版本。
+
+#### 配套辅助脚本一览
+
+| 脚本 | 作用 |
+| --- | --- |
+| [`scripts/install.sh`](scripts/install.sh) | Docker 一键安装、原地升级（`--upgrade`）、外部库模式（`--external-db`）、`--with-mqtt`、`--with-auth`、`--status`、`--logs`、`--uninstall` |
+| [`scripts/install-binary.sh`](scripts/install-binary.sh) | 一键下载静态 Linux 二进制 + SHA-256 校验，可选自动创建系统用户、环境模板与 `systemd` 服务 |
+| [`scripts/setup-postgres.sh`](scripts/setup-postgres.sh) | 安装 PostgreSQL 15–19 + `contrib`、低内存调优（共享实例可加 `--no-tune`）、建库生成 `.env` 及 `--revoke-superuser` |
+| [`scripts/doctor.sh`](scripts/doctor.sh) | 全程只读自检工具（检查 `.env`、`/health/ready`、`/api/bootstrap`、MQTT、PG 扩展与迁移数、`pg_dump` 版本及目录可写性） |
+| [`scripts/sync_upstream_check.sh`](scripts/sync_upstream_check.sh) | 对比上游 [teslamate-org/teslamate](https://github.com/teslamate-org/teslamate) 的迁移脚本、阈值与看板变更 |
 
 ### 方式 E：源码原生编译（macOS `launchd` / Linux `systemd`）
 ```bash
@@ -322,27 +388,91 @@ cargo build --release --bin teslamate-rs
   不会。`tm-core` 状态机在 `TryingToSleep`、`Asleep`、`Offline` 下仅做不会唤醒车机的状态检查，睡眠或离线时主动断开 Streaming，并在收到限流/静默事件时严格遵守 `retry_after`。
 - **从官方 TeslaMate 切过来之后还能切回去吗？**
   可以。`teslamate-rs` 直接运行官方 109 条 Ecto 迁移且不修改任何官方表结构（仅使用 3 张 `tm_*` 前缀辅助表），停止后即可随时切回官方容器。
+- **如何安全获取特斯拉 OAuth 登录令牌？**
+  切勿向陌生网站提交特斯拉账号密码！建议在本地用开源工具 [Tesla Auth](https://github.com/adriankumpf/tesla_auth) 生成 Access / Refresh Token 后粘贴到 **设置 → 账号管理**。
 - **同时支持国际版和中国区特斯拉账号吗？**
   支持。程序会根据令牌自动路由国际区与国区 Owner API / Streaming 地址，并支持多账号并行管理与故障转移。
 - **地图显示需要申请第三方地图 Key 吗？**
   不需要。内置 Leaflet 1.9 地图默认使用免密钥 `WGS-84` OpenStreetMap 底图，在设置页也可一键切换高德纠偏（`GCJ-02`）坐标。
+- **为什么行程海拔曲线空白或缺失？**
+  系统同时解析 `Text` / `Binary` 实时流高程并回退读取本地 `.hgt`（`SRTM_CACHE_DIR=/srtm`）。Docker 用户请确认已挂载 `./srtm:/srtm`（新版 Compose 与 `install.sh` 已默认开启）。
+- **为什么页面显示黄色「MQTT 未连接」状态？**
+  如果暂不使用 MQTT / Home Assistant 推送，只需在 `.env` 添加 `DISABLE_MQTT=true` 并重启容器即可（通过 `install.sh` 安装时如未加 `--with-mqtt` 已默认禁用）。
+- **能与 Immich 等服务共用 PostgreSQL 15–19 并收回 `SUPERUSER` 吗？**
+  可以。共享实例初始化请加 `--no-tune`，首次启动完成 109 条迁移后执行 `./scripts/setup-postgres.sh --revoke-superuser`。注意：Docker 容器内置 `pg_dump` 17，连接外部 PG 18/19 备份时请在宿主机执行 `pg_dump` 或配置原生 `PG_DUMP_BIN`。
+
+> 查看完整手册：[**FAQ、Nginx/Caddy/Traefik 反向代理、备份恢复与故障排查指南**](docs/FAQ.zh-CN.md)（[English FAQ](docs/FAQ.md)）。
 
 ---
 
-## 系统架构与 Workspace 模块
+## 架构原理与 Workspace 模块
+
+### 1. 运行时架构与高速读写链路
 
 ```mermaid
 flowchart LR
-  Tesla["Tesla Owner API / Streaming WS"] --> API["tm-crypto-api<br/>(Vault AES-GCM 与 OAuth)"]
-  API --> Core["tm-core<br/>(纯函数防唤醒状态机)"]
-  Core --> DB["tm-db<br/>(零空闲连接池 / 批写入 / 分析引擎)"]
-  Core --> IO["tm-io<br/>(MQTT / SRTM 8B直读 / 地理围栏)"]
-  DB --> PG["PostgreSQL 15-19<br/>(完全兼容官方 Ecto 库结构)"]
-  IO --> Broker["MQTT Broker / Home Assistant"]
-  Bin["tm-bin<br/>(2线程 Tokio / Axum / Brotli 前端 / 云备份)"] --> Core
-  Bin --> DB
-  Bin --> IO
+  subgraph Cloud["车端云服务与客户端"]
+    Tesla["Tesla Owner API & Streaming WS<br/>Text + Binary JSON · 国际区/国区自动路由"]
+    Browser["网页端 / Home Assistant Ingress<br/>HTTP/2 · /ws/live · ETag 304 · Gzip"]
+  end
+
+  subgraph Bin["TeslaMate-RS 单二进制 (~7.8-10 MB · 空闲 4.1 MB · 2 线程 Tokio)"]
+    API["tm-crypto-api<br/>Cloak AES.GCM.V1 · rustls · Token 刷新"]
+    Core["tm-core (纯函数零 I/O)<br/>防唤醒车辆睡眠状态机"]
+    Batcher["PositionBatcher (写链路)<br/>UNNEST 微批：15 帧 / 5 秒 / SIGTERM<br/>(写事务减少 85%+)"]
+    Dash["Grafana 分析引擎 (读链路)<br/>25 套内置看板 SQL · 只读事务 + ETag/Gzip<br/>(1年冷查询 124 ms / 缓存 1.1 ms)"]
+    SPA["内嵌 Brotli-11 前端 SPA<br/>420.2 KB · ECharts 6 按需加载 + Leaflet Canvas"]
+    IO["tm-io<br/>MQTT/HA 脏检查 · SRTM 8B 偏移直读 · 逆地理编码"]
+    Pool["归零连接池 PG Pool<br/>min=0, max=3, idle=60s (休眠连接归 0)"]
+  end
+
+  subgraph Storage["持久化与外部生态"]
+    PG["PostgreSQL 15-19<br/>109 条官方 Ecto 迁移 + 3 张隔离 tm_* 表"]
+    Broker["MQTT Broker / Home Assistant"]
+    Disk["本地磁盘<br/>backups/ · import/ · srtm/ (.hgt)"]
+    CloudBak["端到端加密云备份<br/>FastCDC + AES-256-GCM (GCS/GDrive/S3/WebDAV)"]
+  end
+
+  Tesla <-->|"严格防唤醒守卫"| API
+  API --> Core
+  Core --> Batcher
+  Core --> IO
+  Batcher --> Pool
+  Dash -->|"READ ONLY 只读查询"| Pool
+  Pool <-->|"TCP 或 Unix Socket"| PG
+  IO <-->|"60+ 主题 / 自动发现"| Broker
+  IO <-->|"8 字节 read_exact_at"| Disk
+  SPA <-->|"REST + /ws/live"| Browser
+  Dash --> SPA
+  Pool -->|"pg_dump / 增量切片"| CloudBak
 ```
+
+### 2. 数据库部署拓扑（内置 PG 17 vs. 独立/多应用共享 PG 19）
+
+```mermaid
+flowchart TB
+  subgraph M1["模式一：全栈一体（Docker / HA 加载项）"]
+    A1["teslamate-rs 容器<br/>mem_limit: 64m · 只读根文件系统"] -->|"Docker 内网桥接"| D1["内置 PostgreSQL 17-alpine<br/>32 MB buffers · jit=off · 自带 pg_dump 17"]
+  end
+
+  subgraph M2["模式二：独立专享 PG 18 / 19（极致性能）"]
+    A2["teslamate-rs 原生单文件<br/>systemd / launchd (约 4.1-11 MB 内存)"] -->|"本机 TCP 或 Unix Domain Socket<br/>零容器虚拟层损耗"| D2["宿主机原生 PostgreSQL 18 / 19<br/>充分释放 PG 19 I/O 与存储优化 · 匹配 pg_dump 19"]
+  end
+
+  subgraph M3["模式三：单库多应用合一 PG 19（共享最省内存）"]
+    A3["teslamate-rs<br/>(--no-tune + --revoke-superuser)"] --> D3["单一共享 PostgreSQL 19 实例<br/>库1: teslamate | 库2: immich | 库3: 其他应用"]
+    B3["Immich / VectorChord"] --> D3
+    C3["Nextcloud / 其他业务"] --> D3
+  end
+```
+
+| 部署拓扑模式 | PostgreSQL 版本 | 适用场景 | 核心收益 | 部署与备份命令 |
+| --- | --- | --- | --- | --- |
+| **全栈一体（Docker / HA 加载项）** | 内置 PG 17 | 树莓派、Home Assistant、快速 VPS 部署 | 零手工建库，数据卷或 `/data/pgdata` 开箱随快照备份 | `install.sh` 或 HA 加载项 `embedded` |
+| **独立专享宿主 PG 18 / 19** | 宿主 PG 18 或 19 | 追求极致 I/O 吞吐与最低延迟的进阶玩家 | 无容器层开销、支持 Unix Socket、原生同版本 `pg_dump 19` | `setup-postgres.sh --pg-version 19` + `install-binary.sh` |
+| **多应用共享同一 PG 19** | 共享宿主 PG 19 | 同机运行 Immich、Nextcloud 等多服务的家用服务器 | 只需一套 PG 共享 OS 页缓存，大幅省去多套数据库常驻内存 | `setup-postgres.sh --skip-install --no-tune` + `--revoke-superuser` |
+
+### 3. Rust Workspace 核心模块一览
 
 | Crate | 核心职责 | 主要源码模块 |
 | --- | --- | --- |
@@ -354,6 +484,17 @@ flowchart LR
 
 ### 跟进上游官方演进
 根目录 [UPSTREAM_COMMIT](UPSTREAM_COMMIT) 记录了当前对齐的官方基准版本（`v4.5.0`，并跟进融合了上游 `#6092`、`#5867`、`#5637` 等修复与功能）。可通过 `./scripts/sync_upstream_check.sh` 配合 [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) 比对上游迁移、阈值、MQTT 主题与仪表盘 SQL 变更。
+
+---
+
+## 故障排查与反馈
+
+- 遇到启动、数据库或连车异常时，优先运行只读诊断脚本（绝不会打印密钥）：
+  ```bash
+  ./scripts/doctor.sh --dir ./teslamate-rs
+  ```
+- 完整配置模板与恢复命令详见 [常见问题与故障排查指南](docs/FAQ.zh-CN.md)。
+- 提交 [GitHub Issue](https://github.com/elvin-li/teslamate-rs/issues) 反馈问题时，可附上 `doctor.sh` 与容器日志，但请**务必屏蔽 `.env`、`ENCRYPTION_KEY` 与个人 OAuth Token**。
 
 ---
 
