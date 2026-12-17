@@ -739,24 +739,24 @@ export function t(lang: Lang, key: string, params?: Record<string, string | numb
   return s;
 }
 
-export function translateVehicleState(lang: Lang, state: string): { label: string; cls: string } {
+export function translateVehicleState(lang: Lang, state: string): { label: string; cls: string; tone: string } {
   switch (state) {
     case 'online':
-      return { label: t(lang, 'state.online'), cls: 'has-text-success' };
+      return { label: t(lang, 'state.online'), cls: 'has-text-success', tone: 'online' };
     case 'driving':
-      return { label: t(lang, 'state.driving'), cls: 'has-text-warning' };
+      return { label: t(lang, 'state.driving'), cls: 'has-text-info', tone: 'driving' };
     case 'charging':
-      return { label: t(lang, 'state.charging'), cls: 'has-text-danger' };
+      return { label: t(lang, 'state.charging'), cls: 'has-text-success', tone: 'charging' };
     case 'asleep':
-      return { label: t(lang, 'state.asleep'), cls: 'has-text-link' };
+      return { label: t(lang, 'state.asleep'), cls: 'has-text-link', tone: 'asleep' };
     case 'suspended':
-      return { label: t(lang, 'state.suspended'), cls: 'has-text-warning' };
+      return { label: t(lang, 'state.suspended'), cls: 'has-text-warning', tone: 'suspended' };
     case 'offline':
-      return { label: t(lang, 'state.offline'), cls: 'has-text-grey' };
+      return { label: t(lang, 'state.offline'), cls: 'has-text-grey', tone: 'offline' };
     case 'updating':
-      return { label: t(lang, 'state.updating'), cls: 'has-text-info' };
+      return { label: t(lang, 'state.updating'), cls: 'has-text-info', tone: 'updating' };
     default:
-      return { label: state || t(lang, 'state.online'), cls: 'has-text-success' };
+      return { label: state || t(lang, 'state.online'), cls: 'has-text-success', tone: 'online' };
   }
 }
 

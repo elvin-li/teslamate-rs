@@ -489,6 +489,10 @@
     width: max-content;
     min-width: 100%;
     font-size: var(--tm-fs-sm, 12px);
+    --bulma-table-background-color: transparent;
+    --bulma-table-striped-row-even-background-color: color-mix(in srgb, var(--tm-surface-2) 45%, var(--tm-surface));
+    --bulma-table-row-hover-background-color: color-mix(in srgb, var(--tm-accent) 7%, var(--tm-surface));
+    --bulma-table-cell-border-color: var(--tm-border-subtle);
   }
 
   table td,
@@ -501,22 +505,50 @@
   table tbody tr {
     min-height: 36px;
     transition: background-color var(--tm-fast, 120ms) var(--tm-ease, ease);
-
-    &:hover td {
-      background-color: var(--tm-surface-2);
-    }
   }
 
   table thead th {
     position: sticky;
     top: 0;
     z-index: 2;
-    background-color: var(--tm-surface-2, var(--bulma-scheme-main-bis, #f1f5f9));
+    background-color: color-mix(in srgb, var(--tm-surface-2) 92%, var(--tm-surface));
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
     color: var(--tm-muted, var(--bulma-text-weak));
     font-size: var(--tm-fs-xs, 11px);
     font-weight: 600;
     letter-spacing: 0.02em;
     border-bottom: 1px solid var(--tm-border, rgba(140, 152, 175, 0.22));
+    user-select: none;
+    transition: color var(--tm-fast, 120ms) ease, background-color var(--tm-fast, 120ms) ease;
+
+    &.is-sortable:hover,
+    &.is-sorted {
+      color: var(--bulma-text-strong);
+      background-color: var(--tm-surface-2);
+
+      .gf-sort-ind {
+        opacity: 0.68;
+      }
+    }
+
+    &.is-sorted .gf-sort-ind {
+      opacity: 1;
+      color: var(--tm-accent);
+    }
+  }
+
+  .gf-th-inner {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.28rem;
+  }
+
+  .gf-sort-ind {
+    opacity: 0.28;
+    font-size: 0.65rem;
+    line-height: 1;
+    transition: opacity var(--tm-fast, 120ms) ease;
   }
 }
 

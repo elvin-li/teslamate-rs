@@ -64,8 +64,8 @@ function withThemeTooltip(
     borderWidth: 1,
     padding: [8, 10],
     extraCssText: isDark
-      ? 'box-shadow: 0 8px 24px rgba(0,0,0,0.45); border-radius: 8px; max-width: 360px;'
-      : 'box-shadow: 0 8px 24px rgba(15,23,42,0.14); border-radius: 8px; max-width: 360px;',
+      ? 'box-shadow: 0 8px 24px rgba(0,0,0,0.45); border-radius: 8px; max-width: 360px; font-variant-numeric: tabular-nums; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);'
+      : 'box-shadow: 0 8px 24px rgba(15,23,42,0.14); border-radius: 8px; max-width: 360px; font-variant-numeric: tabular-nums; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);',
     textStyle: {
       color: text,
       fontSize: 12,

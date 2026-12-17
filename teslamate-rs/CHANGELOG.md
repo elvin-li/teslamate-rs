@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.4
+
+- **Cockpit Surface Depth & Native UI Polish**: Added subtle architectural sidebar tints and dual-layer light elevation (`web/src/styles/themes/_light.scss`), subtle top specular inner highlight on dark cards (`web/src/styles/themes/_dark.scss`), native `scrollbar-color` / `::selection`, unified `.select` chevrons, crisp `:focus-visible` outlines, tactile active press scaling, and arrow-animated `<details.box>` + blurred `<dialog>` overlays.
+- **Sidebar & Mode-Aware Settings Controls**: Added hardware LED glow on the live WebSocket indicator and state dots on the sidebar vehicle switcher, fixed `64px` collapsed sidebar footer icon stacking, upgraded theme swatch cards to preview active Light/Dark colors with `✓` indicators, and unified segmented controls (`.tm-segmented`) and `.tabs.is-boxed`.
+- **Refined HomeView & Activity Lists**: Replaced text-only car status with semantic `.tm-state-badge` pills (charging green, driving info-blue), added quick-action button icons and card footer divider, added corner icons on Bento KPI cards with clean loading states, and de-cluttered Recent Drives/Charges into breathable icon rows with charger badges and hover arrows.
+- **Uncluttered Dashboard Header, Tables & Charts**: Collapsed custom datetime inputs behind a `Custom` / `自定义` toggle pill in `TimeRangeBar`, styled query timing as a toolbar pill, replaced Unicode map fullscreen button with crisp inline SVGs, upgraded sticky sortable table headers with `aria-sort` and `⇅`/`▲`/`▼` indicators, and enabled `tabular-nums` + backdrop blur on ECharts tooltips.
+
 ## 0.7.3
 
 - **4.1 MB Idle Memory & Compressed Cache**: Replaced eager startup JSON parsing of all 24 built-in dashboards with a compile-time metadata catalog (`BUILTIN_DASHBOARDS`), added lazy Brotli normalization (`MAX_NORM_ENTRIES=4`, `180s` TTL), gzip-compressed `DashCache` storage, and periodic allocator memory trimming (`14.8 MB` → `4.1 MB` idle physical footprint; `11.0 MB` after 5× heavy 1-year queries).

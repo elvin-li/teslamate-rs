@@ -23,6 +23,7 @@ import { Lang, t, translateDashboardTitle } from '../lib/i18n';
 interface Props {
   bootstrap: BootstrapData;
   selectedCarId: number;
+  resolvedTheme?: 'light' | 'dark';
   styleTheme: string;
   density: 'comfortable' | 'compact';
   navLayout: 'sidebar' | 'classic';
@@ -50,6 +51,7 @@ function fmtBytes(bytes: number): string {
 export function SettingsView({
   bootstrap,
   selectedCarId,
+  resolvedTheme = 'light',
   styleTheme,
   density,
   navLayout,
@@ -493,21 +495,29 @@ export function SettingsView({
               </div>
               <div class="field-body">
                 <div class="tm-theme-grid" style={{ width: '100%' }}>
-                  {THEME_SWATCHES.map((sw) => (
-                    <button
-                      key={sw.id}
-                      type="button"
-                      class={`tm-theme-card ${styleTheme === sw.id ? 'is-active' : ''}`}
-                      onClick={() => onChangeStyleTheme(sw.id)}
-                    >
-                      <span class="tm-theme-preview" aria-hidden="true">
-                        <span style={{ backgroundColor: sw.bgDark }} />
-                        <span style={{ backgroundColor: sw.surfaceDark }} />
-                        <span style={{ backgroundColor: sw.color }} />
-                      </span>
-                      <span>{t(lang, sw.labelKey)}</span>
-                    </button>
-                  ))}
+                  {THEME_SWATCHES.map((sw) => {
+                    const isActive = styleTheme === sw.id;
+                    const bgCol = resolvedTheme === 'light' ? sw.bgLight : sw.bgDark;
+                    const surfCol = resolvedTheme === 'light' ? sw.surfaceLight : sw.surfaceDark;
+                    const accCol = resolvedTheme === 'light' ? sw.color : sw.accentDark;
+                    return (
+                      <button
+                        key={sw.id}
+                        type="button"
+                        aria-pressed={isActive}
+                        class={`tm-theme-card ${isActive ? 'is-active' : ''}`}
+                        onClick={() => onChangeStyleTheme(sw.id)}
+                      >
+                        <span class="tm-theme-preview" aria-hidden="true">
+                          <span style={{ backgroundColor: bgCol }} />
+                          <span style={{ backgroundColor: surfCol }} />
+                          <span style={{ backgroundColor: accCol }} />
+                        </span>
+                        <span class="tm-theme-name">{t(lang, sw.labelKey)}</span>
+                        {isActive && <span class="tm-theme-check" aria-hidden="true">✓</span>}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -517,17 +527,19 @@ export function SettingsView({
                 <label class="label">{t(lang, 'set.nav_layout')}</label>
               </div>
               <div class="field-body">
-                <div class="buttons has-addons mb-0">
+                <div class="tm-segmented" role="group" aria-label={t(lang, 'set.nav_layout')}>
                   <button
                     type="button"
-                    class={`button is-small mb-0 ${navLayout === 'sidebar' ? 'is-link is-selected' : ''}`}
+                    aria-pressed={navLayout === 'sidebar'}
+                    class={`tm-segmented-btn ${navLayout === 'sidebar' ? 'is-active' : ''}`}
                     onClick={() => onChangeNavLayout('sidebar')}
                   >
                     {t(lang, 'set.layout_sidebar')}
                   </button>
                   <button
                     type="button"
-                    class={`button is-small mb-0 ${navLayout === 'classic' ? 'is-link is-selected' : ''}`}
+                    aria-pressed={navLayout === 'classic'}
+                    class={`tm-segmented-btn ${navLayout === 'classic' ? 'is-active' : ''}`}
                     onClick={() => onChangeNavLayout('classic')}
                   >
                     {t(lang, 'set.layout_classic')}
@@ -541,17 +553,19 @@ export function SettingsView({
                 <label class="label">{t(lang, 'set.density')}</label>
               </div>
               <div class="field-body">
-                <div class="buttons has-addons mb-0">
+                <div class="tm-segmented" role="group" aria-label={t(lang, 'set.density')}>
                   <button
                     type="button"
-                    class={`button is-small mb-0 ${density === 'comfortable' ? 'is-link is-selected' : ''}`}
+                    aria-pressed={density === 'comfortable'}
+                    class={`tm-segmented-btn ${density === 'comfortable' ? 'is-active' : ''}`}
                     onClick={() => onChangeDensity('comfortable')}
                   >
                     {t(lang, 'set.density_comfortable')}
                   </button>
                   <button
                     type="button"
-                    class={`button is-small mb-0 ${density === 'compact' ? 'is-link is-selected' : ''}`}
+                    aria-pressed={density === 'compact'}
+                    class={`tm-segmented-btn ${density === 'compact' ? 'is-active' : ''}`}
                     onClick={() => onChangeDensity('compact')}
                   >
                     {t(lang, 'set.density_compact')}
@@ -565,17 +579,19 @@ export function SettingsView({
                 <label class="label">{t(lang, 'set.map_coord')}</label>
               </div>
               <div class="field-body">
-                <div class="buttons has-addons mb-0">
+                <div class="tm-segmented" role="group" aria-label={t(lang, 'set.map_coord')}>
                   <button
                     type="button"
-                    class={`button is-small mb-0 ${!defaultGcj ? 'is-link is-selected' : ''}`}
+                    aria-pressed={!defaultGcj}
+                    class={`tm-segmented-btn ${!defaultGcj ? 'is-active' : ''}`}
                     onClick={() => onChangeDefaultGcj(false)}
                   >
                     {t(lang, 'set.map_wgs')}
                   </button>
                   <button
                     type="button"
-                    class={`button is-small mb-0 ${defaultGcj ? 'is-link is-selected' : ''}`}
+                    aria-pressed={defaultGcj}
+                    class={`tm-segmented-btn ${defaultGcj ? 'is-active' : ''}`}
                     onClick={() => onChangeDefaultGcj(true)}
                   >
                     {t(lang, 'set.map_gcj')}

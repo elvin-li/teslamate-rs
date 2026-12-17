@@ -160,9 +160,12 @@ export function TablePanel({
             <tr>
               {visibleCols.map(({ c, idx, fc }) => {
                 const headerLabel = resolveColLabel(fc, c.name, lang);
+                const isSorted = sortCol === idx;
                 return (
                   <th
                     key={c.name}
+                    aria-sort={isSorted ? (sortAsc ? 'ascending' : 'descending') : 'none'}
+                    class={isSorted ? 'is-sorted' : 'is-sortable'}
                     style={{
                       cursor: 'pointer',
                       whiteSpace: 'nowrap',
@@ -177,7 +180,12 @@ export function TablePanel({
                       }
                     }}
                   >
-                    {headerLabel} {sortCol === idx ? (sortAsc ? '▲' : '▼') : ''}
+                    <span class="gf-th-inner">
+                      <span>{headerLabel}</span>
+                      <span class="gf-sort-ind" aria-hidden="true">
+                        {isSorted ? (sortAsc ? '▲' : '▼') : '⇅'}
+                      </span>
+                    </span>
                   </th>
                 );
               })}

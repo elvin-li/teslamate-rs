@@ -10,7 +10,7 @@
 
 [![CI](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml)
 [![Release Containers & HA Add-on](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml)
-[![Version](https://img.shields.io/badge/version-v0.7.3-blue)](https://github.com/elvin-li/teslamate-rs/releases/tag/v0.7.3)
+[![Version](https://img.shields.io/badge/version-v0.7.4-blue)](https://github.com/elvin-li/teslamate-rs/releases/tag/v0.7.4)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-orange)](LICENSE)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-000000?logo=rust)](Cargo.toml)
 
@@ -31,7 +31,7 @@
 
 Verified against a production PostgreSQL 17 database (`11.18M+` rows in `positions`, `4.4M+` rows in a 1-year window):
 
-| Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.7.3`) |
+| Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.7.4`) |
 | --- | --- | --- |
 | **Runtime & Binary** | Elixir BEAM VM + Phoenix + external Grafana container | **`7.6 MB`** static/native Rust binary (`rustls`, zero OpenSSL, 2-worker Tokio runtime w/ `512 KiB` stack) |
 | **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 + ECharts 6 + Leaflet 1.9** SPA (**`~420 KB`**, `430,254 bytes`, ECharts strictly lazy-loaded) |

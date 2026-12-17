@@ -5,7 +5,7 @@ import { gcj02ToWgs84, wgs84ToGcj02 } from '../lib/coords';
 import { addBaseTileLayer } from '../lib/tiles';
 import { Lang, t, translateVehicleState } from '../lib/i18n';
 import { useThemeColors } from '../lib/themeStore';
-import { StatusPill } from './TeslaIcons';
+import { NavIcon, StatusPill } from './TeslaIcons';
 
 /** Official TeslaMate wordmark SVG from elixir/priv/static/images/logo.svg */
 export function TmLogoSvg({ height = 16 }: { height?: number }) {
@@ -370,10 +370,12 @@ export function TimeRangeBar({
         <button
           type="button"
           class={`button is-small mb-0 tm-range-custom-toggle ${customOpen || hasCustom ? 'is-link is-light' : ''}`}
+          aria-pressed={customOpen || hasCustom}
           aria-expanded={customOpen || hasCustom}
           onClick={() => setCustomOpen((v) => !v)}
         >
-          {lang === 'zh' ? '自定义' : 'Custom'}
+          <NavIcon name="calendar" size={13} />
+          <span>{lang === 'zh' ? '自定义' : 'Custom'}</span>
         </button>
       </div>
       <div class={`field has-addons mb-0 tm-range-custom ${(customOpen || hasCustom) ? 'is-open' : ''}`}>
@@ -410,7 +412,7 @@ export function TimeRangeBar({
             <button
               type="button"
               disabled={!fromIn && !toIn}
-              class="button is-small"
+              class={`button is-small ${fromIn || toIn ? 'is-link' : ''}`}
               onClick={applyCustom}
             >
               {t(lang, 'common.apply')}
@@ -778,11 +780,20 @@ export function OsmMap({
         <button
           type="button"
           class="button is-small map-fullscreen-button"
-          style={{ position: 'static', width: '2rem' }}
+          style={{ position: 'static', width: '26px' }}
           onClick={() => setExpanded((e) => !e)}
+          aria-label={expanded ? '退出全屏' : '全屏查看'}
           title={expanded ? '退出全屏' : '全屏查看'}
         >
-          {expanded ? '✕' : '⛶'}
+          {expanded ? (
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 2v4H2M10 2v4h4M6 14v-4H2M10 14v-4h4" />
+            </svg>
+          ) : (
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 6V2h4M10 2h4v4M2 10v4h4M14 10v4h-4" />
+            </svg>
+          )}
         </button>
       </div>
     </div>

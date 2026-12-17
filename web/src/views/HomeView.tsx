@@ -13,7 +13,7 @@ import {
 } from '../lib/api';
 import { useLiveCarSummary } from '../lib/liveStore';
 import { CarStatusIcons, OsmMap } from '../components/GrafanaWidgets';
-import { formatTeslaModelLabel, TeslaVehicleSvg, TpmsChassisWidget } from '../components/TeslaIcons';
+import { formatTeslaModelLabel, NavIcon, TeslaVehicleSvg, TpmsChassisWidget } from '../components/TeslaIcons';
 import { Lang, t, translateVehicleState } from '../lib/i18n';
 
 interface Props {
@@ -158,7 +158,10 @@ function CarCard({
                 <tr>
                   <th>{t(lang, 'home.status')}</th>
                   <td>
-                    <span class={`has-text-weight-semibold ${st.cls}`}>{st.label}</span>
+                    <span class={`tm-state-badge is-${st.tone}`}>
+                      <span class={`tm-state-dot is-${st.tone}`} aria-hidden="true" />
+                      <span>{st.label}</span>
+                    </span>
                     {summary.since_unix_ms > 0 && (
                       <span class="ml-2 is-size-7 has-text-grey">
                         {t(lang, 'home.for_duration')} {fmtStateDuration(summary.since_unix_ms, lang)}
@@ -337,16 +340,20 @@ function CarCard({
                 <div class="tm-car-actions">
                   <div class="buttons are-small mb-0">
                     <button type="button" class="button mb-0" onClick={() => onOpenDashboard('kOuP_Fggz', id)}>
-                      {t(lang, 'home.btn_overview')}
+                      <NavIcon name="overview" size={13} />
+                      <span>{t(lang, 'home.btn_overview')}</span>
                     </button>
                     <button type="button" class="button mb-0" onClick={() => onOpenDashboard('Y8upc6ZRk', id)}>
-                      {t(lang, 'home.btn_drives')}
+                      <NavIcon name="drives" size={13} />
+                      <span>{t(lang, 'home.btn_drives')}</span>
                     </button>
                     <button type="button" class="button mb-0" onClick={() => onOpenDashboard('TSmNYvRRk', id)}>
-                      {t(lang, 'home.btn_charges')}
+                      <NavIcon name="charges" size={13} />
+                      <span>{t(lang, 'home.btn_charges')}</span>
                     </button>
                     <button type="button" class="button mb-0" onClick={() => onOpenDashboard('jchmRiqUfXgTM', id)}>
-                      {t(lang, 'home.btn_battery')}
+                      <NavIcon name="battery" size={13} />
+                      <span>{t(lang, 'home.btn_battery')}</span>
                     </button>
                   </div>
 
@@ -570,7 +577,12 @@ export function HomeView({
           <div class="tm-home-bento">
             <div class="tm-bento-kpis">
               <div class="tm-bento-card" onClick={() => onOpenDashboard('Y8upc6ZRk', primaryCarId)}>
-                <div class="tm-bento-label">{t(lang, 'home.kpi_30d_distance')}</div>
+                <div class="tm-bento-head">
+                  <div class="tm-bento-label">{t(lang, 'home.kpi_30d_distance')}</div>
+                  <span class="tm-bento-icon" aria-hidden="true">
+                    <NavIcon name="drives" size={14} />
+                  </span>
+                </div>
                 <div class="tm-bento-value is-tabular">
                   {homeLoading ? '…' : Math.round(totalDist).toLocaleString('en-US')}{' '}
                   <span class="tm-bento-unit">{distUnit}</span>
@@ -586,7 +598,12 @@ export function HomeView({
               </div>
 
               <div class="tm-bento-card" onClick={() => onOpenDashboard('fu4SiQgWz', primaryCarId)}>
-                <div class="tm-bento-label">{t(lang, 'home.kpi_efficiency')}</div>
+                <div class="tm-bento-head">
+                  <div class="tm-bento-label">{t(lang, 'home.kpi_efficiency')}</div>
+                  <span class="tm-bento-icon" aria-hidden="true">
+                    <NavIcon name="efficiency" size={14} />
+                  </span>
+                </div>
                 <div class="tm-bento-value is-tabular">
                   {homeLoading ? '…' : avgKwhPer100 > 0 ? avgKwhPer100.toFixed(1) : '—'}{' '}
                   <span class="tm-bento-unit">kWh/100{distUnit}</span>
@@ -597,25 +614,39 @@ export function HomeView({
               </div>
 
               <div class="tm-bento-card" onClick={() => onOpenDashboard('TSmNYvRRk', primaryCarId)}>
-                <div class="tm-bento-label">{t(lang, 'home.kpi_30d_charge')}</div>
+                <div class="tm-bento-head">
+                  <div class="tm-bento-label">{t(lang, 'home.kpi_30d_charge')}</div>
+                  <span class="tm-bento-icon" aria-hidden="true">
+                    <NavIcon name="charges" size={14} />
+                  </span>
+                </div>
                 <div class="tm-bento-value is-tabular">
-                  {addedKwh.toFixed(1)} <span class="tm-bento-unit">kWh</span>
+                  {homeLoading ? '…' : addedKwh.toFixed(1)} <span class="tm-bento-unit">kWh</span>
                 </div>
                 <div class="tm-bento-sub is-tabular">
-                  {t(lang, 'home.kpi_charge_sub', { cost: lang === 'zh' ? `¥ ${totalCost.toFixed(2)}` : totalCost.toFixed(2) })}
+                  {homeLoading
+                    ? t(lang, 'common.loading')
+                    : t(lang, 'home.kpi_charge_sub', { cost: lang === 'zh' ? `¥ ${totalCost.toFixed(2)}` : totalCost.toFixed(2) })}
                 </div>
               </div>
 
               <div class="tm-bento-card" onClick={() => onOpenDashboard('jchmRiqUfXgTM', primaryCarId)}>
-                <div class="tm-bento-label">{t(lang, 'home.kpi_battery')}</div>
+                <div class="tm-bento-head">
+                  <div class="tm-bento-label">{t(lang, 'home.kpi_battery')}</div>
+                  <span class="tm-bento-icon" aria-hidden="true">
+                    <NavIcon name="battery" size={14} />
+                  </span>
+                </div>
                 <div class="tm-bento-value is-tabular">
-                  {healthPct != null ? healthPct.toFixed(1) : '—'}
-                  {healthPct != null && <span class="tm-bento-unit">%</span>}
+                  {homeLoading ? '…' : healthPct != null ? healthPct.toFixed(1) : '—'}
+                  {!homeLoading && healthPct != null && <span class="tm-bento-unit">%</span>}
                 </div>
                 <div class="tm-bento-sub is-tabular">
-                  {t(lang, 'home.kpi_battery_sub', {
-                    kwh: usableNow != null ? usableNow.toFixed(1) : '—',
-                  })}
+                  {homeLoading
+                    ? t(lang, 'common.loading')
+                    : t(lang, 'home.kpi_battery_sub', {
+                        kwh: usableNow != null ? usableNow.toFixed(1) : '—',
+                      })}
                 </div>
               </div>
             </div>
@@ -655,6 +686,9 @@ export function HomeView({
                             })
                           }
                         >
+                          <span class="tm-activity-icon" aria-hidden="true">
+                            <NavIcon name="drives" size={14} />
+                          </span>
                           <div class="tm-activity-main">
                             <span class="tm-activity-route">
                               {d.start_address || '—'} → {d.end_address || '—'}
@@ -669,6 +703,7 @@ export function HomeView({
                             </strong>
                             <span>{eff100 != null ? `${eff100.toFixed(1)} kWh/100${distUnit}` : ''}</span>
                           </div>
+                          <span class="tm-activity-arrow" aria-hidden="true">›</span>
                         </button>
                       );
                     })}
@@ -689,7 +724,9 @@ export function HomeView({
                     {t(lang, 'home.view_all')}
                   </button>
                 </div>
-                {recentCharges.length === 0 ? (
+                {homeLoading ? (
+                  <p class="is-size-7 has-text-grey py-3">{t(lang, 'common.loading')}</p>
+                ) : recentCharges.length === 0 ? (
                   <p class="is-size-7 has-text-grey py-3">{t(lang, 'home.no_recent')}</p>
                 ) : (
                   <div class="tm-activity-list">
@@ -707,6 +744,9 @@ export function HomeView({
                             })
                           }
                         >
+                          <span class="tm-activity-icon is-charge" aria-hidden="true">
+                            <NavIcon name="soc" size={14} />
+                          </span>
                           <div class="tm-activity-main">
                             <span class="tm-activity-route">
                               {c.location || c.charger_type || '—'} ·{' '}
@@ -714,6 +754,9 @@ export function HomeView({
                             </span>
                             <span class="tm-activity-meta is-tabular">
                               {fmtShortDate(c.start_date)} · {c.duration_min ?? 0} min
+                              {c.charger_type && (
+                                <span class="tm-charger-badge">{c.charger_type}</span>
+                              )}
                             </span>
                           </div>
                           <div class="tm-activity-right is-tabular">
@@ -726,6 +769,7 @@ export function HomeView({
                                 : c.charger_type}
                             </span>
                           </div>
+                          <span class="tm-activity-arrow" aria-hidden="true">›</span>
                         </button>
                       );
                     })}

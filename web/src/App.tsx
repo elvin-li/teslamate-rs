@@ -62,7 +62,8 @@ function SidebarCarHead({
       <div class="tm-car-meta">
         <div class="tm-car-name">{car.name || car.vin}</div>
         <div class="tm-car-sub is-tabular">
-          {st ? st.label : '—'}
+          <span class={`tm-state-dot is-${summary?.state || 'offline'}`} aria-hidden="true" />
+          <span>{st ? st.label : '—'}</span>
           {summary?.battery_level != null ? ` · ${summary.battery_level}%` : ''}
         </div>
       </div>
@@ -91,11 +92,11 @@ function normalizeStyleTheme(raw: string | null | undefined): string {
 }
 
 export const THEME_SWATCHES = [
-  { id: 'default', color: '#2563eb', bgDark: '#0a0d12', surfaceDark: '#141922', bgLight: '#f7f8fa', labelKey: 'set.style_default' },
-  { id: 'graphite', color: '#3f3f46', bgDark: '#0b0b0c', surfaceDark: '#161618', bgLight: '#f5f5f6', labelKey: 'set.style_graphite' },
-  { id: 'ocean', color: '#0b6bcb', bgDark: '#07111d', surfaceDark: '#0e1a2a', bgLight: '#f3f6fa', labelKey: 'set.style_ocean' },
-  { id: 'forest', color: '#1f7a55', bgDark: '#08110d', surfaceDark: '#101b16', bgLight: '#f4f7f5', labelKey: 'set.style_forest' },
-  { id: 'sunset', color: '#b4572a', bgDark: '#120e0b', surfaceDark: '#1b1612', bgLight: '#f8f6f3', labelKey: 'set.style_sunset' },
+  { id: 'default', color: '#2563eb', accentDark: '#3b82f6', bgDark: '#0a0d12', surfaceDark: '#141922', bgLight: '#f7f8fa', surfaceLight: '#ffffff', labelKey: 'set.style_default' },
+  { id: 'graphite', color: '#3f3f46', accentDark: '#f4f4f5', bgDark: '#0b0b0c', surfaceDark: '#161618', bgLight: '#f5f5f6', surfaceLight: '#ffffff', labelKey: 'set.style_graphite' },
+  { id: 'ocean', color: '#0b6bcb', accentDark: '#4aa3ff', bgDark: '#07111d', surfaceDark: '#0e1a2a', bgLight: '#f3f6fa', surfaceLight: '#ffffff', labelKey: 'set.style_ocean' },
+  { id: 'forest', color: '#1f7a55', accentDark: '#4cc38a', bgDark: '#08110d', surfaceDark: '#101b16', bgLight: '#f4f7f5', surfaceLight: '#ffffff', labelKey: 'set.style_forest' },
+  { id: 'sunset', color: '#b4572a', accentDark: '#e8875a', bgDark: '#120e0b', surfaceDark: '#1b1612', bgLight: '#f8f6f3', surfaceLight: '#ffffff', labelKey: 'set.style_sunset' },
 ] as const;
 
 interface SidebarDashSpec {
@@ -583,6 +584,7 @@ export function App() {
         <SettingsView
           bootstrap={boot}
           selectedCarId={activeCarId}
+          resolvedTheme={resolvedThemeMode}
           styleTheme={styleTheme}
           density={density}
           navLayout={navLayout}
