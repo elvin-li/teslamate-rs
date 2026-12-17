@@ -129,7 +129,16 @@ jobs:
             echo "ERROR: ARMv7 binary is dynamically linked" >&2
             exit 1
           fi
-          ls -lh /tmp/stage-armv7/teslamate-rs
+          cat <<'EOF' > /tmp/stage-armv7/Dockerfile
+          FROM alpine:3.21
+          RUN apk add --no-cache ca-certificates tzdata postgresql17-client
+          COPY --chmod=0755 teslamate-rs /usr/local/bin/teslamate-rs
+          EXPOSE 4000
+          HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+            CMD wget -qO- "http://127.0.0.1:${PORT:-4000}/health/ready" >/dev/null 2>&1 || exit 1
+          ENTRYPOINT ["/usr/local/bin/teslamate-rs"]
+          EOF
+          ls -lh /tmp/stage-armv7/teslamate-rs /tmp/stage-armv7/Dockerfile
 
       - uses: docker/setup-qemu-action@v3
         with:
@@ -163,19 +172,12 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: /tmp/stage-armv7
+          file: /tmp/stage-armv7/Dockerfile
           platforms: linux/arm/v7
           tags: ghcr.io/${{ steps.meta.outputs.owner }}/teslamate-rs
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=app-armv7
           cache-to: type=gha,mode=max,scope=app-armv7
-          dockerfile-inline: |
-            FROM alpine:3.21
-            RUN apk add --no-cache ca-certificates tzdata postgresql17-client
-            COPY --chmod=0755 teslamate-rs /usr/local/bin/teslamate-rs
-            EXPOSE 4000
-            HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-              CMD wget -qO- "http://127.0.0.1:${PORT:-4000}/health/ready" >/dev/null 2>&1 || exit 1
-            ENTRYPOINT ["/usr/local/bin/teslamate-rs"]
 
       - name: Record image digest
         env:
