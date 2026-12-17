@@ -46,6 +46,7 @@ pub enum CarActorCmd {
     SuspendLogging,
     ResumeLogging,
     UpdateSettings(CarSettings),
+    AccountUpdated,
     Stop,
 }
 
@@ -81,6 +82,7 @@ pub struct AppState {
     pub car_cmds: Arc<RwLock<HashMap<i16, mpsc::Sender<CarActorCmd>>>>,
     pub account_locks: Arc<tokio::sync::Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>>,
     pub token_cache: Arc<RwLock<HashMap<i32, CachedTokenPair>>>,
+    pub failed_accounts: Arc<RwLock<HashSet<i32>>>,
     pub car_bindings: Arc<RwLock<HashMap<i16, CarBinding>>>,
     pub actor_handles: Arc<tokio::sync::Mutex<HashMap<i16, JoinHandle<()>>>>,
     pub shutdown_tx: watch::Sender<bool>,
@@ -109,6 +111,7 @@ impl AppState {
 
     pub async fn invalidate_account_cache(&self, account_id: i32) {
         self.token_cache.write().await.remove(&account_id);
+        self.failed_accounts.write().await.remove(&account_id);
     }
 
     pub async fn decrypt_account_tokens(&self, account_id: i32) -> Option<CachedTokenPair> {
@@ -185,8 +188,9 @@ impl AppState {
             None => match self.decrypt_account_tokens(account_id).await {
                 Some(p) => p,
                 None => {
-                    // Legacy fallback if no tm_accounts row exists
-                    if let Some((a, r)) = self.load_decrypted_tokens().await {
+                    // Only fall back to legacy single-account private.tokens when no tm_accounts row exists
+                    let row_exists = get_account(&self.pool, account_id).await.ok().flatten().is_some();
+                    if !row_exists && let Some((a, r)) = self.load_decrypted_tokens().await {
                         CachedTokenPair {
                             region: token_region(&a, &r).to_owned(),
                             exp_unix: jwt_expiry_unix(&a),
@@ -248,10 +252,12 @@ impl AppState {
             auth_failed: false,
         };
         self.token_cache.write().await.insert(account_id, pair.clone());
+        self.failed_accounts.write().await.remove(&account_id);
         Ok(pair.access)
     }
 
     pub async fn mark_account_auth_failed(&self, account_id: i32, msg: &str) {
+        self.failed_accounts.write().await.insert(account_id);
         if let Some(entry) = self.token_cache.write().await.get_mut(&account_id) {
             entry.auth_failed = true;
         }
@@ -264,11 +270,12 @@ impl AppState {
         let bindings = list_car_account_bindings(&self.pool).await.unwrap_or_default();
         let cars = list_cars_with_settings(&self.pool).await.unwrap_or_default();
         let cache = self.token_cache.read().await;
+        let failed = self.failed_accounts.read().await;
 
         let acct_map: HashMap<i32, &tm_db::types::AccountRow> = accounts
             .iter()
             .filter(|a| a.enabled && a.refresh.is_some())
-            .filter(|a| !cache.get(&a.id).is_some_and(|c| c.auth_failed))
+            .filter(|a| !failed.contains(&a.id) && !cache.get(&a.id).is_some_and(|c| c.auth_failed))
             .map(|a| (a.id, a))
             .collect();
 
@@ -304,10 +311,12 @@ impl AppState {
             .collect();
 
         // Legacy fallback: bind any unbound car to the primary active account using car.eid
-        if let Some(fallback_acc) = accounts
-            .iter()
-            .find(|a| a.enabled && a.refresh.is_some() && !cache.get(&a.id).is_some_and(|c| c.auth_failed))
-        {
+        if let Some(fallback_acc) = accounts.iter().find(|a| {
+            a.enabled
+                && a.refresh.is_some()
+                && !failed.contains(&a.id)
+                && !cache.get(&a.id).is_some_and(|c| c.auth_failed)
+        }) {
             for cws in &cars {
                 resolved.entry(cws.car.id).or_insert(CarBinding {
                     account_id: fallback_acc.id,
@@ -315,6 +324,7 @@ impl AppState {
                 });
             }
         }
+        drop(failed);
         drop(cache);
 
         *self.car_bindings.write().await = resolved;
@@ -459,16 +469,30 @@ impl AppState {
         }
 
         // Spawn actors for newly enabled/discovered cars
-        let mut handles = self.actor_handles.lock().await;
-        for cws in cars {
-            if !cws.settings.enabled || handles.contains_key(&cws.car.id) {
-                continue;
+        let mut newly_spawned = HashSet::new();
+        {
+            let mut handles = self.actor_handles.lock().await;
+            for cws in cars {
+                if !cws.settings.enabled || handles.contains_key(&cws.car.id) {
+                    continue;
+                }
+                let (tx, rx) = mpsc::channel(32);
+                self.car_cmds.write().await.insert(cws.car.id, tx);
+                let st = Arc::clone(self);
+                let cid = cws.car.id;
+                newly_spawned.insert(cid);
+                handles.insert(cid, tokio::spawn(run_vehicle_actor(st, cws, rx)));
             }
-            let (tx, rx) = mpsc::channel(32);
-            self.car_cmds.write().await.insert(cws.car.id, tx);
-            let st = Arc::clone(self);
-            let cid = cws.car.id;
-            handles.insert(cid, tokio::spawn(run_vehicle_actor(st, cws, rx)));
+        }
+        // Wake existing actors (including unhealthy ones waiting on retry) when bindings/accounts change
+        let cmds: Vec<(i16, mpsc::Sender<CarActorCmd>)> = {
+            let guard = self.car_cmds.read().await;
+            guard.iter().map(|(&id, tx)| (id, tx.clone())).collect()
+        };
+        for (cid, tx) in cmds {
+            if !newly_spawned.contains(&cid) {
+                let _ = tx.try_send(CarActorCmd::AccountUpdated);
+            }
         }
     }
 
@@ -592,9 +616,11 @@ async fn run_vehicle_actor(
     let mut batcher = PositionBatcher::new(app.pool.clone());
     let mut last_data: Option<VehicleDataSnapshot> = None;
     let mut pending_close_drives: VecDeque<i32> = VecDeque::new();
+    let mut pending_complete_charges: VecDeque<i32> = VecDeque::new();
     let mut consecutive_401s: u8 = 0;
     let mut last_charge_ts_ms: Option<i64> = None;
-    let (stream_tx, mut stream_rx) = mpsc::channel::<StreamEvent>(64);
+    let (stream_tx, mut stream_rx) = mpsc::channel::<(u64, StreamEvent)>(64);
+    let mut stream_gen: u64 = 0;
     let mut stream_task: Option<(watch::Sender<bool>, JoinHandle<()>)> = None;
     let mut shutdown_rx = app.shutdown_tx.subscribe();
 
@@ -775,8 +801,23 @@ async fn run_vehicle_actor(
                         }
                     }
                 }
+                while let Some(&cid) = pending_complete_charges.front() {
+                    match complete_charging_process(&app.pool, cid).await {
+                        Ok(_) => {
+                            pending_complete_charges.pop_front();
+                            finalize_completed_charge(&app, car.id, cid).await;
+                        }
+                        Err(e) => {
+                            warn!(car_id = car.id, charging_id = cid, error = %e, "retry complete_charging_process failed; keeping queued");
+                            break;
+                        }
+                    }
+                }
             }
-            Some(ev) = stream_rx.recv() => {
+            Some((ev_gen, ev)) = stream_rx.recv() => {
+                if ev_gen != stream_gen {
+                    continue;
+                }
                 match ev {
                     StreamEvent::Connected => {
                         pending_events.push(InputEvent::StreamConnected);
@@ -836,6 +877,7 @@ async fn run_vehicle_actor(
                         let was_streaming = settings.use_streaming_api;
                         settings = new_settings;
                         if was_streaming && !settings.use_streaming_api {
+                            stream_gen = stream_gen.wrapping_add(1);
                             stop_stream_handle(stream_task.take());
                             pending_events.push(InputEvent::StreamStopped);
                         } else if !was_streaming
@@ -853,18 +895,27 @@ async fn run_vehicle_actor(
                             } else {
                                 car.vid.to_string()
                             };
+                            stream_gen = stream_gen.wrapping_add(1);
                             let (stop_tx, stop_rx) = watch::channel(false);
-                            machine_state.stream_connected = true;
                             let jh = tokio::spawn(run_stream_supervisor(
                                 Arc::clone(&app),
                                 car.id,
                                 binding.account_id,
                                 tag,
+                                stream_gen,
                                 stream_tx.clone(),
                                 stop_rx,
                             ));
                             stream_task = Some((stop_tx, jh));
                         }
+                    }
+                    CarActorCmd::AccountUpdated => {
+                        consecutive_401s = 0;
+                        if !machine_state.healthy {
+                            machine_state.healthy = true;
+                            summary.healthy = true;
+                        }
+                        next_fetch_at = tokio::time::Instant::now();
                     }
                     CarActorCmd::Stop => {
                         let _ = batcher.flush().await;
@@ -904,8 +955,10 @@ async fn run_vehicle_actor(
             for eff in effects {
                 match eff {
                     Effect::ScheduleFetch { after_ms } => {
-                        next_fetch_at =
-                            tokio::time::Instant::now() + Duration::from_millis(after_ms);
+                        let clamped_ms = after_ms.min(30 * 86_400_000);
+                        next_fetch_at = tokio::time::Instant::now()
+                            .checked_add(Duration::from_millis(clamped_ms))
+                            .unwrap_or_else(tokio::time::Instant::now);
                     }
                     Effect::PollVehicleSummary => {
                         // Safety: NEVER calls vehicle_data!
@@ -944,7 +997,13 @@ async fn run_vehicle_actor(
                                         consecutive_401s = consecutive_401s.saturating_add(1);
                                         if consecutive_401s >= 5 {
                                             app.mark_account_auth_failed(binding.account_id, "401 Unauthorized").await;
-                                            pending_events.push(map_api_err(ApiError::Unauthorized));
+                                            let switched = app.car_bindings.read().await.get(&car.id).is_some_and(|b| b.account_id != binding.account_id);
+                                            if switched {
+                                                consecutive_401s = 0;
+                                                next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(1);
+                                            } else {
+                                                pending_events.push(map_api_err(ApiError::Unauthorized));
+                                            }
                                         } else {
                                             next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(30);
                                         }
@@ -958,7 +1017,13 @@ async fn run_vehicle_actor(
                                 consecutive_401s = consecutive_401s.saturating_add(1);
                                 if consecutive_401s >= 5 {
                                     app.mark_account_auth_failed(binding.account_id, "Token refresh failed (401)").await;
-                                    pending_events.push(map_api_err(ApiError::Unauthorized));
+                                    let switched = app.car_bindings.read().await.get(&car.id).is_some_and(|b| b.account_id != binding.account_id);
+                                    if switched {
+                                        consecutive_401s = 0;
+                                        next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(1);
+                                    } else {
+                                        pending_events.push(map_api_err(ApiError::Unauthorized));
+                                    }
                                 } else {
                                     next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(30);
                                 }
@@ -1039,7 +1104,13 @@ async fn run_vehicle_actor(
                                                 consecutive_401s = consecutive_401s.saturating_add(1);
                                                 if consecutive_401s >= 5 {
                                                     app.mark_account_auth_failed(binding.account_id, "401 Unauthorized").await;
-                                                    pending_events.push(map_api_err(ApiError::Unauthorized));
+                                                    let switched = app.car_bindings.read().await.get(&car.id).is_some_and(|b| b.account_id != binding.account_id);
+                                                    if switched {
+                                                        consecutive_401s = 0;
+                                                        next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(1);
+                                                    } else {
+                                                        pending_events.push(map_api_err(ApiError::Unauthorized));
+                                                    }
                                                 } else {
                                                     next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(30);
                                                 }
@@ -1051,7 +1122,13 @@ async fn run_vehicle_actor(
                                         consecutive_401s = consecutive_401s.saturating_add(1);
                                         if consecutive_401s >= 5 {
                                             app.mark_account_auth_failed(binding.account_id, "401 Unauthorized").await;
-                                            pending_events.push(map_api_err(ApiError::Unauthorized));
+                                            let switched = app.car_bindings.read().await.get(&car.id).is_some_and(|b| b.account_id != binding.account_id);
+                                            if switched {
+                                                consecutive_401s = 0;
+                                                next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(1);
+                                            } else {
+                                                pending_events.push(map_api_err(ApiError::Unauthorized));
+                                            }
                                         } else {
                                             next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(30);
                                         }
@@ -1065,7 +1142,13 @@ async fn run_vehicle_actor(
                                 consecutive_401s = consecutive_401s.saturating_add(1);
                                 if consecutive_401s >= 5 {
                                     app.mark_account_auth_failed(binding.account_id, "Token refresh failed (401)").await;
-                                    pending_events.push(map_api_err(ApiError::Unauthorized));
+                                    let switched = app.car_bindings.read().await.get(&car.id).is_some_and(|b| b.account_id != binding.account_id);
+                                    if switched {
+                                        consecutive_401s = 0;
+                                        next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(1);
+                                    } else {
+                                        pending_events.push(map_api_err(ApiError::Unauthorized));
+                                    }
                                 } else {
                                     next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(30);
                                 }
@@ -1086,13 +1169,15 @@ async fn run_vehicle_actor(
                                 } else {
                                     car.vid.to_string()
                                 };
+                                stream_gen = stream_gen.wrapping_add(1);
+                                machine_state.stream_connected = false;
                                 let (stop_tx, stop_rx) = watch::channel(false);
-                                machine_state.stream_connected = true;
                                 let jh = tokio::spawn(run_stream_supervisor(
                                     Arc::clone(&app),
                                     car.id,
                                     binding.account_id,
                                     tag,
+                                    stream_gen,
                                     stream_tx.clone(),
                                     stop_rx,
                                 ));
@@ -1103,6 +1188,7 @@ async fn run_vehicle_actor(
                         }
                     }
                     Effect::DisconnectStream => {
+                        stream_gen = stream_gen.wrapping_add(1);
                         stop_stream_handle(stream_task.take());
                         machine_state.stream_connected = false;
                     }
@@ -1230,6 +1316,14 @@ async fn run_vehicle_actor(
                                 }
                             }
                         }
+                        if machine_state.active_charging_id.is_none() {
+                            warn!(
+                                car_id = car.id,
+                                "StartCharging failed to create charging process; reverting phase to Online"
+                            );
+                            machine_state.phase = VehiclePhase::Online;
+                            summary.apply_state(&machine_state, Utc::now().timestamp_millis());
+                        }
                     }
                     Effect::RecordCharge { charging_id } => {
                         if let Some(ref d) = last_data
@@ -1253,8 +1347,16 @@ async fn run_vehicle_actor(
                             }
                         }
                         last_charge_ts_ms = None;
-                        if complete_charging_process(&app.pool, charging_id).await.is_ok() {
-                            finalize_completed_charge(&app, car.id, charging_id).await;
+                        match complete_charging_process(&app.pool, charging_id).await {
+                            Ok(_) => {
+                                finalize_completed_charge(&app, car.id, charging_id).await;
+                            }
+                            Err(e) => {
+                                warn!(car_id = car.id, charging_id, error = %e, "complete_charging_process failed; queuing for retry");
+                                if !pending_complete_charges.contains(&charging_id) {
+                                    pending_complete_charges.push_back(charging_id);
+                                }
+                            }
                         }
                     }
                     Effect::RecordOfflineCharge {
@@ -1401,7 +1503,7 @@ async fn sleep_or_stop(stop_rx: &mut watch::Receiver<bool>, secs: u64) -> bool {
         return true;
     }
     tokio::select! {
-        _ = stop_rx.changed() => *stop_rx.borrow(),
+        res = stop_rx.changed() => res.is_err() || *stop_rx.borrow(),
         _ = tokio::time::sleep(Duration::from_secs(secs)) => false,
     }
 }
@@ -1411,13 +1513,23 @@ async fn run_stream_supervisor(
     car_id: i16,
     account_id: i32,
     tag: String,
-    tx: mpsc::Sender<StreamEvent>,
+    stream_gen: u64,
+    tx: mpsc::Sender<(u64, StreamEvent)>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut force_refresh = false;
     let mut had_any_data = false;
     let mut consecutive_failures: u32 = 0;
     let mut consecutive_timeouts: u32 = 0;
+    let (inner_tx, mut inner_rx) = mpsc::channel::<StreamEvent>(64);
+    let fwd_tx = tx.clone();
+    let fwd_handle = tokio::spawn(async move {
+        while let Some(ev) = inner_rx.recv().await {
+            if fwd_tx.send((stream_gen, ev)).await.is_err() {
+                break;
+            }
+        }
+    });
 
     loop {
         if tx.is_closed() || *stop_rx.borrow() {
@@ -1431,7 +1543,6 @@ async fn run_stream_supervisor(
             Err(ApiError::Unauthorized) => {
                 app.mark_account_auth_failed(account_id, "401 Unauthorized (streaming)")
                     .await;
-                let _ = tx.send(StreamEvent::Stopped).await;
                 break;
             }
             Err(e) => {
@@ -1461,7 +1572,7 @@ async fn run_stream_supervisor(
             stream_url,
             tok,
             tag.clone(),
-            tx.clone(),
+            inner_tx.clone(),
             stop_rx.clone(),
             init_timeout,
         )
@@ -1491,7 +1602,7 @@ async fn run_stream_supervisor(
                 } else {
                     consecutive_timeouts = consecutive_timeouts.saturating_add(1);
                     if had_any_data && consecutive_timeouts % 10 == 5 {
-                        let _ = tx.send(StreamEvent::Inactive).await;
+                        let _ = inner_tx.send(StreamEvent::Inactive).await;
                     }
                 }
                 let wait = if !had_data && consecutive_timeouts >= 4 {
@@ -1537,6 +1648,9 @@ async fn run_stream_supervisor(
             }
         }
     }
+    let _ = inner_tx.send(StreamEvent::Stopped).await;
+    drop(inner_tx);
+    let _ = fwd_handle.await;
 }
 
 fn map_api_err(err: ApiError) -> InputEvent {
@@ -1951,27 +2065,27 @@ mod tests {
     #[test]
     fn resolve_drive_coords_prefers_wgs_and_converts_gcj() {
         let mut ds = ApiDriveState {
-            latitude: Some(24.4805),
-            longitude: Some(118.1833),
-            native_latitude: Some(24.4777),
-            native_longitude: Some(118.1881),
+            latitude: Some(31.2304),
+            longitude: Some(121.4737),
+            native_latitude: Some(31.2276),
+            native_longitude: Some(121.4785),
             native_type: Some("gcj".to_owned()),
             ..Default::default()
         };
-        assert_eq!(resolve_drive_coords(&ds), (Some(24.4805), Some(118.1833)));
+        assert_eq!(resolve_drive_coords(&ds), (Some(31.2304), Some(121.4737)));
 
         ds.latitude = None;
         ds.longitude = None;
         ds.native_type = Some("wgs".to_owned());
-        assert_eq!(resolve_drive_coords(&ds), (Some(24.4777), Some(118.1881)));
+        assert_eq!(resolve_drive_coords(&ds), (Some(31.2276), Some(121.4785)));
 
         ds.native_type = Some("gcj".to_owned());
-        let (glat, glon) = wgs84_to_gcj02(24.4805, 118.1833);
+        let (glat, glon) = wgs84_to_gcj02(31.2304, 121.4737);
         ds.native_latitude = Some(glat);
         ds.native_longitude = Some(glon);
         let (wlat, wlon) = resolve_drive_coords(&ds);
-        assert!((wlat.unwrap() - 24.4805).abs() < 1e-5);
-        assert!((wlon.unwrap() - 118.1833).abs() < 1e-5);
+        assert!((wlat.unwrap() - 31.2304).abs() < 1e-5);
+        assert!((wlon.unwrap() - 121.4737).abs() < 1e-5);
     }
 
     #[test]

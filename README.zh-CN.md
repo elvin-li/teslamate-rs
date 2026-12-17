@@ -150,8 +150,8 @@
 ## 核心功能一览
 
 ### 1. 内置 25 套官方 Grafana 仪表盘与一体化驾驶舱
-- **彻底告别 Grafana 容器**：后端直接执行全部 **25 套官方 Grafana JSON 仪表盘**（含新增 **四轮胎压走势**）以及原生 **月度出行报告**，支持在 **设置 → 高级** 导入自定义 Grafana JSON。
-- **双导航与三档字号密度**：支持 **可折叠左侧边栏** 与 **经典顶部栏**，并提供 **标准舒适**、**紧凑高效**、**大字护眼** 三档字号与间距切换。
+- **彻底告别 Grafana 容器**：后端直接执行全部 **25 套官方 Grafana JSON 仪表盘**（含新增 **四轮胎压走势**）以及原生 **月度出行报告**，支持在 **设置 → 高级** 粘贴自定义 Grafana 原始 JSON 导入。
+- **双导航与三档字号密度**：支持 **可折叠左侧边栏**（侧边栏直达 **23** 套看板 + **2** 套内部/税务报表看板，共 25 套官方看板）与 **经典顶部栏**，并提供 **标准舒适**、**紧凑高效**、**大字护眼** 三档字号与间距切换。
 - **车机级交互与长途充电停靠点**：WebSocket（`ws/live`）实时推送、居中四轮胎压、ECharts 6 + Leaflet Canvas 联动行程回放（**单次行程** / **时段合并合计**）、**长途旅行合集**地图自动标出 `⚡` 中途充电站，充电记录支持原地改价。
 
 <details>
@@ -243,7 +243,7 @@ curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/
 # 原地升级镜像与叠加配置（自动保留现有 .env 与数据卷）：
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- --upgrade
 ```
-同时支持 `--dir <目录>`、`--port <端口>`、`--version <版本>`（`0.8.1` 或 `v0.8.1`）、`--tz <时区>`、`--bind <监听IP>`、`--with-mqtt`、`--external-db`（`--db-host`）、`--status`、`--logs`、`--uninstall`（`--purge`）与 `--no-start`。
+同时支持 `--dir <目录>`（默认 `./teslamate-rs`；若已在仓库根目录执行可传 `--dir .`）、`--port <端口>`、`--version <版本>`（`0.8.1` 或 `v0.8.1`）、`--tz <时区>`、`--bind <监听IP>`、`--with-mqtt`、`--external-db`（`--db-host`）、`--email <邮箱>`、`--with-auth`、`--auth-user <用户名>`、`--auth-password <密码>`、`--no-auth`、`--status`、`--logs`、`--uninstall`（`--purge`）与 `--no-start`（注：`cloudflare/cloudflared` 隧道仅提供 `amd64`/`arm64` 镜像）。
 
 > 使用 Hetzner、DigitalOcean、Vultr、Lightsail、Oracle Cloud 等新购云主机？详见 [**云服务器与公网部署指南**](docs/CLOUD_DEPLOY.zh-CN.md) 及零接触模板 [deploy/cloud-init.yaml](deploy/cloud-init.yaml)。
 
@@ -255,7 +255,7 @@ curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/
 
 详见 [teslamate-rs/DOCS.md](teslamate-rs/DOCS.md)。
 
-### 方式 C：Docker Compose（多架构 `amd64` / `arm64`）
+### 方式 C：Docker Compose（多架构 `amd64` / `arm64` / `armv7`）
 ```bash
 cp .env.example .env
 # 编辑 ENCRYPTION_KEY、POSTGRES_PASSWORD / DATABASE_PASS 与 TZ（默认为 UTC，如改为 Asia/Shanghai）
@@ -265,10 +265,10 @@ docker compose up -d
 docker compose --profile mqtt up -d
 ```
 - 默认 [docker-compose.yml](docker-compose.yml) 启动调优版 `postgres:17-alpine`（`mem_limit: 192m`）与 `ghcr.io/elvin-li/teslamate-rs:latest`（`mem_limit: 64m`、`read_only: true`，并自动挂载 `./backups`、`./import` 与 `./srtm` 高程缓存目录）。
-- 可选云部署叠加模板（位于 `deploy/`）：[Caddy 自动 HTTPS](deploy/docker-compose.caddy.yml)（[`Caddyfile.example`](deploy/Caddyfile.example)）、[Cloudflare 固定隧道](deploy/docker-compose.cf-tunnel.yml)、[Cloudflare 临时打洞](deploy/docker-compose.quick-tunnel.yml) 与 [Watchtower 仅升级应用容器](deploy/docker-compose.watchtower.yml)（公网场景建议在 `.env` 中设 `HTTP_BIND_ADDR=127.0.0.1`）。
+- 可选云部署叠加模板（位于 `deploy/`）：[Caddy 自动 HTTPS](deploy/docker-compose.caddy.yml)（[`Caddyfile.example`](deploy/Caddyfile.example)）、[Cloudflare 固定隧道](deploy/docker-compose.cf-tunnel.yml)、[Cloudflare 临时打洞](deploy/docker-compose.quick-tunnel.yml) 与 [Watchtower 仅升级应用容器](deploy/docker-compose.watchtower.yml)（公网场景建议在 `.env` 中设 `HTTP_BIND_ADDR=127.0.0.1`；注：`cloudflare/cloudflared` 仅支持 `amd64`/`arm64`）。
 - 连接宿主机/NAS 已有数据库请使用：
   ```bash
-  docker compose -f deploy/docker-compose.external-db.yml up -d
+  docker compose --env-file .env -f deploy/docker-compose.external-db.yml up -d
   ```
 
 ### 方式 D：预编译单文件二进制（`Linux` / `macOS` / `Windows`）& 数据库初始化脚本
@@ -277,13 +277,13 @@ docker compose --profile mqtt up -d
 # Linux（含自动创建系统用户、环境模板与 systemd 托管）：
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install-binary.sh | sh -s -- --with-systemd
 
-# macOS（Apple Silicon / Intel）：
+# macOS Apple Silicon（/opt/homebrew/bin）；Intel Mac 请改用 --bin-dir /usr/local/bin：
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install-binary.sh | sh -s -- --bin-dir /opt/homebrew/bin
 ```
 
 | 分发渠道 / 平台 | 架构标识 | 包格式 | 说明 |
 | --- | --- | --- | --- |
-| **GHCR 容器镜像 (Packages)** | `linux/amd64`、`linux/arm64` | 多架构 OCI 镜像 | 适用于 Linux、macOS（Docker Desktop / OrbStack）、Windows WSL2；同时提供 HA 加载项镜像 |
+| **GHCR 容器镜像 (Packages)** | `linux/amd64`、`linux/arm64`、`linux/arm/v7` | 多架构 OCI 镜像 | 适用于 Linux、macOS（Docker Desktop / OrbStack）、Windows WSL2；`cloudflared` 叠加层需 `amd64`/`arm64`；HA 加载项支持 `amd64`/`aarch64` |
 | **Linux 原生静态二进制** | `linux-amd64`、`linux-arm64`、`linux-armv7` | 免依赖单文件 + `.sha256` | 零动态库依赖（VPS、NAS、树莓派全系；`armv7` 自 `v0.8.1+` 起提供） |
 | **macOS 原生二进制** | `darwin-arm64`、`darwin-amd64` | 单文件 + `.sha256` | 原生支持 Apple Silicon 与 Intel（`v0.8.1+`；若浏览器手动下载，需执行 `xattr -d com.apple.quarantine` 移除隔离标记） |
 | **Windows 原生二进制** | `windows-amd64.exe` | 单文件 `.exe` + `.sha256` | 64 位 Windows（`v0.8.1+`；可配合本地 PostgreSQL 15–19 或 Docker 数据库运行） |
@@ -323,7 +323,7 @@ Docker Compose 与 HA 加载项内置版默认选用 **`PostgreSQL 17`**，兼�
 
 | 脚本 | 作用 |
 | --- | --- |
-| [`scripts/install.sh`](scripts/install.sh) | Docker & 云主机一键安装（`--install-docker`、`--domain`、`--cf-token`、`--quick-tunnel`、`--with-watchtower`、`--upgrade`、`--external-db`、`--with-mqtt`、`--with-auth`、`--status`、`--logs`、`--uninstall`） |
+| [`scripts/install.sh`](scripts/install.sh) | Docker & 云主机一键安装（`--dir`、`--install-docker`、`--domain`、`--email`、`--cf-token`、`--quick-tunnel`、`--with-watchtower`、`--upgrade`、`--external-db`、`--db-host`、`--with-mqtt`、`--with-auth`、`--auth-user`、`--auth-password`、`--no-auth`、`--no-start`、`--status`、`--logs`、`--uninstall`） |
 | [`scripts/install-binary.sh`](scripts/install-binary.sh) | 一键下载 **Linux 与 macOS**（`amd64`/`arm64`/`armv7`）预编译二进制 + SHA-256 校验，可选自动配置 `systemd` 服务 |
 | [`scripts/setup-postgres.sh`](scripts/setup-postgres.sh) | 安装 PostgreSQL 15–19 + `contrib`、低内存调优（共享实例可加 `--no-tune`）、建库生成 `.env` 及 `--revoke-superuser` |
 | [`scripts/backup.sh`](scripts/backup.sh) | 通用数据库热备份脚本（`pg_dump` 导出 + `gzip -t` 校验 + `--keep` 保留份数轮替，兼容 Docker 与原生 PG） |
@@ -370,8 +370,8 @@ cargo build --release --bin teslamate-rs
 | | `DATABASE_SOCKET_DIR` | *未设置* | Unix Domain Socket 目录（可选） |
 | | `DATABASE_POOL_SIZE` | `3` | 最大连接数（空闲 60 秒后仍自动缩容至 `0`） |
 | | `DATABASE_TIMEOUT` | `60000` | SQL 查询超时时间（毫秒） |
-| | `DATABASE_SSL` | `false` | TLS 模式（`false`、`true` 或 `noverify`） |
-| | `DATABASE_SSL_CA_CERT_FILE` | *未设置* | PostgreSQL 自定义 CA 证书路径 |
+| | `DATABASE_SSL` | `false` | TLS 模式（`false`、`noverify`，或需配套 `DATABASE_SSL_CA_CERT_FILE` 的 `true`） |
+| | `DATABASE_SSL_CA_CERT_FILE` | *未设置* | PostgreSQL 自定义 CA 证书路径（启用 `DATABASE_SSL=true` 时必填） |
 | **加密与服务** | `ENCRYPTION_KEY` | *未设置* | `AES.GCM.V1` 令牌与云备份端到端加密密钥（迁移老库时须与原版一致） |
 | | `PORT` | `4000` | HTTP / WebSocket 监听端口 |
 | | `HTTP_BINDING_ADDRESS` | `0.0.0.0` | HTTP 服务监听地址 |
@@ -431,8 +431,8 @@ cargo build --release --bin teslamate-rs
 ```mermaid
 flowchart LR
   subgraph Cloud["车端云服务与客户端"]
-    Tesla["Tesla Owner API & Streaming WS<br/>Text + Binary JSON · 国际区/国区自动路由"]
-    Browser["网页端 / Home Assistant Ingress<br/>HTTP/2 · /ws/live · ETag 304 · Gzip"]
+    Tesla["Tesla Owner API 与 Streaming WS<br/>Text + Binary JSON · 国际区/国区自动路由"]
+    Browser["网页端 / Home Assistant Ingress<br/>HTTP/1.1（经反代可走 HTTP/2） · /ws/live · ETag 304 · Gzip"]
   end
 
   subgraph Bin["TeslaMate-RS 单二进制 (~7.8-10 MB · 空闲 4.1 MB · 2 线程 Tokio)"]
@@ -479,7 +479,7 @@ flowchart TB
   end
 
   subgraph M3["模式三：单库多应用合一 PG 19（共享最省内存）"]
-    A3["teslamate-rs<br/>(--no-tune + --revoke-superuser)"] --> D3["单一共享 PostgreSQL 19 实例<br/>库1: teslamate | 库2: immich | 库3: 其他应用"]
+    A3["teslamate-rs<br/>(--no-tune + --revoke-superuser)"] --> D3["单一共享 PostgreSQL 19 实例<br/>库1: teslamate · 库2: immich · 库3: 其他应用"]
     B3["Immich / VectorChord"] --> D3
     C3["Nextcloud / 其他业务"] --> D3
   end

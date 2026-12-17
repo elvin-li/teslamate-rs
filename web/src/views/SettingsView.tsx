@@ -1581,6 +1581,7 @@ export function SettingsView({
                       const added = await grafanaApi.importJson(raw);
                       setCustomJson('');
                       await refreshAdvanced();
+                      await onUpdated();
                       setMsg(`Imported custom Grafana dashboard "${added.title}" (${added.uid}).`);
                     } catch (e: any) {
                       setMsg(e?.message || String(e));
@@ -1603,8 +1604,16 @@ export function SettingsView({
                       type="button"
                       class="delete is-small"
                       onClick={async () => {
-                        await grafanaApi.deleteCustom(d.uid);
-                        await refreshAdvanced();
+                        setBusy(true);
+                        try {
+                          await grafanaApi.deleteCustom(d.uid);
+                          await refreshAdvanced();
+                          await onUpdated();
+                        } catch (e: any) {
+                          setMsg(e?.message || String(e));
+                        } finally {
+                          setBusy(false);
+                        }
                       }}
                     />
                   )}

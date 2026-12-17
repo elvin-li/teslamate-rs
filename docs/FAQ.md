@@ -67,14 +67,14 @@ While the all-in-one Docker stack and Home Assistant Add-on default to `PostgreS
 <summary><strong>Home Assistant Add-on: should I use embedded or external DB mode?</strong></summary>
 
 - **`database_mode: embedded`** *(default)*: Best for new Home Assistant installations. It runs an isolated, ultra-lean PostgreSQL 17 instance (`shared_buffers=32MB`, `jit=off`) inside `/data/pgdata` so HA backups automatically protect your data.
-- **`database_mode: external`**: Best if you already run `core-postgres`, a NAS PostgreSQL server, or an existing official TeslaMate database (**0 MB** extra DB overhead inside the add-on). Ingress works automatically via `X-Ingress-Path`.
+- **`database_mode: external`**: Best if you already run `core-postgres`, a NAS PostgreSQL server, or an existing official TeslaMate database (**0 MB** extra DB overhead inside the add-on). Ingress works automatically via relative-path routing (`base: './'` with trailing slash).
 
 </details>
 
 <details>
 <summary><strong>Which platforms have prebuilt packages? Why does GitHub Packages (GHCR) only list Linux?</strong></summary>
 
-- **GitHub Packages (`ghcr.io/elvin-li/teslamate-rs`)** publishes **Linux multi-arch OCI container images (`linux/amd64`, `linux/arm64`)** — Docker images are Linux-based by design and run natively on Linux hosts, macOS (Docker Desktop / OrbStack), and Windows (Docker Desktop / WSL2), alongside Home Assistant Add-on images (`amd64` and `aarch64`).
+- **GitHub Packages (`ghcr.io/elvin-li/teslamate-rs`)** publishes **Linux multi-arch OCI container images (`linux/amd64`, `linux/arm64`, `linux/arm/v7`)** — Docker images are Linux-based by design and run natively on Linux hosts, macOS (Docker Desktop / OrbStack), and Windows (Docker Desktop / WSL2), alongside Home Assistant Add-on images (`amd64` and `aarch64`). Note that the optional `cloudflare/cloudflared` tunnel overlay requires `amd64`/`arm64`.
 - **GitHub Releases** publishes standalone prebuilt native binaries (+ `.sha256` & combined `SHA256SUMS`) for **all 6 common platforms**:
   - **Linux (static musl)**: `linux-amd64`, `linux-arm64`, `linux-armv7`
   - **macOS**: `darwin-arm64` (Apple Silicon), `darwin-amd64` (Intel)
@@ -133,7 +133,7 @@ TeslaMate-RS collects elevation from **both** Tesla Streaming WebSocket frames (
 <summary><strong>Can I add custom Grafana JSON dashboards or inspect all 25 built-in ones?</strong></summary>
 
 All **25 official dashboards** plus the native **Monthly Report** are compiled into the binary and served with monotonic `ETag` / `304 Not Modified` caching. You can add custom or modified Grafana `.json` dashboards in two ways:
-1. Import a `.json` file through the UI under **Settings → Advanced**.
+1. Paste the raw Grafana dashboard JSON into the import field under **Settings → Advanced**.
 2. Point `GRAFANA_DASHBOARDS_DIR` (native binary or extra Docker volume) to a directory of `.json` files.
 
 </details>

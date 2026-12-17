@@ -45,11 +45,6 @@ impl Vault {
             return Some(Self::new(&k));
         }
 
-        let tmp_dir = std::env::temp_dir();
-        if let Some(v) = Self::read_key_file(&tmp_dir.join("tm_encryption.key")) {
-            return Some(v);
-        }
-
         if let Some(dir) = import_dir
             && let Some(v) = Self::read_key_file(&dir.join("tm_encryption.key"))
         {
@@ -60,6 +55,17 @@ impl Vault {
     }
 
     fn read_key_file(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return None;
+            }
+        }
         let raw = fs::read_to_string(path).ok()?;
         let trimmed = raw.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {

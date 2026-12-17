@@ -48,7 +48,7 @@ configuration:
     description: 设为 0 表示关闭定时自动备份，仅按需手动备份或使用云盘增量备份。
   backup_retention_count:
     name: 定时备份保留份数
-    description: 仅清理定时自动备份，手动触发的备份不会被自动删除。
+    description: 最多保留多少份托管备份（teslamate-backup-*.sql.gz，0 表示保留全部；其它自定义文件名不会被自动删除）。
   disable_terrain:
     name: 关闭 SRTM 地形海拔回填
   tz:

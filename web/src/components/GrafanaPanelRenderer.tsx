@@ -19,6 +19,7 @@ import { BarGaugePanel, GaugePanel, StatPanel } from './grafana/StatPanel';
 import { TablePanel } from './grafana/TablePanel';
 import { TimeSeriesPanel } from './grafana/TimeSeriesPanel';
 import {
+  escHtml,
   GrafanaPanelBaseContext,
   GrafanaPanelProps,
   NUMERIC_STATE_FALLBACK,
@@ -328,7 +329,7 @@ export function GrafanaPanelRenderer({
                   const formattedVal = pieFc?.unit
                     ? formatGrafanaValue(p.value, pieFc.unit, pieFc.decimals, settings, pieFc.mappings, lang)
                     : p.value;
-                  return `${p.name}: <strong>${formattedVal}</strong> (${p.percent}%)`;
+                  return `${escHtml(p.name)}: <strong>${escHtml(formattedVal)}</strong> (${escHtml(p.percent)}%)`;
                 },
               },
               title: pieTotalText
@@ -557,10 +558,10 @@ export function GrafanaPanelRenderer({
                 const highV = Number(d[4]);
                 const p85V = Number.isFinite(openV) && Number.isFinite(closeV) ? Math.max(openV, closeV) : closeV;
                 const p15V = Number.isFinite(openV) && Number.isFinite(closeV) ? Math.min(openV, closeV) : openV;
-                const uStr = `°${settings.unit_of_temperature}`;
+                const uStr = escHtml(`°${settings.unit_of_temperature}`);
                 const fmt = (v: any) => (Number.isFinite(Number(v)) ? `${Number(v).toFixed(1)} ${uStr}` : '—');
                 return [
-                  `<div style="font-weight:600;margin-bottom:4px">${p?.axisValue ?? ''}</div>`,
+                  `<div style="font-weight:600;margin-bottom:4px">${escHtml(p?.axisValue ?? '')}</div>`,
                   lang === 'zh'
                     ? `最高气温：${fmt(highV)}<br/>85% 分位：${fmt(p85V)}<br/>15% 分位：${fmt(p15V)}<br/>最低气温：${fmt(lowV)}`
                     : `Max: ${fmt(highV)}<br/>P85: ${fmt(p85V)}<br/>P15: ${fmt(p15V)}<br/>Min: ${fmt(lowV)}`,

@@ -75,7 +75,7 @@ pub fn build_connect_options(cfg: &DbConfig) -> Result<PgConnectOptions> {
         }
         SslConfig::NoVerify => opts.ssl_mode(PgSslMode::Require),
         SslConfig::VerifyPeer { ca_cert_file } => opts
-            .ssl_mode(PgSslMode::VerifyCa)
+            .ssl_mode(PgSslMode::VerifyFull)
             .ssl_root_cert(ca_cert_file),
     };
 

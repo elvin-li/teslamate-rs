@@ -303,7 +303,7 @@ pub fn transition(
             if let Some(sec) = retry_after_sec {
                 state.retry_after_until_ms = Some(now_ms.saturating_add(sec.saturating_mul(1000)));
                 effects.push(Effect::ScheduleFetch {
-                    after_ms: sec * 1000,
+                    after_ms: sec.saturating_mul(1000),
                 });
                 return (state, effects);
             }

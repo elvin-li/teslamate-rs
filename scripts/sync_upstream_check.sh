@@ -60,4 +60,4 @@ fi
 
 echo ""
 echo "Local migrations_ecto count: $(ls -1 "$ROOT_DIR/migrations_ecto"/*.sql | wc -l | tr -d ' ')"
-echo "Upstream migrations count : $(ls -1 "$UPSTREAM_DIR/elixir/priv/repo/migrations"/*.exs | wc -l | tr -d ' ')"
+echo "Upstream migrations count : $(git -C "$UPSTREAM_DIR" ls-tree --name-only "$LATEST_MAIN" elixir/priv/repo/migrations/ | grep -c '\.exs$')"

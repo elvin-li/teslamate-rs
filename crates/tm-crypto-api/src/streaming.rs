@@ -103,6 +103,7 @@ fn parse_opt_f64(s: Option<&str>) -> Option<f64> {
     s.map(str::trim)
         .filter(|v| !v.is_empty())
         .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
 }
 
 fn parse_opt_i16(s: Option<&str>) -> Option<i16> {
@@ -154,8 +155,8 @@ pub async fn run_stream_session(
                 .map_err(|e| ApiError::Streaming(e.to_string()))?;
             ws
         }
-        _ = stop_rx.changed() => {
-            if *stop_rx.borrow() {
+        res = stop_rx.changed() => {
+            if res.is_err() || *stop_rx.borrow() {
                 return Ok(StreamSessionEnd::Closed);
             }
             return Ok(StreamSessionEnd::Closed);
@@ -183,6 +184,9 @@ pub async fn run_stream_session(
     let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ping_interval.tick().await;
+    let init_dur = Duration::from_secs(initial_timeout_secs.max(5));
+    let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + init_dur);
+    tokio::pin!(deadline);
 
     let end = loop {
         if *stop_rx.borrow() {
@@ -190,14 +194,21 @@ pub async fn run_stream_session(
         }
         let recv_timeout = Duration::from_secs(if had_data { 30 } else { initial_timeout_secs.max(5) });
         let next_msg = tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
                     break StreamSessionEnd::Closed;
                 }
                 continue;
             }
             _ = ping_interval.tick() => {
-                if write.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        write.send(Message::Ping(Vec::new().into())),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     break StreamSessionEnd::Reconnect {
                         reason: "ping failed".to_owned(),
                         had_data,
@@ -205,9 +216,12 @@ pub async fn run_stream_session(
                 }
                 continue;
             }
-            res = tokio::time::timeout(recv_timeout, read.next()) => match res {
-                Ok(item) => item,
-                Err(_) => break StreamSessionEnd::Timeout { had_data },
+            _ = &mut deadline => {
+                break StreamSessionEnd::Timeout { had_data };
+            }
+            item = read.next() => {
+                deadline.as_mut().reset(tokio::time::Instant::now() + recv_timeout);
+                item
             }
         };
 
@@ -220,7 +234,11 @@ pub async fn run_stream_session(
 
         match msg {
             Ok(Message::Ping(payload)) => {
-                let _ = write.send(Message::Pong(payload)).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    write.send(Message::Pong(payload)),
+                )
+                .await;
             }
             Ok(msg @ (Message::Text(_) | Message::Binary(_))) => {
                 let Some(env) = decode_ws_envelope(msg) else {
@@ -270,6 +288,7 @@ pub async fn run_stream_session(
                             info!(tag = %vehicle_tag, "tesla stream receiving telemetry");
                         }
                         had_data = true;
+                        deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(30));
                         disconnects = 0;
                         garbled = 0;
                         last_shift = frame.shift_state.clone();
@@ -303,21 +322,25 @@ pub async fn run_stream_session(
                                     (2.0_f64.powi(disconnects as i32)).clamp(15.0, 30.0)
                                 };
                                 debug!(disconnects, backoff_sec = secs, "tesla stream vehicle_disconnected, resubscribing");
-                                let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(secs);
+                                let backoff_deadline = tokio::time::Instant::now() + Duration::from_secs_f64(secs);
                                 let mut backoff_end = None;
                                 loop {
                                     tokio::select! {
-                                        _ = stop_rx.changed() => {
-                                            if *stop_rx.borrow() {
+                                        res = stop_rx.changed() => {
+                                            if res.is_err() || *stop_rx.borrow() {
                                                 backoff_end = Some(StreamSessionEnd::Closed);
                                                 break;
                                             }
                                         }
-                                        _ = tokio::time::sleep_until(deadline) => break,
+                                        _ = tokio::time::sleep_until(backoff_deadline) => break,
                                         item = read.next() => {
                                             match item {
                                                 Some(Ok(Message::Ping(payload))) => {
-                                                    let _ = write.send(Message::Pong(payload)).await;
+                                                    let _ = tokio::time::timeout(
+                                                        Duration::from_secs(10),
+                                                        write.send(Message::Pong(payload)),
+                                                    )
+                                                    .await;
                                                 }
                                                 Some(Ok(Message::Close(_))) | None => {
                                                     backoff_end = Some(StreamSessionEnd::Reconnect {
@@ -341,12 +364,20 @@ pub async fn run_stream_session(
                                 if let Some(early) = backoff_end {
                                     break early;
                                 }
-                                if let Err(e) = write.send(Message::Text(sub_text.clone().into())).await {
+                                if !matches!(
+                                    tokio::time::timeout(
+                                        Duration::from_secs(10),
+                                        write.send(Message::Text(sub_text.clone().into())),
+                                    )
+                                    .await,
+                                    Ok(Ok(()))
+                                ) {
                                     break StreamSessionEnd::Reconnect {
-                                        reason: e.to_string(),
+                                        reason: "resubscribe send failed".to_owned(),
                                         had_data,
                                     };
                                 }
+                                deadline.as_mut().reset(tokio::time::Instant::now() + recv_timeout);
                             }
                             "vehicle_error" => {
                                 if val_str.contains("Vehicle is offline") {
@@ -450,10 +481,10 @@ mod tests {
 
     #[test]
     fn decode_ws_envelope_accepts_text_and_binary_frames() {
-        let raw = r#"{"msg_type":"data:update","tag":"1126","value":"1700000000123,10"}"#;
+        let raw = r#"{"msg_type":"data:update","tag":"2000","value":"1700000000123,10"}"#;
         let text_env = decode_ws_envelope(Message::Text(raw.into())).unwrap();
         assert_eq!(text_env.msg_type, "data:update");
-        assert_eq!(text_env.tag.as_deref(), Some("1126"));
+        assert_eq!(text_env.tag.as_deref(), Some("2000"));
 
         let bin_env = decode_ws_envelope(Message::Binary(raw.as_bytes().to_vec().into())).unwrap();
         assert_eq!(bin_env.msg_type, "data:update");

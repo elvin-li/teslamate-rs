@@ -17,6 +17,15 @@ import type { ThemeColors } from '../../lib/themeStore';
 
 export const PALETTE = ['#2563eb', '#0d9488', '#64748b', '#6366f1', '#d97706', '#94a3b8'];
 
+export function escHtml(v: unknown): string {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export const NUMERIC_STATE_FALLBACK: Record<string, string> = {
   '0': 'online',
   '1': 'driving',
@@ -332,7 +341,7 @@ export function resolveDataLinkUrl(
   vars: Record<string, string>,
   dashUid: string,
   timeRangeMs?: { from_ms?: number; to_ms?: number }
-): string {
+): string | null {
   const timeQs =
     timeRangeMs?.from_ms != null && timeRangeMs?.to_ms != null
       ? `from=${timeRangeMs.from_ms}&to=${timeRangeMs.to_ms}`
@@ -340,7 +349,7 @@ export function resolveDataLinkUrl(
   const encodeOpt = (val: string, fmt?: string) =>
     fmt && /(?:raw|percentencode)/i.test(fmt) ? (fmt.toLowerCase().includes('raw') ? val : encodeURIComponent(val)) : encodeURIComponent(val);
 
-  return rawUrl
+  const resolved = rawUrl
     .replace(/\$\{__url_time_range\}/g, timeQs)
     .replace(/\$\{__dashboard\.uid\}/g, () => encodeURIComponent(dashUid))
     .replace(/\$\{__data\.fields\["([^"]+)"\](?:[.:]([^}]+))?\}/g, (_, name, fmt) =>
@@ -367,7 +376,25 @@ export function resolveDataLinkUrl(
     })
     .replace(/\$([a-zA-Z_][a-zA-Z0-9_]*)\b/g, (full, k) =>
       vars[k] != null ? encodeURIComponent(vars[k]) : full
-    );
+    )
+    .trim();
+
+  if (!resolved || resolved.startsWith('//') || resolved.startsWith('/\\') || resolved.startsWith('\\')) {
+    return null;
+  }
+  if (resolved.startsWith('#') || resolved.startsWith('/')) {
+    return resolved;
+  }
+  try {
+    const base = typeof window !== 'undefined' ? window.location.href : 'https://localhost/';
+    const u = new URL(resolved, base);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return resolved;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export function interpolateCellName(

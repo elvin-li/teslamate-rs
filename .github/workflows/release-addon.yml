@@ -20,6 +20,10 @@ on:
 env:
   REGISTRY: ghcr.io
 
+concurrency:
+  group: "release-${{ github.ref }}"
+  cancel-in-progress: false
+
 jobs:
   build-app-image:
     strategy:
@@ -56,8 +60,10 @@ jobs:
 
       - name: Resolve owner
         id: meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
-          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          OWNER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
           echo "owner=${OWNER}" >> "$GITHUB_OUTPUT"
 
       - name: Build & push native digest (${{ matrix.arch }})
@@ -73,9 +79,11 @@ jobs:
           cache-to: type=gha,mode=max,scope=app-${{ matrix.arch }}
 
       - name: Record image digest
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p /tmp/digests
-          printf '%s' "${{ steps.build.outputs.digest }}" > "/tmp/digests/${{ matrix.arch }}.txt"
+          printf '%s' "$IMAGE_DIGEST" > "/tmp/digests/${{ matrix.arch }}.txt"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -83,12 +91,115 @@ jobs:
           path: /tmp/digests/${{ matrix.arch }}.txt
           if-no-files-found: error
 
-  merge-app-manifest:
-    needs: [build-app-image]
+  build-app-image-armv7:
+    needs: [build-web-dist]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+
+      - name: Set up cross toolchain (armv7-unknown-linux-musleabihf)
+        uses: taiki-e/setup-cross-toolchain-action@v1
+        with:
+          target: armv7-unknown-linux-musleabihf
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-armv7
+          shared-key: app-armv7-rust
+
+      - name: Build static ARMv7 binary
+        run: cargo build --release --locked --target armv7-unknown-linux-musleabihf --bin teslamate-rs
+
+      - name: Stage & verify static ARMv7 binary
+        run: |
+          install -Dm755 target/armv7-unknown-linux-musleabihf/release/teslamate-rs /tmp/stage-armv7/teslamate-rs
+          if readelf -l /tmp/stage-armv7/teslamate-rs | grep -q INTERP; then
+            echo "ERROR: ARMv7 binary is dynamically linked" >&2
+            exit 1
+          fi
+          ls -lh /tmp/stage-armv7/teslamate-rs
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve owner
+        id: meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          OWNER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "owner=${OWNER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & push linux/arm/v7 digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: /tmp/stage-armv7
+          platforms: linux/arm/v7
+          tags: ghcr.io/${{ steps.meta.outputs.owner }}/teslamate-rs
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=app-armv7
+          cache-to: type=gha,mode=max,scope=app-armv7
+          dockerfile-inline: |
+            FROM alpine:3.21
+            RUN apk add --no-cache ca-certificates tzdata postgresql17-client
+            COPY --chmod=0755 teslamate-rs /usr/local/bin/teslamate-rs
+            EXPOSE 4000
+            HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+              CMD wget -qO- "http://127.0.0.1:${PORT:-4000}/health/ready" >/dev/null 2>&1 || exit 1
+            ENTRYPOINT ["/usr/local/bin/teslamate-rs"]
+
+      - name: Record image digest
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s' "$IMAGE_DIGEST" > /tmp/digests/armv7.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-armv7
+          path: /tmp/digests/armv7.txt
+          if-no-files-found: error
+
+  merge-app-manifest:
+    needs: [build-app-image, build-app-image-armv7]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+      addon_ver: ${{ steps.merge.outputs.addon_ver }}
+      push_ver_tag: ${{ steps.merge.outputs.push_ver_tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -108,16 +219,55 @@ jobs:
           path: /tmp/digests
 
       - name: Create multi-arch manifest list
+        id: merge
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
+          if [[ -n "$RELEASE_TAG" ]] && [[ ! "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "ERROR: Invalid release_tag format: $RELEASE_TAG" >&2
+            exit 1
+          fi
           ADDON_VER=$(grep '^version:' teslamate-rs/config.yaml | head -n1 | sed -E 's/version:\s*"?([^"]+)"?/\1/' | tr -d ' ')
-          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          OWNER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          SHA_TAG="sha-${GITHUB_SHA::7}"
           DIGEST_AMD64=$(cat /tmp/digests/amd64.txt)
           DIGEST_ARM64=$(cat /tmp/digests/arm64.txt)
+          DIGEST_ARMV7=$(cat /tmp/digests/armv7.txt)
+
+          TAG_ARGS=(-t "ghcr.io/${OWNER}/teslamate-rs:latest" -t "ghcr.io/${OWNER}/teslamate-rs:${SHA_TAG}")
+          PUSH_VER_TAG="false"
+          CHECK_TAG=""
+          if [[ -n "$RELEASE_TAG" ]]; then
+            CHECK_TAG="$RELEASE_TAG"
+          elif [[ "$GITHUB_REF_VAL" == refs/tags/v* ]]; then
+            CHECK_TAG="$REF_NAME"
+          fi
+          if [[ -n "$CHECK_TAG" ]]; then
+            if [[ "${CHECK_TAG#v}" != "$ADDON_VER" ]]; then
+              echo "ERROR: Tag version (${CHECK_TAG#v}) does not match teslamate-rs/config.yaml (${ADDON_VER})" >&2
+              exit 1
+            fi
+            TAG_ARGS+=(-t "ghcr.io/${OWNER}/teslamate-rs:${ADDON_VER}")
+            PUSH_VER_TAG="true"
+          fi
+
           docker buildx imagetools create \
-            -t "ghcr.io/${OWNER}/teslamate-rs:latest" \
-            -t "ghcr.io/${OWNER}/teslamate-rs:${ADDON_VER}" \
+            "${TAG_ARGS[@]}" \
             "ghcr.io/${OWNER}/teslamate-rs@${DIGEST_AMD64}" \
-            "ghcr.io/${OWNER}/teslamate-rs@${DIGEST_ARM64}"
+            "ghcr.io/${OWNER}/teslamate-rs@${DIGEST_ARM64}" \
+            "ghcr.io/${OWNER}/teslamate-rs@${DIGEST_ARMV7}"
+
+          MANIFEST_DIGEST=$(docker buildx imagetools inspect "ghcr.io/${OWNER}/teslamate-rs:${SHA_TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          if [[ -z "$MANIFEST_DIGEST" || "$MANIFEST_DIGEST" != sha256:* ]]; then
+            echo "ERROR: Failed to resolve merged manifest digest: '$MANIFEST_DIGEST'" >&2
+            exit 1
+          fi
+          echo "digest=${MANIFEST_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "addon_ver=${ADDON_VER}" >> "$GITHUB_OUTPUT"
+          echo "push_ver_tag=${PUSH_VER_TAG}" >> "$GITHUB_OUTPUT"
 
   build-ha-addon:
     needs: [merge-app-manifest]
@@ -155,13 +305,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Add-on version
+      - name: Resolve metadata & tags
         id: meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          ADDON_VER: ${{ needs.merge-app-manifest.outputs.addon_ver }}
+          PUSH_VER_TAG: ${{ needs.merge-app-manifest.outputs.push_ver_tag }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          ADDON_VER=$(grep '^version:' teslamate-rs/config.yaml | head -n1 | sed -E 's/version:\s*"?([^"]+)"?/\1/' | tr -d ' ')
-          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          echo "addon_ver=${ADDON_VER}" >> "$GITHUB_OUTPUT"
+          OWNER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          TAGS="ghcr.io/${OWNER}/teslamate-rs-${ARCH}:latest"
+          if [[ "$PUSH_VER_TAG" == "true" ]]; then
+            TAGS="${TAGS}"$'\n'"ghcr.io/${OWNER}/teslamate-rs-${ARCH}:${ADDON_VER}"
+          fi
           echo "owner=${OWNER}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            echo "$TAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build & push HA Add-on image (${{ matrix.arch }})
         uses: docker/build-push-action@v6
@@ -172,13 +334,10 @@ jobs:
           push: true
           build-args: |
             BUILD_FROM=${{ matrix.base }}
-            BINARY_IMAGE=ghcr.io/${{ steps.meta.outputs.owner }}/teslamate-rs:latest
-          tags: |
-            ghcr.io/${{ steps.meta.outputs.owner }}/teslamate-rs-${{ matrix.arch }}:latest
-            ghcr.io/${{ steps.meta.outputs.owner }}/teslamate-rs-${{ matrix.arch }}:${{ steps.meta.outputs.addon_ver }}
+            BINARY_IMAGE=ghcr.io/${{ steps.meta.outputs.owner }}/teslamate-rs@${{ needs.merge-app-manifest.outputs.digest }}
+          tags: ${{ steps.meta.outputs.tags }}
 
   build-web-dist:
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.build_native == true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -207,12 +366,12 @@ jobs:
         include:
           - artifact: darwin-arm64
             target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-latest
             ext: ""
             cross: false
           - artifact: darwin-amd64
             target: x86_64-apple-darwin
-            runner: macos-15
+            runner: macos-26-intel
             ext: ""
             cross: false
           - artifact: windows-amd64
@@ -220,11 +379,6 @@ jobs:
             runner: windows-latest
             ext: ".exe"
             cross: false
-          - artifact: linux-armv7
-            target: armv7-unknown-linux-musleabihf
-            runner: ubuntu-latest
-            ext: ""
-            cross: true
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -237,12 +391,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Set up cross toolchain (${{ matrix.target }})
-        if: matrix.cross == true
-        uses: taiki-e/setup-cross-toolchain-action@v1
-        with:
-          target: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -257,11 +405,19 @@ jobs:
 
       - name: Stage binary and SHA-256 (${{ matrix.artifact }})
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ inputs.release_tag }}"
+          if [[ -n "$RELEASE_TAG" ]] && [[ ! "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "ERROR: Invalid release_tag format: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          TAG="$RELEASE_TAG"
           if [[ -z "$TAG" ]]; then
-            if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-              TAG="${{ github.ref_name }}"
+            if [[ "$GITHUB_REF_VAL" == refs/tags/v* ]]; then
+              TAG="$REF_NAME"
             else
               TAG="dev"
             fi
@@ -303,14 +459,32 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract Linux static binaries & compute SHA-256 checksums
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          MANIFEST_DIGEST: ${{ needs.merge-app-manifest.outputs.digest }}
         run: |
-          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          TAG="${{ inputs.release_tag || github.ref_name }}"
-          ADDON_VER=$(grep '^version:' teslamate-rs/config.yaml | head -n1 | sed -E 's/version:\s*"?([^"]+)"?/\1/' | tr -d ' ')
-          IMAGE="ghcr.io/${OWNER}/teslamate-rs:${ADDON_VER}"
+          if [[ -n "$RELEASE_TAG" ]] && [[ ! "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "ERROR: Invalid release_tag format: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          OWNER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          TAG="$RELEASE_TAG"
+          if [[ -z "$TAG" ]] && [[ "$GITHUB_REF_VAL" == refs/tags/v* ]]; then
+            TAG="$REF_NAME"
+          fi
+          if [[ -z "$TAG" ]]; then
+            echo "ERROR: Unable to resolve release tag" >&2
+            exit 1
+          fi
+          echo "TARGET_TAG=${TAG}" >> "$GITHUB_ENV"
+
+          IMAGE="ghcr.io/${OWNER}/teslamate-rs@${MANIFEST_DIGEST}"
 
           mkdir -p dist
-          for pair in "linux/amd64:amd64" "linux/arm64:arm64"; do
+          for pair in "linux/amd64:amd64" "linux/arm64:arm64" "linux/arm/v7:armv7"; do
             PLATFORM="${pair%%:*}"
             ARCH="${pair##*:}"
             OUT="teslamate-rs-${TAG}-linux-${ARCH}"
@@ -336,7 +510,7 @@ jobs:
       - name: Attach binaries to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          tag_name: ${{ env.TARGET_TAG }}
           overwrite_files: true
           files: |
             dist/teslamate-rs-*

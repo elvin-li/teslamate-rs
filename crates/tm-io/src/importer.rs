@@ -79,6 +79,9 @@ pub fn list_importable_csv_files(dir: &Path) -> Vec<ImportCsvFile> {
 }
 
 fn parse_import_filename(name: &str) -> Option<(i32, u32)> {
+    if !name.is_ascii() {
+        return None;
+    }
     let stem = name.strip_suffix(".csv")?;
     let (m_str, y_str) = if let Some(rest) = stem.strip_prefix("TeslaFi") {
         match rest.len() {
@@ -109,12 +112,12 @@ fn parse_import_filename(name: &str) -> Option<(i32, u32)> {
 pub fn parse_teslafi_csv_reader<R: BufRead>(
     mut reader: R,
     tz_offset_secs: i32,
-) -> (Vec<ImportedRow>, Vec<RejectedImportRow>) {
+) -> std::io::Result<(Vec<ImportedRow>, Vec<RejectedImportRow>)> {
     let mut rows = Vec::new();
     let mut rejected = Vec::new();
 
-    let Some(mut headers) = read_csv_record(&mut reader) else {
-        return (rows, rejected);
+    let Some(mut headers) = read_csv_record(&mut reader)? else {
+        return Ok((rows, rejected));
     };
     if let Some(first) = headers.first_mut()
         && let Some(stripped) = first.strip_prefix('\u{feff}')
@@ -129,13 +132,13 @@ pub fn parse_teslafi_csv_reader<R: BufRead>(
                 fields: vec![],
             });
         }
-        return (rows, rejected);
+        return Ok((rows, rejected));
     }
 
     let col_count = headers.len();
     let mut row_number = 1usize;
 
-    while let Some(fields) = read_csv_record(&mut reader) {
+    while let Some(fields) = read_csv_record(&mut reader)? {
         row_number += 1;
         if fields.len() == 1 && fields[0].is_empty() {
             continue;
@@ -155,25 +158,50 @@ pub fn parse_teslafi_csv_reader<R: BufRead>(
         }
     }
 
-    (rows, rejected)
+    Ok((rows, rejected))
 }
 
-fn read_csv_record<R: BufRead>(reader: &mut R) -> Option<Vec<String>> {
+fn read_csv_record<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Vec<String>>> {
+    const MAX_RECORD_BYTES: usize = 1024 * 1024;
     let mut record = String::new();
     let mut in_quotes = false;
+    let mut field_start = true;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).ok()?;
+        let n = reader.read_line(&mut line)?;
         if n == 0 {
             if record.is_empty() {
-                return None;
+                return Ok(None);
             }
             break;
         }
-        for ch in line.chars() {
-            if ch == '"' {
-                in_quotes = !in_quotes;
+        if record.len().saturating_add(line.len()) > MAX_RECORD_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CSV record exceeds 1 MiB limit",
+            ));
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_quotes {
+                if b == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 1;
+                    } else {
+                        in_quotes = false;
+                    }
+                }
+            } else if field_start && b == b'"' {
+                in_quotes = true;
+                field_start = false;
+            } else if b == b',' {
+                field_start = true;
+            } else if b != b'\r' && b != b'\n' {
+                field_start = false;
             }
+            i += 1;
         }
         record.push_str(&line);
         if !in_quotes {
@@ -182,7 +210,7 @@ fn read_csv_record<R: BufRead>(reader: &mut R) -> Option<Vec<String>> {
     }
 
     let trimmed = record.trim_end_matches(['\r', '\n']);
-    Some(split_csv_fields(trimmed))
+    Ok(Some(split_csv_fields(trimmed)))
 }
 
 fn split_csv_fields(line: &str) -> Vec<String> {
@@ -714,7 +742,7 @@ mod tests {
         );
 
         // tz_offset_secs = -18000 (UTC-5): 10:00 local -> 15:00 UTC
-        let (rows, rejected) = parse_teslafi_csv_reader(Cursor::new(csv.as_bytes()), -18_000);
+        let (rows, rejected) = parse_teslafi_csv_reader(Cursor::new(csv.as_bytes()), -18_000).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rejected.len(), 3);
 

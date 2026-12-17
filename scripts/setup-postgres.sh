@@ -20,6 +20,14 @@ NON_INTERACTIVE="false"
 REVOKE_SUPERUSER="false"
 FORCE="false"
 ENCRYPTION_KEY_ARG=""
+PG_CONNECT_PORT=""
+TMP_HBA=""
+TMP_NEW_ENV=""
+
+cleanup() {
+  rm -f "${TMP_HBA:-}" "${TMP_NEW_ENV:-}"
+}
+trap cleanup EXIT
 
 usage() {
   cat <<'EOF'
@@ -162,13 +170,42 @@ detect_tz() {
 }
 
 sql_str() { printf '%s' "$1" | sed "s/'/''/g"; }
-sql_ident() { printf '%s' "$1" | sed 's/"/""/g'; }
+b64_one() { printf '%s' "$1" | base64 | tr -d '\n\r'; }
+
+validate_no_newlines() {
+  local label="$1" val="$2"
+  if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+    echo "Invalid ${label}: must not contain newlines" >&2
+    exit 1
+  fi
+}
+
+validate_no_newlines "--user" "$DB_USER"
+validate_no_newlines "--db" "$DB_NAME"
+validate_no_newlines "--listen" "$LISTEN_ADDR"
+
+as_postgres() {
+  if [[ "$(id -un)" == "postgres" ]]; then
+    (cd / && "$@")
+  elif command -v sudo >/dev/null 2>&1; then
+    (cd / && sudo -u postgres "$@")
+  elif command -v runuser >/dev/null 2>&1; then
+    (cd / && runuser -u postgres -- "$@")
+  elif command -v su-exec >/dev/null 2>&1; then
+    (cd / && su-exec postgres "$@")
+  else
+    local cmd_q
+    printf -v cmd_q '%q ' "$@"
+    (cd / && su -s /bin/sh postgres -c "$cmd_q")
+  fi
+}
 
 run_psql() {
+  local port="${PG_CONNECT_PORT:-$DB_PORT}"
   if [[ "$OS_KIND" == "Darwin" ]]; then
-    psql -v ON_ERROR_STOP=1 -U "$PG_SUPERUSER" -d postgres "$@"
+    psql -v ON_ERROR_STOP=1 -p "$port" -U "$PG_SUPERUSER" -d postgres "$@"
   else
-    $SUDO -u postgres psql -v ON_ERROR_STOP=1 -d postgres "$@"
+    as_postgres psql -v ON_ERROR_STOP=1 -p "$port" -d postgres "$@"
   fi
 }
 
@@ -176,7 +213,7 @@ run_local_psql() {
   if [[ "$OS_KIND" == "Darwin" ]]; then
     psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$DB_PORT" -U "$PG_SUPERUSER" "$@"
   else
-    $SUDO -u postgres psql -v ON_ERROR_STOP=1 -p "$DB_PORT" "$@"
+    as_postgres psql -v ON_ERROR_STOP=1 -p "$DB_PORT" "$@"
   fi
 }
 
@@ -188,9 +225,17 @@ wait_for_pg() {
         return 0
       fi
     else
+      PG_CONNECT_PORT="$DB_PORT"
       if run_psql -tAc "SELECT 1" >/dev/null 2>&1; then
         return 0
       fi
+      if [[ "$DB_PORT" != "5432" ]]; then
+        PG_CONNECT_PORT="5432"
+        if run_psql -tAc "SELECT 1" >/dev/null 2>&1; then
+          return 0
+        fi
+      fi
+      PG_CONNECT_PORT=""
     fi
     sleep 1
   done
@@ -204,14 +249,19 @@ if [[ "$REVOKE_SUPERUSER" == "true" ]]; then
   fi
   wait_for_pg local
 
-  ROLE_ESC="$(sql_str "$DB_USER")"
-  ROLE_IDENT="$(sql_ident "$DB_USER")"
-  DB_ESC="$(sql_str "$DB_NAME")"
+  ROLE_B64="$(b64_one "$DB_USER")"
+  DB_B64="$(b64_one "$DB_NAME")"
 
-  ROLE_EXISTS="$(run_local_psql -d postgres -tAc "SELECT 1 FROM pg_roles WHERE rolname = '${ROLE_ESC}';")"
+  ROLE_EXISTS="$(run_local_psql -d postgres -tA <<SQL
+SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8')) THEN '1' ELSE '0' END;
+SQL
+)"
   [[ "$ROLE_EXISTS" == "1" ]] || { echo "Error: role '${DB_USER}' does not exist." >&2; exit 1; }
 
-  DB_EXISTS="$(run_local_psql -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '${DB_ESC}';")"
+  DB_EXISTS="$(run_local_psql -d postgres -tA <<SQL
+SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_database WHERE datname = convert_from(decode('${DB_B64}', 'base64'), 'UTF8')) THEN '1' ELSE '0' END;
+SQL
+)"
   [[ "$DB_EXISTS" == "1" ]] || { echo "Error: database '${DB_NAME}' does not exist." >&2; exit 1; }
 
   if [[ "$FORCE" != "true" ]]; then
@@ -228,7 +278,10 @@ if [[ "$REVOKE_SUPERUSER" == "true" ]]; then
     log "Verified ${MIG_COUNT} Ecto migrations in '${DB_NAME}'."
   fi
 
-  run_local_psql -d postgres -c "ALTER ROLE \"${ROLE_IDENT}\" NOSUPERUSER;"
+  run_local_psql -d postgres >/dev/null <<SQL
+SELECT format('ALTER ROLE %I NOSUPERUSER', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'));
+\gexec
+SQL
   log "Revoked SUPERUSER from role '${DB_USER}'."
   exit 0
 fi
@@ -274,6 +327,9 @@ if [[ -z "$DB_PASS" ]]; then
   fi
 fi
 
+validate_no_newlines "--password" "$DB_PASS"
+validate_no_newlines "--encryption-key" "$ENCRYPTION_KEY_ARG"
+
 if [[ -z "$ENCRYPTION_KEY_ARG" ]]; then
   ENCRYPTION_KEY_ARG="$(gen_secret 32)"
 fi
@@ -297,7 +353,7 @@ install_postgres() {
     fi
     log "Installing postgresql and postgresql-contrib via apt..."
     $SUDO apt-get update
-    DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y postgresql postgresql-contrib openssl
+    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql postgresql-contrib openssl
     $SUDO systemctl enable --now postgresql 2>/dev/null || $SUDO service postgresql start
   elif command -v dnf >/dev/null 2>&1; then
     if [[ -n "$PG_VERSION" ]]; then
@@ -305,7 +361,7 @@ install_postgres() {
     fi
     log "Installing postgresql-server and postgresql-contrib via dnf..."
     $SUDO dnf install -y postgresql-server postgresql-contrib openssl
-    if [[ ! -f /var/lib/pgsql/data/PG_VERSION ]]; then
+    if ! $SUDO test -f /var/lib/pgsql/data/PG_VERSION; then
       $SUDO postgresql-setup --initdb
     fi
     $SUDO systemctl enable --now postgresql
@@ -315,7 +371,7 @@ install_postgres() {
     $SUDO apk add --no-cache "postgresql${apk_pg}" "postgresql${apk_pg}-contrib" openssl su-exec
     $SUDO mkdir -p /run/postgresql "/var/lib/postgresql/${apk_pg}/data"
     $SUDO chown -R postgres:postgres /run/postgresql /var/lib/postgresql
-    if [[ ! -f "/var/lib/postgresql/${apk_pg}/data/PG_VERSION" ]]; then
+    if ! $SUDO test -f "/var/lib/postgresql/${apk_pg}/data/PG_VERSION"; then
       $SUDO su-exec postgres initdb -D "/var/lib/postgresql/${apk_pg}/data" -E UTF8 --locale=C
     fi
     if command -v rc-service >/dev/null 2>&1; then
@@ -391,18 +447,47 @@ else
   log "Skipping ALTER SYSTEM tuning and server restart (--no-tune)"
 fi
 
-if [[ -n "$ALLOW_CIDR" ]]; then
-  HBA_FILE="$(run_psql -tAc "SHOW hba_file;")"
-  HBA_LINE="host    ${DB_NAME}    ${DB_USER}    ${ALLOW_CIDR}    scram-sha-256"
-  if [[ -f "$HBA_FILE" ]]; then
-    if ! $SUDO grep -Fq "$HBA_LINE" "$HBA_FILE"; then
-      log "Adding pg_hba.conf rule for ${ALLOW_CIDR}..."
-      printf '%s\n' "$HBA_LINE" | $SUDO tee -a "$HBA_FILE" >/dev/null
+ensure_hba_rule() {
+  local rule="$1"
+  local hba_file
+  hba_file="$(run_psql -tAc "SHOW hba_file;")"
+  if $SUDO test -f "$hba_file"; then
+    if ! $SUDO grep -Fq "$rule" "$hba_file"; then
+      log "Adding pg_hba.conf rule: ${rule}"
+      TMP_HBA="$(
+        umask 077
+        mktemp
+      )"
+      $SUDO awk -v rule="$rule" '
+        BEGIN { inserted = 0 }
+        !inserted && /^[[:space:]]*host[[:space:]]/ {
+          print rule
+          inserted = 1
+        }
+        { print }
+        END {
+          if (!inserted) print rule
+        }
+      ' "$hba_file" > "$TMP_HBA"
+      $SUDO cp "$TMP_HBA" "$hba_file"
+      rm -f "$TMP_HBA"
+      TMP_HBA=""
       run_psql -c "SELECT pg_reload_conf();" >/dev/null
     fi
   else
-    warn "Could not inspect pg_hba.conf at $HBA_FILE; add '$HBA_LINE' manually if needed."
+    warn "Could not inspect pg_hba.conf at $hba_file; add '$rule' manually if needed."
   fi
+}
+
+HBA_FILE_CHK="$(run_psql -tAc "SHOW hba_file;" 2>/dev/null || true)"
+if command -v dnf >/dev/null 2>&1 || { [[ "$OS_KIND" != "Darwin" && -n "$HBA_FILE_CHK" ]] && $SUDO grep -Eq '^[[:space:]]*host[[:space:]].*ident[[:space:]]*$' "$HBA_FILE_CHK" 2>/dev/null; }; then
+  ensure_hba_rule "host    ${DB_NAME}    ${DB_USER}    127.0.0.1/32    scram-sha-256"
+  ensure_hba_rule "host    ${DB_NAME}    ${DB_USER}    ::1/128         scram-sha-256"
+fi
+
+if [[ -n "$ALLOW_CIDR" ]]; then
+  validate_no_newlines "--allow-cidr" "$ALLOW_CIDR"
+  ensure_hba_rule "host    ${DB_NAME}    ${DB_USER}    ${ALLOW_CIDR}    scram-sha-256"
 fi
 
 # Restart PostgreSQL once if static parameters (shared_buffers/max_connections/port/listen_addresses) require it
@@ -420,6 +505,9 @@ if [[ "$NO_TUNE" == "false" ]]; then
       $SUDO rc-service postgresql restart
     elif command -v service >/dev/null 2>&1; then
       $SUDO service postgresql restart
+    elif command -v apk >/dev/null 2>&1; then
+      local_pg_ver="${PG_VERSION:-17}"
+      as_postgres pg_ctl -D "/var/lib/postgresql/${local_pg_ver}/data" -l "/tmp/pg${local_pg_ver}.log" restart
     fi
     wait_for_pg local
   fi
@@ -433,39 +521,44 @@ if [[ "${EXT_COUNT:-0}" -lt 2 ]]; then
 fi
 
 log "Creating/updating role '${DB_USER}' and database '${DB_NAME}'..."
-ROLE_ESC="$(sql_str "$DB_USER")"
-PASS_ESC="$(sql_str "$DB_PASS")"
-ROLE_IDENT="$(sql_ident "$DB_USER")"
-DB_ESC="$(sql_str "$DB_NAME")"
-DB_IDENT="$(sql_ident "$DB_NAME")"
+ROLE_B64="$(b64_one "$DB_USER")"
+PASS_B64="$(b64_one "$DB_PASS")"
+DB_B64="$(b64_one "$DB_NAME")"
 
-run_local_psql -d postgres <<SQL
+run_local_psql -d postgres >/dev/null <<SQL
+SELECT set_config('tm.role', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'), false),
+       set_config('tm.pass', convert_from(decode('${PASS_B64}', 'base64'), 'UTF8'), false);
 DO \$\$
+DECLARE
+  v_role text := current_setting('tm.role');
+  v_pass text := current_setting('tm.pass');
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${ROLE_ESC}') THEN
-    CREATE ROLE "${ROLE_IDENT}" WITH LOGIN SUPERUSER PASSWORD '${PASS_ESC}';
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+    EXECUTE format('CREATE ROLE %I WITH LOGIN SUPERUSER PASSWORD %L', v_role, v_pass);
   ELSE
-    ALTER ROLE "${ROLE_IDENT}" WITH LOGIN SUPERUSER PASSWORD '${PASS_ESC}';
+    EXECUTE format('ALTER ROLE %I WITH LOGIN SUPERUSER PASSWORD %L', v_role, v_pass);
   END IF;
 END
 \$\$;
 SQL
 
-DB_EXISTS="$(run_local_psql -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '${DB_ESC}';")"
+DB_EXISTS="$(run_local_psql -d postgres -tA <<SQL
+SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_database WHERE datname = convert_from(decode('${DB_B64}', 'base64'), 'UTF8')) THEN '1' ELSE '0' END;
+SQL
+)"
 if [[ "$DB_EXISTS" != "1" ]]; then
-  run_local_psql -d postgres -c "CREATE DATABASE \"${DB_IDENT}\" OWNER \"${ROLE_IDENT}\" ENCODING 'UTF8';"
+  run_local_psql -d postgres >/dev/null <<SQL
+SELECT set_config('tm.db', convert_from(decode('${DB_B64}', 'base64'), 'UTF8'), false),
+       set_config('tm.role', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'), false);
+SELECT format('CREATE DATABASE %I OWNER %I ENCODING ''UTF8''', current_setting('tm.db'), current_setting('tm.role'));
+\gexec
+SQL
 fi
 
-run_local_psql -d "$DB_NAME" -c "ALTER SCHEMA public OWNER TO \"${ROLE_IDENT}\";"
-
-ENV_DIR="$(dirname "$ENV_FILE")"
-mkdir -p "$ENV_DIR"
-if [[ -f "$ENV_FILE" ]]; then
-  BACKUP_ENV="${ENV_FILE}.bak.$(date +%Y%m%d%H%M%S)"
-  cp "$ENV_FILE" "$BACKUP_ENV"
-  chmod 600 "$BACKUP_ENV"
-  log "Backed up existing ${ENV_FILE} to ${BACKUP_ENV} (mode 600)"
-fi
+run_local_psql -d "$DB_NAME" >/dev/null <<SQL
+SELECT format('ALTER SCHEMA public OWNER TO %I', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'));
+\gexec
+SQL
 
 CONN_HOST="127.0.0.1"
 if [[ "$LISTEN_ADDR" != "127.0.0.1" && "$LISTEN_ADDR" != "localhost" && "$LISTEN_ADDR" != "*" && "$LISTEN_ADDR" != "0.0.0.0" ]]; then
@@ -474,8 +567,94 @@ fi
 
 TZ_VAL="$(detect_tz)"
 
-umask 077
-cat > "$ENV_FILE" <<ENV
+ENV_DIR="$(dirname "$ENV_FILE")"
+NEED_ENV_SUDO=""
+if [[ "$(id -u)" -ne 0 ]]; then
+  if [[ -e "$ENV_FILE" ]]; then
+    [[ ! -w "$ENV_FILE" ]] && NEED_ENV_SUDO="$SUDO"
+  else
+    CHECK_ENV_DIR="$ENV_DIR"
+    while [[ ! -e "$CHECK_ENV_DIR" && "$CHECK_ENV_DIR" != "/" ]]; do
+      CHECK_ENV_DIR="$(dirname "$CHECK_ENV_DIR")"
+    done
+    if [[ ! -d "$CHECK_ENV_DIR" || ! -w "$CHECK_ENV_DIR" ]]; then
+      NEED_ENV_SUDO="$SUDO"
+    fi
+  fi
+fi
+
+upsert_env_in_place() {
+  local file="$1" key="$2" val="$3"
+  local tmp_up
+  tmp_up="$(mktemp)"
+  chmod 600 "$tmp_up"
+  TM_UPSERT_VAL="$val" awk -v k="$key" '
+    BEGIN { found = 0; v = ENVIRON["TM_UPSERT_VAL"] }
+    {
+      raw = $0
+      sub(/^[[:space:]]*export[[:space:]]+/, "", raw)
+      idx = index(raw, "=")
+      if (raw !~ /^[[:space:]]*#/ && idx > 0) {
+        name = substr(raw, 1, idx - 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+        if (name == k) {
+          if (!found) {
+            print k "=" v
+            found = 1
+          }
+          next
+        }
+      }
+      print $0
+    }
+    END {
+      if (!found) print k "=" v
+    }
+  ' "$file" > "$tmp_up"
+  cat "$tmp_up" > "$file"
+  rm -f "$tmp_up"
+}
+
+$NEED_ENV_SUDO mkdir -p "$ENV_DIR"
+TMP_NEW_ENV="$(mktemp)"
+chmod 600 "$TMP_NEW_ENV"
+
+if $NEED_ENV_SUDO test -f "$ENV_FILE"; then
+  BACKUP_ENV="${ENV_FILE}.bak.$(date +%Y%m%d%H%M%S)"
+  (
+    umask 077
+    $NEED_ENV_SUDO cp -p "$ENV_FILE" "$BACKUP_ENV"
+    $NEED_ENV_SUDO chmod 600 "$BACKUP_ENV"
+  )
+  log "Backed up existing ${ENV_FILE} to ${BACKUP_ENV} (mode 600)"
+
+  $NEED_ENV_SUDO cat "$ENV_FILE" > "$TMP_NEW_ENV"
+  upsert_env_in_place "$TMP_NEW_ENV" "DATABASE_USER" "$DB_USER"
+  upsert_env_in_place "$TMP_NEW_ENV" "DATABASE_PASS" "$DB_PASS"
+  upsert_env_in_place "$TMP_NEW_ENV" "DATABASE_NAME" "$DB_NAME"
+  upsert_env_in_place "$TMP_NEW_ENV" "DATABASE_HOST" "$CONN_HOST"
+  upsert_env_in_place "$TMP_NEW_ENV" "DATABASE_PORT" "$DB_PORT"
+  upsert_env_in_place "$TMP_NEW_ENV" "POSTGRES_USER" "$DB_USER"
+  upsert_env_in_place "$TMP_NEW_ENV" "POSTGRES_PASSWORD" "$DB_PASS"
+  upsert_env_in_place "$TMP_NEW_ENV" "POSTGRES_DB" "$DB_NAME"
+  upsert_env_in_place "$TMP_NEW_ENV" "POSTGRES_SHARED_BUFFERS" "$SHARED_BUFFERS"
+
+  ORIG_OWNER=""
+  if $NEED_ENV_SUDO stat -c '%u:%g' "$ENV_FILE" >/dev/null 2>&1; then
+    ORIG_OWNER="$($NEED_ENV_SUDO stat -c '%u:%g' "$ENV_FILE" 2>/dev/null || true)"
+  elif $NEED_ENV_SUDO stat -f '%u:%g' "$ENV_FILE" >/dev/null 2>&1; then
+    ORIG_OWNER="$($NEED_ENV_SUDO stat -f '%u:%g' "$ENV_FILE" 2>/dev/null || true)"
+  fi
+  $NEED_ENV_SUDO install -m 0600 "$TMP_NEW_ENV" "$ENV_FILE"
+  if [[ -n "$ORIG_OWNER" ]]; then
+    $NEED_ENV_SUDO chown "$ORIG_OWNER" "$ENV_FILE" 2>/dev/null || true
+  fi
+  rm -f "$TMP_NEW_ENV"
+  TMP_NEW_ENV=""
+else
+  (
+    umask 077
+    cat > "$TMP_NEW_ENV" <<ENV
 # Generated by scripts/setup-postgres.sh (${PROFILE} profile, no-tune=${NO_TUNE})
 ENCRYPTION_KEY=${ENCRYPTION_KEY_ARG}
 
@@ -516,7 +695,11 @@ PORT=4000
 AUTH_USERNAME=admin
 AUTH_PASSWORD=
 ENV
-chmod 600 "$ENV_FILE"
+  )
+  $NEED_ENV_SUDO install -m 0600 "$TMP_NEW_ENV" "$ENV_FILE"
+  rm -f "$TMP_NEW_ENV"
+  TMP_NEW_ENV=""
+fi
 
 TUNING_DESC="${PROFILE} (shared_buffers=${SHARED_BUFFERS}, max_connections=${MAX_CONN}, jit=off)"
 if [[ "$NO_TUNE" == "true" ]]; then

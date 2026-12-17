@@ -70,12 +70,17 @@ impl OsmGeocoder {
             *guard = Some(Instant::now());
         }
 
-        let url = format!(
-            "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={lat}&lon={lon}&accept-language={lang}"
-        );
+        let lat_s = lat.to_string();
+        let lon_s = lon.to_string();
         let resp = self
             .http
-            .get(&url)
+            .get("https://nominatim.openstreetmap.org/reverse")
+            .query(&[
+                ("format", "jsonv2"),
+                ("lat", lat_s.as_str()),
+                ("lon", lon_s.as_str()),
+                ("accept-language", lang),
+            ])
             .header(reqwest::header::USER_AGENT, "TeslaMate-RS/0.1 (self-hosted)")
             .send()
             .await
@@ -84,31 +89,63 @@ impl OsmGeocoder {
             return None;
         }
         let raw_val: serde_json::Value = resp.json().await.ok()?;
+        if raw_val.get("error").is_some() {
+            return None;
+        }
         let parsed: NominatimResponse = serde_json::from_value(raw_val.clone()).ok()?;
         let addr = parsed.address.as_ref();
+        let display_name = non_empty(parsed.display_name);
+        let name = non_empty(parsed.name);
+        let house_number = addr.and_then(|a| non_empty(a.house_number.clone()));
+        let road = addr.and_then(|a| non_empty(a.road.clone()));
+        let neighbourhood = addr.and_then(|a| non_empty(a.neighbourhood.clone()));
         let city = addr.and_then(|a| {
             non_empty(a.city.clone())
                 .or_else(|| non_empty(a.town.clone()))
                 .or_else(|| non_empty(a.municipality.clone()))
                 .or_else(|| non_empty(a.village.clone()))
         });
+        let county = addr.and_then(|a| non_empty(a.county.clone()));
+        let postcode = addr.and_then(|a| non_empty(a.postcode.clone()));
+        let state = addr.and_then(|a| non_empty(a.state.clone()));
+        let state_district = addr.and_then(|a| non_empty(a.state_district.clone()));
+        let country = addr.and_then(|a| non_empty(a.country.clone()));
+
+        if [
+            &display_name,
+            &name,
+            &house_number,
+            &road,
+            &neighbourhood,
+            &city,
+            &county,
+            &postcode,
+            &state,
+            &state_district,
+            &country,
+        ]
+        .iter()
+        .all(|f| f.is_none())
+        {
+            return None;
+        }
 
         let saved = upsert_address(
             pool,
             &NewAddress {
-                display_name: non_empty(parsed.display_name),
+                display_name,
                 latitude: Some(lat),
                 longitude: Some(lon),
-                name: non_empty(parsed.name),
-                house_number: addr.and_then(|a| non_empty(a.house_number.clone())),
-                road: addr.and_then(|a| non_empty(a.road.clone())),
-                neighbourhood: addr.and_then(|a| non_empty(a.neighbourhood.clone())),
+                name,
+                house_number,
+                road,
+                neighbourhood,
                 city,
-                county: addr.and_then(|a| non_empty(a.county.clone())),
-                postcode: addr.and_then(|a| non_empty(a.postcode.clone())),
-                state: addr.and_then(|a| non_empty(a.state.clone())),
-                state_district: addr.and_then(|a| non_empty(a.state_district.clone())),
-                country: addr.and_then(|a| non_empty(a.country.clone())),
+                county,
+                postcode,
+                state,
+                state_district,
+                country,
                 raw: Some(raw_val),
                 osm_id: parsed.osm_id,
                 osm_type: non_empty(parsed.osm_type),

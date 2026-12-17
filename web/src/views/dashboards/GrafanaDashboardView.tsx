@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   api,
+  apiUrl,
   GlobalSettings,
   grafanaApi,
   GrafanaQueryResponse,
@@ -641,6 +642,19 @@ export function GrafanaDashboardView({
     return m;
   }, [sections, qres?.panels, qres?.resolved_vars, vars]);
 
+  const isCsvDash = uid === 'Y8upc6ZRk' || uid === 'TSmNYvRRk';
+  const csvHref = useMemo(() => {
+    if (!isCsvDash || carId == null) return null;
+    const sp = new URLSearchParams({ car_id: String(carId) });
+    const utcFrom = fmtUtcIsoBound(timeRange.from, false);
+    const utcTo = fmtUtcIsoBound(timeRange.to, true);
+    if (utcFrom) sp.set('from', utcFrom);
+    if (utcTo) sp.set('to', utcTo);
+    if (!utcFrom && !utcTo && timeRange.range) sp.set('range', timeRange.range);
+    const base = uid === 'Y8upc6ZRk' ? '/api/drives/export.csv' : '/api/charges/export.csv';
+    return apiUrl(`${base}?${sp.toString()}`);
+  }, [isCsvDash, uid, carId, timeRange.from, timeRange.to, timeRange.range]);
+
   if (loading && !dash) {
     return <div class="box has-text-centered py-6 is-size-7 has-text-grey">{t(lang, 'common.loading')}</div>;
   }
@@ -656,16 +670,6 @@ export function GrafanaDashboardView({
   const detailVarKey = isDriveDetail ? 'drive_id' : 'charging_process_id';
   const isAggregateDriveMode = isDriveDetail && vars.drive_id === 'all';
   const curDetailIdx = detailOptions.findIndex((o) => o.id === vars[detailVarKey]);
-  const isCsvDash = uid === 'Y8upc6ZRk' || uid === 'TSmNYvRRk';
-  const csvHref = useMemo(() => {
-    if (!isCsvDash || carId == null) return null;
-    const sp = new URLSearchParams({ car_id: String(carId) });
-    if (timeRange.from) sp.set('from', timeRange.from);
-    if (timeRange.to) sp.set('to', timeRange.to);
-    if (!timeRange.from && !timeRange.to && timeRange.range) sp.set('range', timeRange.range);
-    const base = uid === 'Y8upc6ZRk' ? '/api/drives/export.csv' : '/api/charges/export.csv';
-    return `${base}?${sp.toString()}`;
-  }, [isCsvDash, uid, carId, timeRange.from, timeRange.to, timeRange.range]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
@@ -803,7 +807,7 @@ export function GrafanaDashboardView({
                     return (
                       <a
                         class="button is-small mb-0"
-                        href={`/api/drives/${encodeURIComponent(activeDriveId)}/gpx`}
+                        href={apiUrl(`/api/drives/${encodeURIComponent(activeDriveId)}/gpx`)}
                         download={`teslamate-drive-${activeDriveId}.gpx`}
                         title={lang === 'zh' ? '导出本次行程 GPX 轨迹 (WGS-84)' : 'Export this drive as GPX track (WGS-84)'}
                         style={{ gap: '0.25rem' }}

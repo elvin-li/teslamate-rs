@@ -229,7 +229,8 @@ impl OwnerApiClient {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(300);
+            .unwrap_or(300)
+            .clamp(1, 86_400);
 
         match status.as_u16() {
             200..=299 => {
@@ -242,7 +243,10 @@ impl OwnerApiClient {
                 if body.contains("EXCEEDED_LIMIT") {
                     Err(ApiError::TooManyRequests(900))
                 } else {
-                    Err(ApiError::Unexpected { status: 403, body })
+                    Err(ApiError::Unexpected {
+                        status: 403,
+                        body: trunc_body(&body),
+                    })
                 }
             }
             404 => Err(ApiError::VehicleNotFound),
@@ -251,10 +255,25 @@ impl OwnerApiClient {
             429 => Err(ApiError::TooManyRequests(retry_after)),
             code => {
                 let body = resp.text().await.unwrap_or_default();
-                Err(ApiError::Unexpected { status: code, body })
+                Err(ApiError::Unexpected {
+                    status: code,
+                    body: trunc_body(&body),
+                })
             }
         }
     }
+}
+
+fn trunc_body(s: &str) -> String {
+    const MAX: usize = 512;
+    if s.len() <= MAX {
+        return s.to_owned();
+    }
+    let mut end = MAX;
+    while !s.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    s[..end].to_owned()
 }
 
 pub fn parse_products_vehicles(items: Vec<serde_json::Value>) -> Vec<ApiVehicle> {
@@ -306,8 +325,8 @@ mod tests {
                 "site_name": "Home"
             },
             {
-                "id": 366472092383244_i64,
-                "vehicle_id": 1126576539493133_i64,
+                "id": 100000000000001_i64,
+                "vehicle_id": 200000000000002_i64,
                 "vin": "LRWYGCEK3SC000001",
                 "display_name": "Demo Y",
                 "state": "online",
@@ -317,8 +336,8 @@ mod tests {
         let items = raw.as_array().unwrap().clone();
         let cars = parse_products_vehicles(items);
         assert_eq!(cars.len(), 1);
-        assert_eq!(cars[0].id, 366472092383244_i64);
-        assert_eq!(cars[0].vehicle_id, 1126576539493133_i64);
+        assert_eq!(cars[0].id, 100000000000001_i64);
+        assert_eq!(cars[0].vehicle_id, 200000000000002_i64);
         assert_eq!(cars[0].display_name.as_deref(), Some("Demo Y"));
     }
 

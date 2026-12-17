@@ -66,8 +66,15 @@ fn is_poison_db_error(err: &crate::error::DbError) -> bool {
     };
     matches!(
         db_err.code().as_deref(),
-        Some("23503" | "22003" | "23502" | "22P02")
+        Some("23503" | "23514" | "22001" | "22003" | "22007" | "23502" | "23505" | "22P02")
     )
+}
+
+fn is_fk_violation(err: &crate::error::DbError) -> bool {
+    let crate::error::DbError::Sqlx(sqlx::Error::Database(db_err)) = err else {
+        return false;
+    };
+    db_err.code().as_deref() == Some("23503")
 }
 
 impl PositionBatcher {
@@ -140,18 +147,52 @@ impl PositionBatcher {
         if self.queue.is_empty() {
             return Ok(0);
         }
-        let batch: Vec<NewPosition> = self.queue.drain(..).collect();
-        self.first_enqueued_at = None;
+        let batch: Vec<NewPosition> = self.queue.iter().cloned().collect();
         let count = batch.len();
-        if let Err(err) = self.flush_slice(&batch).await {
-            if is_poison_db_error(&err) {
+        match self.flush_slice(&batch).await {
+            Ok(_) => {
+                self.queue.drain(..count);
+                if self.queue.is_empty() {
+                    self.first_enqueued_at = None;
+                }
+                Ok(count)
+            }
+            Err(err) if is_poison_db_error(&err) => {
                 warn!(error = %err, rows = count, "position batch hit constraint error; falling back to per-row insert");
                 let mut inserted = 0usize;
-                let mut iter = batch.into_iter().enumerate();
-                let mut failed_remaining: Vec<NewPosition> = Vec::new();
-                while let Some((_, item)) = iter.next() {
+                for _ in 0..count {
+                    let Some(mut item) = self.queue.front().cloned() else {
+                        break;
+                    };
                     match self.flush_slice(std::slice::from_ref(&item)).await {
-                        Ok(ids) => inserted += ids.len(),
+                        Ok(ids) => {
+                            self.queue.pop_front();
+                            inserted += ids.len();
+                        }
+                        Err(row_err) if is_fk_violation(&row_err) && item.drive_id.is_some() => {
+                            warn!(
+                                error = %row_err,
+                                car_id = item.car_id,
+                                drive_id = ?item.drive_id,
+                                "position hit foreign-key error; retrying once with drive_id=None"
+                            );
+                            item.drive_id = None;
+                            match self.flush_slice(std::slice::from_ref(&item)).await {
+                                Ok(ids) => {
+                                    self.queue.pop_front();
+                                    inserted += ids.len();
+                                }
+                                Err(retry_err) if is_poison_db_error(&retry_err) => {
+                                    warn!(
+                                        error = %retry_err,
+                                        car_id = item.car_id,
+                                        "skipping invalid position row"
+                                    );
+                                    self.queue.pop_front();
+                                }
+                                Err(retry_err) => return Err(retry_err),
+                            }
+                        }
                         Err(row_err) if is_poison_db_error(&row_err) => {
                             warn!(
                                 error = %row_err,
@@ -159,35 +200,18 @@ impl PositionBatcher {
                                 drive_id = ?item.drive_id,
                                 "skipping invalid position row"
                             );
+                            self.queue.pop_front();
                         }
-                        Err(row_err) => {
-                            failed_remaining.push(item);
-                            failed_remaining.extend(iter.map(|(_, p)| p));
-                            for rem in failed_remaining.into_iter().rev() {
-                                if self.queue.len() < MAX_QUEUE_CAPACITY {
-                                    self.queue.push_front(rem);
-                                }
-                            }
-                            if !self.queue.is_empty() {
-                                self.first_enqueued_at = Some(Instant::now());
-                            }
-                            return Err(row_err);
-                        }
+                        Err(row_err) => return Err(row_err),
                     }
                 }
-                return Ok(inserted);
-            }
-            for item in batch.into_iter().rev() {
-                if self.queue.len() < MAX_QUEUE_CAPACITY {
-                    self.queue.push_front(item);
+                if self.queue.is_empty() {
+                    self.first_enqueued_at = None;
                 }
+                Ok(inserted)
             }
-            if !self.queue.is_empty() && self.first_enqueued_at.is_none() {
-                self.first_enqueued_at = Some(Instant::now());
-            }
-            return Err(err);
+            Err(err) => Err(err),
         }
-        Ok(count)
     }
 
     async fn flush_slice(&self, batch: &[NewPosition]) -> Result<Vec<i32>> {
@@ -329,12 +353,14 @@ impl PositionBatcher {
             }
         }
 
-        for (did, (first_id, last_id)) in drive_bounds {
+        let mut ordered_bounds: Vec<(i32, (i32, i32))> = drive_bounds.into_iter().collect();
+        ordered_bounds.sort_unstable_by_key(|(did, _)| *did);
+        for (did, (first_id, last_id)) in ordered_bounds {
             sqlx::query(
                 "UPDATE public.drives
                  SET start_position_id = COALESCE(start_position_id, $2),
-                     end_position_id = $3
-                 WHERE id = $1",
+                     end_position_id = GREATEST(COALESCE(end_position_id, $3), $3)
+                 WHERE id = $1 AND end_date IS NULL",
             )
             .bind(did)
             .bind(first_id)

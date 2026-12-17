@@ -78,7 +78,7 @@ pub struct ColumnarChargeTelemetry {
 pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<ColumnarDriveTelemetry> {
     let meta = sqlx::query(
         "SELECT
-            car_id, start_date, start_km, end_km, distance, duration_min, ascent, descent,
+            car_id, start_date, end_date, start_km, end_km, distance, duration_min, ascent, descent,
             speed_max, power_max, power_min
          FROM public.drives
          WHERE id = $1",
@@ -133,6 +133,7 @@ pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<Columna
         ..Default::default()
     };
 
+    let mut meta_dur_h: Option<f64> = None;
     if let Some(m) = meta {
         out.start_km = m.try_get("start_km")?;
         out.end_km = m.try_get("end_km")?;
@@ -143,6 +144,18 @@ pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<Columna
         out.speed_max = m.try_get("speed_max")?;
         out.power_max = m.try_get("power_max")?;
         out.power_min = m.try_get("power_min")?;
+        let start_dt: NaiveDateTime = m.try_get("start_date")?;
+        let end_dt: Option<NaiveDateTime> = m.try_get("end_date")?;
+        if let Some(end) = end_dt {
+            let ms = (end - start_dt).num_milliseconds();
+            if ms > 0 {
+                meta_dur_h = Some(ms as f64 / 3_600_000.0);
+            }
+        } else if let Some(d_min) = out.duration_min
+            && d_min > 0
+        {
+            meta_dur_h = Some(f64::from(d_min) / 60.0);
+        }
     }
 
     let mut consumed = 0.0f64;
@@ -185,7 +198,8 @@ pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<Columna
     if out.ts.len() >= 2 {
         out.energy_consumed_kwh = Some(round2(consumed));
         out.energy_recovered_kwh = Some(round2(recovered));
-        let dur_h = (out.ts[out.ts.len() - 1] - out.ts[0]) as f64 / 3_600_000.0;
+        let sample_dur_h = (out.ts[out.ts.len() - 1] - out.ts[0]) as f64 / 3_600_000.0;
+        let dur_h = meta_dur_h.unwrap_or(sample_dur_h);
         if let Some(dist) = out.distance_km
             && dur_h > 0.0
         {
@@ -1069,7 +1083,15 @@ pub async fn get_day_timeline(
     let utc_start = local_start - Duration::minutes(tz_offset_mins as i64);
     let utc_end = utc_start + Duration::days(1);
     let now_utc = Utc::now().naive_utc();
-    let open_cap = if now_utc > utc_start && now_utc < utc_end {
+    if now_utc <= utc_start {
+        return Ok(DayTimeline {
+            date: date.format("%Y-%m-%d").to_string(),
+            wakeup_count: 0,
+            totals_min: TimelineTotals::default(),
+            segments: Vec::new(),
+        });
+    }
+    let open_cap = if now_utc < utc_end {
         now_utc
     } else {
         utc_end
@@ -1819,7 +1841,7 @@ pub async fn get_footprint(
                AND p.car_id = $1
                AND p.date >= $2 - INTERVAL '1 hour'
                AND p.date <= $3 + INTERVAL '1 day'
-             ORDER BY d.start_date ASC, p.date ASC, p.id ASC",
+             ORDER BY d.start_date ASC, d.id ASC, p.date ASC, p.id ASC",
         )
         .bind(car_id)
         .bind(from)
@@ -2527,7 +2549,8 @@ pub async fn get_frequent_places(
             .then_with(|| b.total_stay_hours.total_cmp(&a.total_stay_hours))
             .then_with(|| a.name.cmp(&b.name))
     });
-    out.truncate(limit as usize);
+    let cap = usize::try_from(limit.max(0)).unwrap_or(usize::MAX);
+    out.truncate(cap);
     Ok(out)
 }
 

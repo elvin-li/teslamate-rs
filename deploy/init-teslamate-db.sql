@@ -7,7 +7,8 @@
 
 \if :{?teslamate_pass}
 \else
-  \set teslamate_pass 'teslamate'
+  \warn 'ERROR: pass -v teslamate_pass=<strong_password>'
+  \quit
 \endif
 
 SELECT set_config('tm.pass', :'teslamate_pass', false);

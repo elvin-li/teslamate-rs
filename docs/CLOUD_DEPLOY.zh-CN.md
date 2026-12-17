@@ -45,7 +45,7 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
    ```bash
    sudo ufw allow 22/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw allow 443/udp && sudo ufw --force enable
    ```
-3. 在刚买好的空白 Ubuntu / Debian / Rocky / Fedora / Alpine 服务器直接粘贴执行（`--install-docker` 会在未装 Docker 时自动安装）：
+3. 在刚买好的空白 Ubuntu / Debian / Rocky / Fedora 服务器直接粘贴执行（`--install-docker` 会在未装 Docker 时自动安装；若使用 Alpine Linux 请先手动执行 `apk add docker docker-cli-compose`）：
    ```bash
    curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- \
      --install-docker \
@@ -56,7 +56,7 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
    ```
 4. 妥善保存终端输出的一次性 **Basic Auth 登录密码** 与 `/opt/teslamate-rs/.env` 中的 `ENCRYPTION_KEY`，随后直接访问 `https://teslamate.example.com/`。
 
-*（如果之前按本地模式部署过、后续想补绑或更换域名，只需原地执行 `--dir /opt/teslamate-rs --domain teslamate.example.com --upgrade`，原有 `.env` 密钥与数据库卷完全保留。）*
+*（如果之前按本地模式部署过、后续想补绑或更换域名，只需原地执行 `--dir /opt/teslamate-rs --domain teslamate.example.com --upgrade`，原有 `.env` 密钥与数据库卷完全保留。注：Cloudflare Tunnel 仅适用于 `amd64`/`arm64` 主机。）*
 
 ### 方案 2：Cloudflare Zero Trust 固定域名隧道（免公网 IP / 家用 Mac mini / NAS）
 
@@ -105,7 +105,7 @@ curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/
 
 ## 5. 定时热备份、可选自动更新与长期运行建议
 
-- **定时热备份（`scripts/backup.sh`）**：**切勿**用 Google Drive / iCloud / Dropbox 直接同步运行中的 PostgreSQL 数据目录（极易损坏）。请配合 [`scripts/backup.sh`](../scripts/backup.sh) 与 `cron` 定时导出经过 `gzip -t` 校验的 `pg_dump` 压缩包并自动轮替旧备份（默认不复制 `.env` 防止把明文密钥同步到第三方网盘）：
+- **定时热备份（`scripts/backup.sh`）**：`install.sh` 会自动将 `backup.sh` 下载到 `<dir>/scripts/backup.sh`。**切勿**用 Google Drive / iCloud / Dropbox 直接同步运行中的 PostgreSQL 数据目录（极易损坏）。请配合 [`scripts/backup.sh`](../scripts/backup.sh) 与 `cron` 定时导出经过 `gzip -t` 校验的 `pg_dump` 压缩包并自动轮替旧备份（默认不复制 `.env` 防止把明文密钥同步到第三方网盘）：
   ```cron
   15 3 * * * /opt/teslamate-rs/scripts/backup.sh --dir /opt/teslamate-rs --out /var/backups/teslamate --keep 14 >/var/log/teslamate-backup.log 2>&1
   ```

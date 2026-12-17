@@ -6,7 +6,7 @@ mod config;
 mod grafana_store;
 mod web;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -40,12 +40,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .compact()
         .init();
 
-    let cfg = AppConfig::parse();
+    let cfg = AppConfig::parse().normalized();
 
     // Explicit ultra-lean 2-worker Tokio runtime (avoids 8~16 OS thread stack bloat)
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(2)
+        .max_blocking_threads(12)
         .thread_stack_size(512 * 1024)
         .enable_all()
         .build()?;
@@ -165,6 +165,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         car_cmds: Arc::new(RwLock::new(HashMap::new())),
         account_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         token_cache: Arc::new(RwLock::new(HashMap::new())),
+        failed_accounts: Arc::new(RwLock::new(HashSet::new())),
         car_bindings: Arc::new(RwLock::new(HashMap::new())),
         actor_handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         shutdown_tx: shutdown_tx.clone(),
@@ -225,7 +226,13 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let addr = cfg.http_socket_addr();
+    let addr = cfg.http_socket_addr().map_err(std::io::Error::other)?;
+    if cfg.auth_password.as_deref().unwrap_or("").is_empty() && !addr.ip().is_loopback() {
+        warn!(
+            %addr,
+            "HTTP Basic Auth is disabled while listening on a non-loopback address; set AUTH_PASSWORD or keep behind a VPN/reverse proxy"
+        );
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(
         %addr,
@@ -272,7 +279,7 @@ async fn run_backup_scheduler(
     every_hours: u64,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let interval = Duration::from_secs(every_hours.max(1) * 3600);
+    let interval = Duration::from_secs(every_hours.max(1).saturating_mul(3600));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {

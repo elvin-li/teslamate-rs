@@ -15,7 +15,9 @@ cleanup() {
     rm -rf "$TMP_DIR"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
   cat <<'EOF'
@@ -91,7 +93,7 @@ RAW_ARCH=$(uname -m)
 case "$RAW_ARCH" in
   x86_64|amd64) ARCH="amd64" ;;
   aarch64|arm64) ARCH="arm64" ;;
-  armv7l|armv7|armhf)
+  armv7l|armv8l|armv7|armhf)
     if [ "$OS_TAG" != "linux" ]; then
       echo "Unsupported CPU architecture for ${OS_KIND}: ${RAW_ARCH}" >&2
       exit 1
@@ -155,7 +157,19 @@ fi
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
-  if [ "$WITH_SYSTEMD" -eq 1 ] || { [ -d "$BIN_DIR" ] && [ ! -w "$BIN_DIR" ]; } || [ ! -d "$BIN_DIR" ]; then
+  NEED_SUDO=0
+  if [ "$WITH_SYSTEMD" -eq 1 ]; then
+    NEED_SUDO=1
+  else
+    CHECK_DIR="$BIN_DIR"
+    while [ ! -e "$CHECK_DIR" ] && [ "$CHECK_DIR" != "/" ]; do
+      CHECK_DIR=$(dirname "$CHECK_DIR")
+    done
+    if [ ! -d "$CHECK_DIR" ] || [ ! -w "$CHECK_DIR" ]; then
+      NEED_SUDO=1
+    fi
+  fi
+  if [ "$NEED_SUDO" -eq 1 ]; then
     if command -v sudo >/dev/null 2>&1; then
       SUDO="sudo"
     else
@@ -235,7 +249,8 @@ gen_secret() {
   elif [ -r /dev/urandom ]; then
     LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 48
   else
-    echo "replace_with_32_byte_random_hex_key"
+    echo "Error: cannot generate secure random secret (no openssl or /dev/urandom)." >&2
+    exit 1
   fi
 }
 
@@ -303,10 +318,13 @@ EOF
   fi
 
   UNIT_SRC=""
-  SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)
-  if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/../deploy/teslamate-rs.service" ]; then
-    UNIT_SRC="${SCRIPT_DIR}/../deploy/teslamate-rs.service"
-  else
+  if [ -f "$0" ]; then
+    SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)
+    if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/../deploy/teslamate-rs.service" ]; then
+      UNIT_SRC="${SCRIPT_DIR}/../deploy/teslamate-rs.service"
+    fi
+  fi
+  if [ -z "$UNIT_SRC" ]; then
     fetch_url "${RAW_BASE}/deploy/teslamate-rs.service" "${TMP_DIR}/teslamate-rs.service"
     UNIT_SRC="${TMP_DIR}/teslamate-rs.service"
   fi

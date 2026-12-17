@@ -382,18 +382,38 @@ pub fn load_config(dir: &Path, vault: Option<&Vault>) -> Result<CloudBackupConfi
 }
 
 pub fn save_config(dir: &Path, vault: Option<&Vault>, cfg: &CloudBackupConfig) -> Result<(), String> {
+    let v = vault.ok_or_else(|| {
+        "ENCRYPTION_KEY must be set before saving cloud backup credentials".to_owned()
+    })?;
     fs::create_dir_all(dir).map_err(|e| format!("failed to create config dir: {e}"))?;
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    let bytes = if let Some(v) = vault {
-        v.encrypt(&json).map_err(|e| format!("failed to encrypt cloud config: {e}"))?
-    } else {
-        json.into_bytes()
-    };
+    let bytes = v
+        .encrypt(&json)
+        .map_err(|e| format!("failed to encrypt cloud config: {e}"))?;
     let tmp = dir.join(format!("{CONFIG_FILENAME}.tmp"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("failed to open cloud config temp file: {e}"))?;
+        f.write_all(&bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("failed to write cloud config: {e}"))?;
+    }
+    #[cfg(not(unix))]
     fs::write(&tmp, &bytes).map_err(|e| format!("failed to write cloud config: {e}"))?;
     fs::rename(&tmp, dir.join(CONFIG_FILENAME))
         .map_err(|e| format!("failed to persist cloud config: {e}"))?;
     Ok(())
+}
+
+pub fn is_valid_chunk_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn derive_chunk_key(encryption_key: &str) -> [u8; 32] {
@@ -451,10 +471,15 @@ pub fn decode_chunk(blob: &[u8], encryption_key: Option<&str>) -> Result<Vec<u8>
         }
         other => return Err(format!("unknown chunk version byte 0x{other:02x}")),
     };
-    let mut dec = GzDecoder::new(gz_bytes.as_slice());
+    let dec = GzDecoder::new(gz_bytes.as_slice());
     let mut raw = Vec::new();
-    dec.read_to_end(&mut raw)
+    let max_bytes = (CDC_MAX * 2) as u64;
+    dec.take(max_bytes + 1)
+        .read_to_end(&mut raw)
         .map_err(|e| format!("chunk gunzip failed: {e}"))?;
+    if raw.len() as u64 > max_bytes {
+        return Err("decompressed chunk exceeds maximum size limit".to_owned());
+    }
     Ok(raw)
 }
 
@@ -548,6 +573,9 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
 async fn exchange_gcs_token(http: &Client, sa_json: &str) -> Result<String, String> {
     let sa: GcsServiceAccount = serde_json::from_str(sa_json)
         .map_err(|e| format!("invalid GCS service account JSON: {e}"))?;
+    if sa.token_uri != "https://oauth2.googleapis.com/token" {
+        return Err("GCS service account token_uri must be https://oauth2.googleapis.com/token".to_owned());
+    }
     let der = pem_to_der(&sa.private_key)?;
     let key_pair = RsaKeyPair::from_pkcs8(&der)
         .map_err(|e| format!("failed to load PKCS8 RSA private key: {e}"))?;
@@ -581,13 +609,12 @@ async fn exchange_gcs_token(http: &Client, sa_json: &str) -> Result<String, Stri
         .await
         .map_err(|e| format!("GCS OAuth request failed: {e}"))?;
     let status = resp.status();
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("GCS OAuth response parse failed: {e}"))?;
+    let body_text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("GCS OAuth error {status}: {body}"));
+        return Err(format!("GCS OAuth error {status}: {}", trunc_err_body(&body_text)));
     }
+    let body: serde_json::Value = serde_json::from_str(&body_text)
+        .map_err(|e| format!("GCS OAuth response parse failed: {e}"))?;
     body.get("access_token")
         .and_then(|v| v.as_str())
         .map(ToOwned::to_owned)
@@ -613,13 +640,15 @@ async fn exchange_gdrive_token(http: &Client, cfg: &CloudBackupConfig) -> Result
         .await
         .map_err(|e| format!("Google Drive token request failed: {e}"))?;
     let status = resp.status();
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Google Drive token parse failed: {e}"))?;
+    let body_text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Google Drive OAuth error {status}: {body}"));
+        return Err(format!(
+            "Google Drive OAuth error {status}: {}",
+            trunc_err_body(&body_text)
+        ));
     }
+    let body: serde_json::Value = serde_json::from_str(&body_text)
+        .map_err(|e| format!("Google Drive token parse failed: {e}"))?;
     body.get("access_token")
         .and_then(|v| v.as_str())
         .map(ToOwned::to_owned)
@@ -718,25 +747,160 @@ fn s3_url_parts(cfg: &CloudBackupConfig, key: &str, query: &str) -> Result<(Stri
     Ok((host, path, full_url))
 }
 
-fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(s) = rest.find(&open) {
-        let after = &rest[s + open.len()..];
-        if let Some(e) = after.find(&close) {
-            out.push(after[..e].trim().to_owned());
-            rest = &after[e + close.len()..];
+fn trunc_err_body(s: &str) -> &str {
+    const MAX: usize = 512;
+    if s.len() <= MAX {
+        return s.trim();
+    }
+    let mut end = MAX;
+    while !s.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    s[..end].trim()
+}
+
+fn validate_cloud_token(val: &str, label: &str, allow_empty: bool) -> Result<(), String> {
+    if val.is_empty() {
+        return if allow_empty {
+            Ok(())
         } else {
-            break;
+            Err(format!("{label} is required"))
+        };
+    }
+    if val.contains("..")
+        || val
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'@' | b'?' | b'#'))
+    {
+        return Err(format!("{label} contains disallowed characters"));
+    }
+    Ok(())
+}
+
+fn is_forbidden_metadata_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.octets()[0] == 169 && v4.octets()[1] == 254,
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.octets()[0] == 169 && v4.octets()[1] == 254;
+            }
+            let segs = v6.segments();
+            (segs[0] & 0xffc0) == 0xfe80
+                || v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().expect("valid v6")
         }
+    }
+}
+
+fn validate_safe_remote_url(raw: &str, label: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("invalid {label} URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("{label} must use http:// or https://"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("{label} missing host"))?;
+    let host_lc = host.to_ascii_lowercase();
+    if host_lc == "metadata.google.internal" || host_lc.ends_with(".metadata.google.internal") {
+        return Err(format!("{label} host is disallowed"));
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>()
+        && is_forbidden_metadata_ip(ip)
+    {
+        return Err(format!("{label} IP address is disallowed"));
+    }
+    Ok(())
+}
+
+fn build_no_redirect_client(fallback: &Client) -> Client {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(35))
+        .build()
+        .unwrap_or_else(|_| fallback.clone())
+}
+
+fn unescape_xml_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#x2F;", "/")
+        .replace("&#x2f;", "/")
+        .replace("&#47;", "/")
+        .replace("&amp;", "&")
+}
+
+fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
+    let tag_lc = tag.to_ascii_lowercase();
+    let bytes = xml.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel_lt) = xml[i..].find('<') {
+        let lt = i + rel_lt;
+        let Some(rel_gt) = xml[lt..].find('>') else {
+            break;
+        };
+        let gt = lt + rel_gt;
+        let raw_tag = &bytes[lt + 1..gt];
+        // Match opening tag without attributes/self-close: <tag> or <ns:tag>
+        if !raw_tag.is_empty() && raw_tag[0] != b'/' && raw_tag[0] != b'?' && raw_tag[0] != b'!' && !raw_tag.ends_with(b"/") {
+            let tag_head = &xml[lt + 1..gt];
+            let name_only = tag_head.split_whitespace().next().unwrap_or("");
+            let local = name_only.rsplit_once(':').map(|(_, l)| l).unwrap_or(name_only);
+            if local.eq_ignore_ascii_case(&tag_lc) {
+                let close_suffix = format!("</{name_only}>");
+                let bare_close = format!("</{tag}>");
+                let close_bytes = close_suffix.as_bytes();
+                let bare_bytes = bare_close.as_bytes();
+                let content_start = gt + 1;
+                // Case-insensitive search for matching closing tag (or unqualified </tag>)
+                let rest = &xml[content_start..];
+                let rest_bytes = rest.as_bytes();
+                let found_end = rest
+                    .char_indices()
+                    .find_map(|(pos, ch)| {
+                        if ch != '<' {
+                            return None;
+                        }
+                        if rest_bytes
+                            .get(pos..pos + close_bytes.len())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(close_bytes))
+                        {
+                            Some((pos, close_bytes.len()))
+                        } else if rest_bytes
+                            .get(pos..pos + bare_bytes.len())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(bare_bytes))
+                        {
+                            Some((pos, bare_bytes.len()))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((end_rel, close_len)) = found_end {
+                    out.push(unescape_xml_entities(rest[..end_rel].trim()));
+                    i = content_start + end_rel + close_len;
+                    continue;
+                }
+            }
+        }
+        i = gt + 1;
     }
     out
 }
 
 fn percent_encode_component(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 pub struct RemoteStorage {
@@ -749,9 +913,12 @@ pub struct RemoteStorage {
 }
 
 impl RemoteStorage {
-    pub async fn connect(http: Client, cfg: CloudBackupConfig) -> Result<Self, String> {
+    pub async fn connect(http: Client, mut cfg: CloudBackupConfig) -> Result<Self, String> {
+        cfg.prefix = cfg.prefix.trim_matches('/').to_owned();
+        validate_cloud_token(&cfg.prefix, "backup prefix", true)?;
+        let no_redir = build_no_redirect_client(&http);
         let mut st = Self {
-            http,
+            http: no_redir,
             cfg,
             gcs_token: None,
             gdrive_token: None,
@@ -771,6 +938,11 @@ impl RemoteStorage {
                 st.ensure_gdrive_folders().await?;
             }
             CloudProvider::S3 => {
+                validate_cloud_token(&st.cfg.s3_region, "S3 region", false)?;
+                validate_cloud_token(&st.cfg.s3_bucket, "S3 bucket", false)?;
+                if !st.cfg.s3_endpoint.is_empty() {
+                    validate_safe_remote_url(&st.cfg.s3_endpoint, "S3 endpoint")?;
+                }
                 if st.cfg.s3_bucket.is_empty()
                     || st.cfg.s3_access_key_id.is_empty()
                     || st.cfg.s3_secret_access_key.is_empty()
@@ -782,6 +954,7 @@ impl RemoteStorage {
                 if st.cfg.webdav_url.is_empty() {
                     return Err("WebDAV URL is required".to_owned());
                 }
+                validate_safe_remote_url(&st.cfg.webdav_url, "WebDAV URL")?;
             }
         }
         Ok(st)
@@ -970,7 +1143,7 @@ impl RemoteStorage {
                     if !resp.status().is_success() {
                         let st = resp.status();
                         let t = resp.text().await.unwrap_or_default();
-                        return Err(format!("GCS list error {st}: {t}"));
+                        return Err(format!("GCS list error {st}: {}", trunc_err_body(&t)));
                     }
                     let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
                     if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
@@ -1029,7 +1202,7 @@ impl RemoteStorage {
                     let st = resp.status();
                     let xml = resp.text().await.unwrap_or_default();
                     if !st.is_success() {
-                        return Err(format!("S3 list error {st}: {xml}"));
+                        return Err(format!("S3 list error {st}: {}", trunc_err_body(&xml)));
                     }
                     for key in extract_xml_tags(&xml, "Key") {
                         if let Some(hash) = key.rsplit('/').next().and_then(|f| f.strip_suffix(".bin")) {
@@ -1067,13 +1240,16 @@ impl RemoteStorage {
                     .send()
                     .await
                     .map_err(|e| format!("WebDAV PROPFIND failed: {e}"))?;
-                if resp.status().is_success() || resp.status().as_u16() == 207 {
-                    let body = resp.text().await.unwrap_or_default();
-                    for href in extract_xml_tags(&body, "href").into_iter().chain(extract_xml_tags(&body, "D:href")) {
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if st.is_success() || st.as_u16() == 207 {
+                    for href in extract_xml_tags(&body, "href") {
                         if let Some(hash) = href.rsplit('/').next().and_then(|f| f.strip_suffix(".bin")) {
                             out.insert(hash.to_owned());
                         }
                     }
+                } else {
+                    return Err(format!("WebDAV PROPFIND error {st}: {}", trunc_err_body(&body)));
                 }
             }
         }
@@ -1117,7 +1293,7 @@ impl RemoteStorage {
                 if !resp.status().is_success() {
                     let st = resp.status();
                     let t = resp.text().await.unwrap_or_default();
-                    return Err(format!("GCS upload error {st}: {t}"));
+                    return Err(format!("GCS upload error {st}: {}", trunc_err_body(&t)));
                 }
             }
             CloudProvider::Gdrive => {
@@ -1150,7 +1326,7 @@ impl RemoteStorage {
                 if !resp.status().is_success() {
                     let st = resp.status();
                     let t = resp.text().await.unwrap_or_default();
-                    return Err(format!("S3 PUT error {st}: {t}"));
+                    return Err(format!("S3 PUT error {st}: {}", trunc_err_body(&t)));
                 }
             }
             CloudProvider::Webdav => {
@@ -1173,7 +1349,7 @@ impl RemoteStorage {
                 if !resp.status().is_success() {
                     let st = resp.status();
                     let t = resp.text().await.unwrap_or_default();
-                    return Err(format!("WebDAV PUT error {st}: {t}"));
+                    return Err(format!("WebDAV PUT error {st}: {}", trunc_err_body(&t)));
                 }
             }
         }
@@ -1349,31 +1525,42 @@ impl RemoteStorage {
         match self.cfg.provider {
             CloudProvider::Gcs => {
                 let tok = self.gcs_token.as_deref().ok_or("no gcs token")?;
-                let url = format!(
-                    "https://storage.googleapis.com/storage/v1/b/{}/o?prefix={}&fields=items(name)",
-                    percent_encode_component(&self.cfg.gcs_bucket),
-                    percent_encode_component(&pfx),
-                );
-                let resp = self
-                    .http
-                    .get(&url)
-                    .bearer_auth(tok)
-                    .send()
-                    .await
-                    .map_err(|e| format!("GCS list snapshots failed: {e}"))?;
-                if !resp.status().is_success() {
-                    let st = resp.status();
-                    let t = resp.text().await.unwrap_or_default();
-                    return Err(format!("GCS snapshots list error {st}: {t}"));
-                }
-                let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-                if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
-                    for it in items {
-                        if let Some(name) = it.get("name").and_then(|s| s.as_str())
-                            && name.ends_with(".json")
-                        {
-                            keys_and_ids.push((name.to_owned(), None));
+                let mut page_token: Option<String> = None;
+                loop {
+                    let mut url = format!(
+                        "https://storage.googleapis.com/storage/v1/b/{}/o?prefix={}&fields=nextPageToken,items(name)",
+                        percent_encode_component(&self.cfg.gcs_bucket),
+                        percent_encode_component(&pfx),
+                    );
+                    if let Some(pt) = page_token.as_deref() {
+                        url.push_str("&pageToken=");
+                        url.push_str(&percent_encode_component(pt));
+                    }
+                    let resp = self
+                        .http
+                        .get(&url)
+                        .bearer_auth(tok)
+                        .send()
+                        .await
+                        .map_err(|e| format!("GCS list snapshots failed: {e}"))?;
+                    if !resp.status().is_success() {
+                        let st = resp.status();
+                        let t = resp.text().await.unwrap_or_default();
+                        return Err(format!("GCS snapshots list error {st}: {}", trunc_err_body(&t)));
+                    }
+                    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                    if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                        for it in items {
+                            if let Some(name) = it.get("name").and_then(|s| s.as_str())
+                                && name.ends_with(".json")
+                            {
+                                keys_and_ids.push((name.to_owned(), None));
+                            }
                         }
+                    }
+                    match v.get("nextPageToken").and_then(|s| s.as_str()) {
+                        Some(nt) if !nt.is_empty() => page_token = Some(nt.to_owned()),
+                        _ => break,
                     }
                 }
             }
@@ -1387,32 +1574,54 @@ impl RemoteStorage {
                 }
             }
             CloudProvider::S3 => {
-                let query = format!("list-type=2&prefix={}", percent_encode_component(&pfx));
-                let (host, path, full_url) = s3_url_parts(&self.cfg, "", &query)?;
-                let hdrs = sign_s3_v4_headers(
-                    "GET",
-                    &host,
-                    &path,
-                    &query,
-                    b"",
-                    &self.cfg.s3_region,
-                    &self.cfg.s3_access_key_id,
-                    &self.cfg.s3_secret_access_key,
-                    Utc::now(),
-                );
-                let mut req = self.http.get(&full_url);
-                for (k, v) in hdrs {
-                    req = req.header(k, v);
-                }
-                let resp = req.send().await.map_err(|e| format!("S3 list failed: {e}"))?;
-                let st = resp.status();
-                let xml = resp.text().await.unwrap_or_default();
-                if !st.is_success() {
-                    return Err(format!("S3 snapshots list error {st}: {xml}"));
-                }
-                for k in extract_xml_tags(&xml, "Key") {
-                    if k.ends_with(".json") {
-                        keys_and_ids.push((k, None));
+                let mut cont: Option<String> = None;
+                loop {
+                    let query = if let Some(ct) = cont.as_deref() {
+                        format!(
+                            "continuation-token={}&list-type=2&prefix={}",
+                            percent_encode_component(ct),
+                            percent_encode_component(&pfx),
+                        )
+                    } else {
+                        format!("list-type=2&prefix={}", percent_encode_component(&pfx))
+                    };
+                    let (host, path, full_url) = s3_url_parts(&self.cfg, "", &query)?;
+                    let hdrs = sign_s3_v4_headers(
+                        "GET",
+                        &host,
+                        &path,
+                        &query,
+                        b"",
+                        &self.cfg.s3_region,
+                        &self.cfg.s3_access_key_id,
+                        &self.cfg.s3_secret_access_key,
+                        Utc::now(),
+                    );
+                    let mut req = self.http.get(&full_url);
+                    for (k, v) in hdrs {
+                        req = req.header(k, v);
+                    }
+                    let resp = req.send().await.map_err(|e| format!("S3 list failed: {e}"))?;
+                    let st = resp.status();
+                    let xml = resp.text().await.unwrap_or_default();
+                    if !st.is_success() {
+                        return Err(format!("S3 snapshots list error {st}: {}", trunc_err_body(&xml)));
+                    }
+                    for k in extract_xml_tags(&xml, "Key") {
+                        if k.ends_with(".json") {
+                            keys_and_ids.push((k, None));
+                        }
+                    }
+                    let truncated = extract_xml_tags(&xml, "IsTruncated")
+                        .first()
+                        .is_some_and(|s| s == "true");
+                    if truncated {
+                        cont = extract_xml_tags(&xml, "NextContinuationToken").into_iter().next();
+                        if cont.is_none() {
+                            break;
+                        }
+                    } else {
+                        break;
                     }
                 }
             }
@@ -1434,10 +1643,11 @@ impl RemoteStorage {
                     .send()
                     .await
                     .map_err(|e| format!("WebDAV PROPFIND failed: {e}"))?;
-                if resp.status().is_success() || resp.status().as_u16() == 207 {
-                    let body = resp.text().await.unwrap_or_default();
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if st.is_success() || st.as_u16() == 207 {
                     let mut seen = HashSet::new();
-                    for href in extract_xml_tags(&body, "href").into_iter().chain(extract_xml_tags(&body, "D:href")) {
+                    for href in extract_xml_tags(&body, "href") {
                         if let Some(fname) = href.rsplit('/').next()
                             && fname.ends_with(".json")
                             && seen.insert(fname.to_owned())
@@ -1445,17 +1655,18 @@ impl RemoteStorage {
                             keys_and_ids.push((format!("{pfx}{fname}"), None));
                         }
                     }
+                } else {
+                    return Err(format!("WebDAV snapshots PROPFIND error {st}: {}", trunc_err_body(&body)));
                 }
             }
         }
 
         let mut snaps = Vec::new();
         for (rel, gid) in keys_and_ids {
-            if let Ok(raw) = self.get_object(&rel, gid.as_deref()).await
-                && let Ok(m) = serde_json::from_slice::<CloudSnapshotManifest>(&raw)
-            {
-                snaps.push(m);
-            }
+            let raw = self.get_object(&rel, gid.as_deref()).await?;
+            let m = serde_json::from_slice::<CloudSnapshotManifest>(&raw)
+                .map_err(|e| format!("invalid snapshot manifest '{rel}': {e}"))?;
+            snaps.push(m);
         }
         snaps.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
         Ok(snaps)
@@ -1573,6 +1784,16 @@ pub async fn run_incremental_cloud_backup(
         };
     }
 
+    let enc_key_opt = if encrypt {
+        let k = encryption_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "ENCRYPTION_KEY is not set; disable chunk encryption or set ENCRYPTION_KEY".to_owned())?;
+        Some(k.to_owned())
+    } else {
+        None
+    };
+
     let mut existing = storage.list_existing_chunks().await?;
     let pg_dump = resolve_pg_dump_bin(pg_dump_override.as_deref())
         .ok_or_else(|| "pg_dump executable not found".to_owned())?;
@@ -1598,6 +1819,13 @@ pub async fn run_incremental_cloud_backup(
         .stdout
         .take()
         .ok_or_else(|| "failed to capture pg_dump stdout".to_owned())?;
+    let stderr_thread = child.stderr.take().map(|se| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = se.take(64 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
 
     // Stream chunks synchronously through a bounded mpsc(4) so FastCDC stays <= 4 MB RAM
     // while async HTTP uploads overlap cleanly!
@@ -1610,19 +1838,20 @@ pub async fn run_incremental_cloud_backup(
         });
         if let Err(e) = &res {
             let _ = tx.blocking_send(Err(e.clone()));
+            let _ = child.kill();
         }
-        match child.wait() {
-            Ok(status) if !status.success() => {
-                let mut err_buf = String::new();
-                if let Some(mut se) = child.stderr {
-                    let _ = se.read_to_string(&mut err_buf);
-                }
+        let status_res = child.wait();
+        let err_buf = stderr_thread
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        match status_res {
+            Ok(status) if !status.success() && res.is_ok() => {
                 let _ = tx.blocking_send(Err(format!("pg_dump exited {status}: {}", err_buf.trim())));
             }
-            Err(e) => {
+            Err(e) if res.is_ok() => {
                 let _ = tx.blocking_send(Err(format!("pg_dump wait error: {e}")));
             }
-            Ok(_) => {}
+            _ => {}
         }
     });
 
@@ -1631,16 +1860,6 @@ pub async fn run_incremental_cloud_backup(
     let mut uploaded_bytes = 0u64;
     let mut uploaded_chunks = 0usize;
     let mut reused_chunks = 0usize;
-
-    let enc_key_opt = if encrypt {
-        let k = encryption_key
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "ENCRYPTION_KEY is not set; disable chunk encryption or set ENCRYPTION_KEY".to_owned())?;
-        Some(k.to_owned())
-    } else {
-        None
-    };
 
     while let Some(item) = rx.recv().await {
         let (hash, raw_chunk) = item?;

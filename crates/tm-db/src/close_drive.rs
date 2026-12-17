@@ -47,6 +47,15 @@ pub async fn close_drive<'c>(
 ) -> Result<CloseDriveOutcome> {
     let mut tx = connection.begin().await?;
 
+    let locked: Option<(i32,)> =
+        sqlx::query_as("SELECT id FROM public.drives WHERE id = $1 FOR UPDATE")
+            .bind(drive_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if locked.is_none() {
+        return Err(DbError::DriveNotFound(drive_id));
+    }
+
     let aggregate: Option<AggregateRow> = sqlx::query_as(AGGREGATE_SQL)
         .bind(drive_id)
         .fetch_optional(&mut *tx)

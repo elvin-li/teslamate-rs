@@ -8,13 +8,15 @@ services:
     restart: unless-stopped
     environment:
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set ENCRYPTION_KEY in .env}
+      DATABASE_URL: ${DATABASE_URL:-}
       DATABASE_USER: ${DATABASE_USER:-${POSTGRES_USER:-teslamate}}
-      DATABASE_PASS: ${DATABASE_PASS:-${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD or DATABASE_PASS in .env}}
+      DATABASE_PASS: ${DATABASE_PASS:-${POSTGRES_PASSWORD:-}}
       DATABASE_NAME: ${DATABASE_NAME:-${POSTGRES_DB:-teslamate}}
       DATABASE_HOST: ${DATABASE_HOST:-host.docker.internal}
       DATABASE_PORT: ${DATABASE_PORT:-5432}
       DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-3}
       DATABASE_SSL: ${DATABASE_SSL:-false}
+      DATABASE_SSL_CA_CERT_FILE: ${DATABASE_SSL_CA_CERT_FILE:-}
       DISABLE_MQTT: ${DISABLE_MQTT:-false}
       MQTT_HOST: ${MQTT_HOST:-host.docker.internal}
       MQTT_PORT: ${MQTT_PORT:-1883}
@@ -54,6 +56,8 @@ services:
       - "host.docker.internal:host-gateway"
     cap_drop:
       - ALL
+    security_opt:
+      - no-new-privileges:true
     read_only: true
     tmpfs:
       - /tmp

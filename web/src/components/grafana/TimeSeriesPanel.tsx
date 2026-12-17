@@ -7,7 +7,7 @@ import {
 } from '../../lib/grafanaTransforms';
 import { t, translateGrafanaLabel } from '../../lib/i18n';
 import { LazyEChart } from '../LazyEChart';
-import { GrafanaPanelBaseContext, PanelHeader, resolveColLabel, trimTrailingComma } from './utils';
+import { escHtml, GrafanaPanelBaseContext, PanelHeader, resolveColLabel, trimTrailingComma } from './utils';
 
 interface SeriesCandidate {
   name: string;
@@ -397,14 +397,14 @@ export function TimeSeriesPanel({
           formatter: (params: any) => {
             const list = Array.isArray(params) ? params : [params];
             if (!list.length) return '';
-            const head = list[0]?.axisValueLabel || list[0]?.name || '';
+            const head = escHtml(list[0]?.axisValueLabel || list[0]?.name || '');
             const lines = list.map((it: any) => {
               const cand = candidates[it.seriesIndex];
               const rawY = Array.isArray(it.value) ? it.value[1] : it.value;
               const txt = cand
                 ? formatGrafanaValue(rawY, cand.fc.unit, cand.fc.decimals, settings, cand.fc.mappings, lang)
                 : String(rawY ?? '—');
-              return `<div style="display:flex;justify-content:space-between;gap:12px"><span>${it.marker}${it.seriesName}</span><strong>${txt}</strong></div>`;
+              return `<div style="display:flex;justify-content:space-between;gap:12px"><span>${it.marker}${escHtml(it.seriesName)}</span><strong>${escHtml(txt)}</strong></div>`;
             });
             return `<div style="font-weight:600;margin-bottom:4px">${head}</div>${lines.join('')}`;
           },

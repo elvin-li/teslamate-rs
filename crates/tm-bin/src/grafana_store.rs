@@ -21,7 +21,17 @@ use tm_db::grafana_engine::{
     resolve_dashboard_vars, resolve_time_bounds, validate_read_only_sql,
 };
 
+use url::Url;
+
 include!(concat!(env!("OUT_DIR"), "/embedded_dashboards.rs"));
+
+pub fn is_valid_dashboard_uid(uid: &str) -> bool {
+    !uid.is_empty()
+        && uid.len() <= 128
+        && uid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DashboardListItem {
@@ -278,7 +288,9 @@ impl GrafanaStore {
             before.saturating_sub(ncache.len())
         };
         let evicted_resp = self.cache.evict_expired().await;
-        trim_allocator_memory();
+        if evicted_norm + evicted_resp > 0 {
+            trim_allocator_memory();
+        }
         evicted_norm + evicted_resp
     }
 
@@ -413,11 +425,18 @@ impl GrafanaStore {
         let uid = raw
             .get("uid")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
-            .ok_or_else(|| "imported Grafana JSON requires alphanumeric/dash/underscore 'uid'".to_owned())?
+            .filter(|s| is_valid_dashboard_uid(s))
+            .ok_or_else(|| "imported Grafana JSON requires alphanumeric/dash/underscore 'uid' (max 128 chars)".to_owned())?
             .to_owned();
-        // Validate every SQL target is strictly read-only SELECT/WITH
+        // Validate every SQL target and templating query is strictly read-only SELECT/WITH
         let norm = normalize_dashboard(&raw, "custom", "custom")?;
+        for tv in &norm.templating {
+            if let Some(q) = tv.raw_query_sql.as_deref()
+                && !q.trim().is_empty()
+            {
+                validate_read_only_sql(q)?;
+            }
+        }
         for p in &norm.panels {
             for t in &p.targets {
                 validate_read_only_sql(&t.raw_sql)?;
@@ -453,11 +472,24 @@ impl GrafanaStore {
             );
         }
         {
+            let now = Instant::now();
             let mut ncache = self.norm_cache.write().await;
+            ncache.retain(|_, v| now.duration_since(v.last_used) < NORM_TTL);
+            while ncache.len() >= MAX_NORM_ENTRIES {
+                if let Some(oldest_k) = ncache
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+                {
+                    ncache.remove(&oldest_k);
+                } else {
+                    break;
+                }
+            }
             ncache.insert(
                 uid,
                 CachedNorm {
-                    last_used: Instant::now(),
+                    last_used: now,
                     norm: Arc::new(norm),
                 },
             );
@@ -468,6 +500,9 @@ impl GrafanaStore {
     }
 
     pub async fn delete_custom(&self, uid: &str) -> Result<(), String> {
+        if !is_valid_dashboard_uid(uid) {
+            return Err("invalid dashboard uid".to_owned());
+        }
         let dir = self
             .override_dir
             .as_ref()
@@ -496,6 +531,7 @@ impl GrafanaStore {
             http,
             "https://api.github.com/repos/teslamate-org/teslamate/contents/grafana/dashboards",
             dir,
+            0,
         )
         .await?;
         self.reload_overrides().await;
@@ -503,12 +539,38 @@ impl GrafanaStore {
     }
 }
 
+fn is_safe_github_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+}
+
+fn validate_github_url(raw: &str, allow_raw: bool) -> Result<(), String> {
+    let parsed = Url::parse(raw).map_err(|e| format!("invalid GitHub URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("GitHub URL must use https".to_owned());
+    }
+    match parsed.host_str() {
+        Some("api.github.com") => Ok(()),
+        Some("raw.githubusercontent.com") if allow_raw => Ok(()),
+        other => Err(format!("disallowed GitHub host: {:?}", other)),
+    }
+}
+
 fn sync_github_tree<'a>(
     http: &'a Client,
     api_url: &'a str,
     dest_dir: &'a Path,
+    depth: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize, String>> + Send + 'a>> {
     Box::pin(async move {
+        if depth >= 4 {
+            return Err("GitHub dashboard tree exceeds max recursion depth".to_owned());
+        }
+        validate_github_url(api_url, false)?;
         let resp = http
             .get(api_url)
             .header("User-Agent", "teslamate-rs")
@@ -524,24 +586,29 @@ fn sync_github_tree<'a>(
         for item in items {
             let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if kind == "dir" && !name.is_empty() && name != "." && name != ".." {
+            if !is_safe_github_entry_name(name) {
+                continue;
+            }
+            if kind == "dir" {
                 let sub_dir = dest_dir.join(name);
                 fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
                 if let Some(sub_url) = item.get("url").and_then(|v| v.as_str()) {
-                    count += sync_github_tree(http, sub_url, &sub_dir).await?;
+                    count += sync_github_tree(http, sub_url, &sub_dir, depth + 1).await?;
                 }
             } else if kind == "file" && name.ends_with(".json")
                 && let Some(dl_url) = item.get("download_url").and_then(|v| v.as_str())
             {
-                let json_bytes = http
+                validate_github_url(dl_url, true)?;
+                let dl_resp = http
                     .get(dl_url)
                     .header("User-Agent", "teslamate-rs")
                     .send()
                     .await
-                    .map_err(|e| format!("download {name} failed: {e}"))?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("download {name} failed: {e}"))?;
+                if !dl_resp.status().is_success() {
+                    return Err(format!("download {name} failed: HTTP {}", dl_resp.status()));
+                }
+                let json_bytes = dl_resp.bytes().await.map_err(|e| e.to_string())?;
                 if serde_json::from_slice::<Value>(&json_bytes).is_ok() {
                     fs::write(dest_dir.join(name), &json_bytes).map_err(|e| e.to_string())?;
                     count += 1;
@@ -585,13 +652,23 @@ fn load_dir_overrides(root: &Path, cur: &Path, map: &mut HashMap<String, Catalog
     };
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             load_dir_overrides(root, &p, map);
-        } else if p.is_file()
+        } else if ft.is_file()
             && p.extension().is_some_and(|e| e == "json")
             && let Ok(bytes) = fs::read(&p)
             && let Ok(raw) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(uid) = raw.get("uid").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            && let Some(uid) = raw
+                .get("uid")
+                .and_then(|v| v.as_str())
+                .filter(|s| is_valid_dashboard_uid(s))
         {
             let rel = p
                 .strip_prefix(root)

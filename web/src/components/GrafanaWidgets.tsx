@@ -6,6 +6,7 @@ import { addBaseTileLayer } from '../lib/tiles';
 import { Lang, t, translateVehicleState } from '../lib/i18n';
 import { useThemeColors } from '../lib/themeStore';
 import { NavIcon, StatusPill } from './TeslaIcons';
+import { escHtml } from './grafana/utils';
 
 /** Official TeslaMate wordmark SVG from elixir/priv/static/images/logo.svg */
 export function TmLogoSvg({ height = 16 }: { height?: number }) {
@@ -627,7 +628,7 @@ export function OsmMap({
           fillOpacity: 0.85,
           weight: 2,
         })
-          .bindTooltip(pin.label)
+          .bindTooltip(escHtml(pin.label))
           .addTo(lg);
       }
     }

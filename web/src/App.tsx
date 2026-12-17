@@ -174,7 +174,13 @@ function parseHashRoute(): {
   const params = new URLSearchParams(qs || '');
   if (!path || path === '') return { section: 'home' };
   if (path.startsWith('dashboards/')) {
-    const uid = decodeURIComponent(path.slice('dashboards/'.length));
+    const rawUid = path.slice('dashboards/'.length);
+    let uid = rawUid;
+    try {
+      uid = decodeURIComponent(rawUid);
+    } catch {
+      uid = rawUid;
+    }
     return { section: 'dashboards', dashUid: uid || 'kOuP_Fggz' };
   }
   if (path === 'dashboards') return { section: 'dashboards', dashUid: 'kOuP_Fggz' };
@@ -222,6 +228,7 @@ export function App() {
   );
   const [dashList, setDashList] = useState<GrafanaDashboardListItem[]>([]);
   const [boot, setBoot] = useState<BootstrapData | null>(null);
+  const [bootErr, setBootErr] = useState<string | null>(null);
   const [carId, setCarId] = useState<number | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -338,19 +345,24 @@ export function App() {
   }
 
   async function refreshBootstrap() {
-    const [data, list] = await Promise.all([
-      api.bootstrap(),
-      grafanaApi.list().catch(() => []),
-    ]);
-    setBoot(data);
-    setDashList(list);
-    initLiveSummaries(data.summaries);
-    if (data.cars.length > 0) {
-      const preferred =
-        data.cars.find((c) => c.settings.enabled)?.car.id ?? data.cars[0].car.id;
-      setCarId((prev) =>
-        prev != null && data.cars.some((c) => c.car.id === prev) ? prev : preferred
-      );
+    try {
+      const [data, list] = await Promise.all([
+        api.bootstrap(),
+        grafanaApi.list().catch(() => []),
+      ]);
+      setBootErr(null);
+      setBoot(data);
+      setDashList(list);
+      initLiveSummaries(data.summaries);
+      if (data.cars.length > 0) {
+        const preferred =
+          data.cars.find((c) => c.settings.enabled)?.car.id ?? data.cars[0].car.id;
+        setCarId((prev) =>
+          prev != null && data.cars.some((c) => c.car.id === prev) ? prev : preferred
+        );
+      }
+    } catch (e: any) {
+      setBootErr(e?.message || String(e));
     }
   }
 
@@ -440,23 +452,31 @@ export function App() {
   useEffect(() => {
     let closed = false;
     let timer: number | undefined;
+    let ws: WebSocket | null = null;
     function connect() {
+      if (closed) return;
       const wsUrl = new URL('ws/live', document.baseURI);
       wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(wsUrl.toString());
-      ws.onopen = () => setWsConnected(true);
-      ws.onmessage = (ev) => {
+      const cur = new WebSocket(wsUrl.toString());
+      ws = cur;
+      cur.onopen = () => {
+        if (closed || cur !== ws) return;
+        setWsConnected(true);
+      };
+      cur.onmessage = (ev) => {
+        if (closed || cur !== ws) return;
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.car_id && msg.summary) {
-            patchLiveSummary(String(msg.car_id), msg.summary);
+          if (msg && msg.car_id != null) {
+            patchLiveSummary(String(msg.car_id), msg.summary ?? msg);
           }
         } catch {
           // ignore
         }
       };
-      ws.onclose = () => {
+      cur.onclose = () => {
         setWsConnected(false);
+        if (ws === cur) ws = null;
         if (!closed) timer = window.setTimeout(connect, 3000);
       };
     }
@@ -464,6 +484,13 @@ export function App() {
     return () => {
       closed = true;
       if (timer) clearTimeout(timer);
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.close();
+        ws = null;
+      }
     };
   }, []);
 
@@ -518,7 +545,23 @@ export function App() {
     return (
       <section class="section">
         <div class="container has-text-centered is-size-6 has-text-grey">
-          {t(lang, 'common.loading')}
+          {bootErr ? (
+            <div class="notification is-danger is-light is-inline-block" style={{ maxWidth: '480px' }}>
+              <p class="mb-2">{bootErr}</p>
+              <button
+                type="button"
+                class="button is-small is-danger is-outlined"
+                onClick={() => {
+                  setBootErr(null);
+                  refreshBootstrap();
+                }}
+              >
+                {lang === 'zh' ? '重试' : 'Retry'}
+              </button>
+            </div>
+          ) : (
+            t(lang, 'common.loading')
+          )}
         </div>
       </section>
     );

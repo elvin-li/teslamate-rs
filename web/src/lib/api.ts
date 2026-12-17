@@ -477,12 +477,13 @@ export function apiUrl(path: string): string {
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const target = apiUrl(url);
+  const method = (init?.method || 'GET').toUpperCase();
   const opts: RequestInit = {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
   };
   let res = await fetch(target, opts);
-  if (res.status === 502 || res.status === 503 || res.status === 504) {
+  if ((method === 'GET' || method === 'HEAD') && (res.status === 502 || res.status === 503 || res.status === 504)) {
     await new Promise((r) => setTimeout(r, 600));
     res = await fetch(target, opts);
   }

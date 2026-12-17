@@ -18,7 +18,9 @@ FAIL_CNT=0
 cleanup() {
   rm -f "${TMP_CURL_CFG:-}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
   cat <<'EOF'
@@ -113,6 +115,8 @@ ENV_IMPORT_DIR=""
 ENV_SRTM_CACHE_DIR=""
 ENV_TZ=""
 ENV_PORT=""
+ENV_HTTP_BIND_ADDR=""
+ENV_PG_DUMP_BIN=""
 ENV_AUTH_USERNAME=""
 ENV_AUTH_PASSWORD=""
 
@@ -172,6 +176,8 @@ parse_env_file() {
           SRTM_CACHE_DIR) ENV_SRTM_CACHE_DIR="$v" ;;
           TZ) ENV_TZ="$v" ;;
           PORT) ENV_PORT="$v" ;;
+          HTTP_BIND_ADDR|HTTP_BINDING_ADDRESS) ENV_HTTP_BIND_ADDR="$v" ;;
+          PG_DUMP_BIN) ENV_PG_DUMP_BIN="$v" ;;
           AUTH_USERNAME) ENV_AUTH_USERNAME="$v" ;;
           AUTH_PASSWORD) ENV_AUTH_PASSWORD="$v" ;;
         esac
@@ -254,11 +260,17 @@ if [ -n "$ENV_FILE" ] && [ -r "$ENV_FILE" ]; then
     warn "TZ is unset in ${ENV_FILE} (runtime defaults to UTC)"
   fi
 
-  if [ -n "$ENV_AUTH_PASSWORD" ]; then
-    pass "HTTP Basic Auth enabled (user=${ENV_AUTH_USERNAME:-admin})"
-  else
-    info "HTTP Basic Auth disabled (AUTH_PASSWORD empty — recommended to keep behind VPN or set AUTH_PASSWORD before exposing publicly)"
-  fi
+  case "$ENV_AUTH_PASSWORD" in
+    '')
+      info "HTTP Basic Auth disabled (AUTH_PASSWORD empty — recommended to keep behind VPN or set AUTH_PASSWORD before exposing publicly)"
+      ;;
+    replace_with*)
+      fail "AUTH_PASSWORD still uses placeholder value in ${ENV_FILE}"
+      ;;
+    *)
+      pass "HTTP Basic Auth enabled (user=${ENV_AUTH_USERNAME:-admin})"
+      ;;
+  esac
 
   if [ "$ENV_DISABLE_TESLA_API" = "true" ]; then
     info "DISABLE_TESLA_API=true (read-only analytics mode; Tesla API polling/streaming disabled)"
@@ -300,7 +312,15 @@ fi
 # 3. HTTP health & bootstrap probes
 TARGET_PORT="${ENV_PORT:-4000}"
 if [ -z "$URL" ]; then
-  URL="http://127.0.0.1:${TARGET_PORT}"
+  PROBE_HOST="127.0.0.1"
+  if [ -n "$ENV_HTTP_BIND_ADDR" ] && [ "$ENV_HTTP_BIND_ADDR" != "0.0.0.0" ] && [ "$ENV_HTTP_BIND_ADDR" != "::" ] && [ "$ENV_HTTP_BIND_ADDR" != "127.0.0.1" ]; then
+    case "$ENV_HTTP_BIND_ADDR" in
+      \[*\]) PROBE_HOST="$ENV_HTTP_BIND_ADDR" ;;
+      *:*) PROBE_HOST="[${ENV_HTTP_BIND_ADDR}]" ;;
+      *) PROBE_HOST="$ENV_HTTP_BIND_ADDR" ;;
+    esac
+  fi
+  URL="http://${PROBE_HOST}:${TARGET_PORT}"
 fi
 URL="${URL%/}"
 
@@ -315,9 +335,11 @@ http_get_body() {
       esc_user=$(printf '%s' "${ENV_AUTH_USERNAME:-admin}" | sed 's/\\/\\\\/g; s/"/\\"/g')
       esc_pass=$(printf '%s' "$ENV_AUTH_PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
       printf 'user = "%s:%s"\n' "$esc_user" "$esc_pass" > "$TMP_CURL_CFG"
-      curl -sS --max-time 5 -K "$TMP_CURL_CFG" -w '\n__HTTP_CODE__:%{http_code}' "$target_url" 2>/dev/null || return 1
+      rc=0
+      curl -sS --max-time 5 -K "$TMP_CURL_CFG" -w '\n__HTTP_CODE__:%{http_code}' "$target_url" 2>/dev/null || rc=$?
       rm -f "$TMP_CURL_CFG"
       TMP_CURL_CFG=""
+      return "$rc"
     else
       curl -sS --max-time 5 -w '\n__HTTP_CODE__:%{http_code}' "$target_url" 2>/dev/null || return 1
     fi
@@ -435,6 +457,10 @@ find_psql() {
 }
 
 find_pg_dump() {
+  if [ -n "$ENV_PG_DUMP_BIN" ] && [ -x "$ENV_PG_DUMP_BIN" ]; then
+    printf '%s\n' "$ENV_PG_DUMP_BIN"
+    return
+  fi
   if command -v pg_dump >/dev/null 2>&1; then
     command -v pg_dump
     return
@@ -490,6 +516,9 @@ if [ "$NO_DB" -eq 0 ]; then
         fail "PostgreSQL major version ${pg_major} is older than supported minimum 15"
       fi
 
+      if [ "$IN_DOCKER" -eq 1 ] && [ "$pg_major" -ge 18 ]; then
+        warn "PostgreSQL server is v${pg_major}, while the teslamate-rs container bundles pg_dump 17; scheduled/UI pg_dump may fail unless you back up with scripts/backup.sh and matching host pg_dump."
+      fi
       if [ -n "$PG_DUMP_BIN" ]; then
         dump_ver=$("$PG_DUMP_BIN" --version 2>/dev/null | sed -n 's/.* \([0-9][0-9]*\)\..*/\1/p' | head -n 1)
         if [ -n "$dump_ver" ] && [ "$dump_ver" -lt "$pg_major" ]; then

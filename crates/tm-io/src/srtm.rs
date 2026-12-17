@@ -185,12 +185,12 @@ impl SrtmReader {
 
         let tile_file = Self::tile_name(lat, lon);
         let tile_path = dir.join(&tile_file);
-        if tile_path.exists() {
+        if is_valid_tile_file(&tile_path) {
             return Ok(self.lookup(lat, lon));
         }
 
         let _guard = self.download_lock.lock().await;
-        if tile_path.exists() {
+        if is_valid_tile_file(&tile_path) {
             return Ok(self.lookup(lat, lon));
         }
 
@@ -242,18 +242,35 @@ impl SrtmReader {
             return Err(SrtmError::Io(e));
         }
 
-        let tmp_path = dir.join(format!("{tile_file}.tmp"));
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = dir.join(format!("{tile_file}.{}.{seq}.tmp", std::process::id()));
+        struct TempUnlinkGuard {
+            path: PathBuf,
+            armed: bool,
+        }
+        impl Drop for TempUnlinkGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+        let mut tmp_guard = TempUnlinkGuard {
+            path: tmp_path.clone(),
+            armed: true,
+        };
         let result = stream_gunzip_to_file(&mut resp, &tmp_path).await;
         match result {
             Ok(written_len) if written_len == SRTM3_BYTES || written_len == SRTM1_BYTES => {
                 if let Err(e) = std::fs::rename(&tmp_path, &tile_path) {
-                    let _ = std::fs::remove_file(&tmp_path);
                     self.state
                         .lock()
                         .expect("srtm state mutex poisoned")
                         .record_failure();
                     return Err(SrtmError::Io(e));
                 }
+                tmp_guard.armed = false;
                 self.state
                     .lock()
                     .expect("srtm state mutex poisoned")
@@ -261,7 +278,6 @@ impl SrtmReader {
                 Ok(self.lookup(lat, lon))
             }
             Ok(bad_len) => {
-                let _ = std::fs::remove_file(&tmp_path);
                 self.state
                     .lock()
                     .expect("srtm state mutex poisoned")
@@ -269,7 +285,6 @@ impl SrtmReader {
                 Err(SrtmError::InvalidTile(bad_len))
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
                 self.state
                     .lock()
                     .expect("srtm state mutex poisoned")
@@ -280,20 +295,56 @@ impl SrtmReader {
     }
 }
 
+fn is_valid_tile_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|m| m.is_file() && matches!(m.len(), SRTM3_BYTES | SRTM1_BYTES))
+}
+
+struct CappedBufWriter {
+    inner: BufWriter<File>,
+    written: u64,
+    limit: u64,
+}
+
+impl Write for CappedBufWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.written.saturating_add(buf.len() as u64) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed SRTM tile exceeds size limit",
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 async fn stream_gunzip_to_file(
     resp: &mut reqwest::Response,
     tmp_path: &Path,
 ) -> Result<u64, SrtmError> {
     let file = File::create(tmp_path)?;
-    let mut decoder = GzDecoder::new(BufWriter::new(file));
+    let capped = CappedBufWriter {
+        inner: BufWriter::new(file),
+        written: 0,
+        limit: SRTM1_BYTES + 1,
+    };
+    let mut decoder = GzDecoder::new(capped);
 
     while let Some(chunk) = resp.chunk().await? {
         decoder.write_all(&chunk)?;
     }
 
-    let mut writer = decoder.finish()?;
-    writer.flush()?;
-    let len = writer.get_ref().metadata()?.len();
+    let mut capped = decoder.finish()?;
+    capped.flush()?;
+    capped.inner.flush()?;
+    capped.inner.get_ref().sync_all()?;
+    let len = capped.inner.get_ref().metadata()?.len();
     Ok(len)
 }
 

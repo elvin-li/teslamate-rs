@@ -537,7 +537,7 @@ fn sanitize_pg_interval(raw: &str) -> String {
 
 fn split_compact_interval(s: &str) -> Option<(u64, &'static str)> {
     let s = s.trim();
-    if s.len() < 2 {
+    if !s.is_ascii() || s.len() < 2 {
         return None;
     }
     let (digits, suffix) = s.split_at(s.len() - 1);
@@ -684,7 +684,7 @@ pub fn compile_grafana_sql_with_texts(
     let interval_str = auto_interval_for_span(from_ms, to_ms);
     let tz_str = format_tz_offset(tz_mins);
 
-    // Step 1: Substitute variables FIRST so macros like $__timeGroup(date, $interval) expand $interval cleanly
+    // Step 1: Substitute built-in time/interval tokens first
     let mut s = raw_sql.to_owned();
     s = s
         .replace("${__from:date:seconds}", &from_sec)
@@ -700,7 +700,40 @@ pub fn compile_grafana_sql_with_texts(
         .replace("$__from", &from_ms.to_string())
         .replace("$__to", &to_ms.to_string());
 
-    // Substitute user/template vars sorted longest-first so $min_distance matches before $min_dist
+    // Step 2: Expand function-style Grafana macros BEFORE user template vars so user inputs
+    // cannot inject `$__time*` macros (resolve `$interval` argument from `vars` if present).
+    let resolve_macro_interval = |iv_arg: &str| -> String {
+        let trimmed = iv_arg.trim();
+        if trimmed == "$interval" || trimmed == "${interval}" {
+            if let Some(v) = vars.get("interval") {
+                return sanitize_pg_interval(&sanitize_var_value("interval", v, false));
+            }
+            return format!("'{interval_str}'");
+        }
+        sanitize_pg_interval(trimmed)
+    };
+    s = expand_macro(&s, "$__timeFilter", |args| {
+        let col = args.first().copied().unwrap_or("date");
+        format!("({col} >= {from_ts_sql} AND {col} <= {to_ts_sql})")
+    });
+    s = expand_macro(&s, "$__timeGroupAlias", |args| {
+        let col = args.first().copied().unwrap_or("date");
+        let iv = args.get(1).copied().unwrap_or("1h");
+        let pg_iv = resolve_macro_interval(iv);
+        format!("date_bin({pg_iv}::interval, {col}, TIMESTAMP '1970-01-01 00:00:00') AS time")
+    });
+    s = expand_macro(&s, "$__timeGroup", |args| {
+        let col = args.first().copied().unwrap_or("date");
+        let iv = args.get(1).copied().unwrap_or("1h");
+        let pg_iv = resolve_macro_interval(iv);
+        format!("date_bin({pg_iv}::interval, {col}, TIMESTAMP '1970-01-01 00:00:00')")
+    });
+    s = expand_macro(&s, "$__time", |args| {
+        let col = args.first().copied().unwrap_or("date");
+        format!("{col} AS time")
+    });
+
+    // Step 3: Substitute user/template vars sorted longest-first so $min_distance matches before $min_dist
     let mut var_keys: Vec<&String> = vars.keys().collect();
     var_keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
@@ -717,13 +750,15 @@ pub fn compile_grafana_sql_with_texts(
             .map(|t| t.replace('\'', "''").replace('"', ""))
             .unwrap_or_else(|| safe_val.clone());
 
-        // Braced variants
+        // Braced variants: forbid unquoted arbitrary raw SQL for untrusted variables
         let braced_raw = format!("${{{key}:raw}}");
         if s.contains(&braced_raw) {
             if trusted_raw_vars.contains(key) {
                 s = s.replace(&braced_raw, raw_val);
-            } else {
+            } else if is_strict_numeric_var_key(key) {
                 s = s.replace(&braced_raw, &safe_val);
+            } else {
+                s = s.replace(&braced_raw, "");
             }
         }
         s = s
@@ -737,28 +772,6 @@ pub fn compile_grafana_sql_with_texts(
         let needle = format!("${key}");
         s = replace_bare_var(&s, &needle, &bare_val);
     }
-
-    // Step 2: Expand function-style Grafana macros with balanced parentheses
-    s = expand_macro(&s, "$__timeFilter", |args| {
-        let col = args.first().copied().unwrap_or("date");
-        format!("({col} >= {from_ts_sql} AND {col} <= {to_ts_sql})")
-    });
-    s = expand_macro(&s, "$__timeGroupAlias", |args| {
-        let col = args.first().copied().unwrap_or("date");
-        let iv = args.get(1).copied().unwrap_or("1h");
-        let pg_iv = sanitize_pg_interval(iv);
-        format!("date_bin({pg_iv}::interval, {col}, TIMESTAMP '1970-01-01 00:00:00') AS time")
-    });
-    s = expand_macro(&s, "$__timeGroup", |args| {
-        let col = args.first().copied().unwrap_or("date");
-        let iv = args.get(1).copied().unwrap_or("1h");
-        let pg_iv = sanitize_pg_interval(iv);
-        format!("date_bin({pg_iv}::interval, {col}, TIMESTAMP '1970-01-01 00:00:00')")
-    });
-    s = expand_macro(&s, "$__time", |args| {
-        let col = args.first().copied().unwrap_or("date");
-        format!("{col} AS time")
-    });
 
     // Step 3: On multi-week/yearly spans (>= 14 days), coarsen 2m/5s buckets to fit row caps
     // while keeping coordinate track queries at fine sub-minute granularity.
@@ -792,6 +805,52 @@ pub fn compile_grafana_sql_with_texts(
     s.trim().trim_end_matches(';').to_owned()
 }
 
+fn is_strict_numeric_var_key(key: &str) -> bool {
+    matches!(
+        key,
+        "car_id"
+            | "selected_car_id"
+            | "charging_process_id"
+            | "top_n"
+            | "min_duration"
+            | "min_dist"
+            | "min_distance"
+            | "min_speed"
+            | "bucket_width"
+            | "days_moving_average_percentiles"
+            | "geofence"
+            | "min_duration_min"
+            | "include_average_percentiles"
+            | "high_precision"
+            | "intervals_moving_average_percentiles"
+            | "duration"
+    )
+}
+
+fn is_allowed_pg_stat_var(name: &str) -> bool {
+    matches!(
+        name,
+        "pg_stat_statements_info_last_reset"
+            | "pg_stat_statements_count"
+            | "pg_stat_statements_top_20_mean"
+            | "pg_stat_statements_top_20_total"
+    )
+}
+
+fn build_exclude_formatted_string(exclude_raw: &str) -> String {
+    let parts: Vec<String> = exclude_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| quote_sql_literal(&format!("%{p}%")))
+        .collect();
+    if parts.is_empty() {
+        "(ARRAY[''])".to_owned()
+    } else {
+        format!("(ARRAY[{}])", parts.join(", "))
+    }
+}
+
 fn sanitize_var_value(key: &str, raw: &str, is_trusted_raw: bool) -> String {
     if is_trusted_raw {
         return raw.to_owned();
@@ -818,14 +877,21 @@ fn sanitize_var_value(key: &str, raw: &str, is_trusted_raw: bool) -> String {
         }
         "top_n" => t.parse::<i64>().map(|n| n.clamp(1, 500).to_string()).unwrap_or_else(|_| "20".to_owned()),
         "min_duration" | "min_dist" | "min_distance" | "min_speed" | "bucket_width"
-        | "days_moving_average_percentiles" => {
-            t.parse::<f64>().map(|n| n.to_string()).unwrap_or_else(|_| "0".to_owned())
-        }
+        | "days_moving_average_percentiles" => t
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "0".to_owned()),
         "cost" => {
             if t.is_empty() {
                 String::new()
             } else {
-                t.parse::<f64>().map(|n| n.to_string()).unwrap_or_default()
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map(|n| n.to_string())
+                    .unwrap_or_default()
             }
         }
         "length_unit" | "distance_unit" => {
@@ -849,14 +915,18 @@ fn sanitize_var_value(key: &str, raw: &str, is_trusted_raw: bool) -> String {
         "interval" => {
             sanitize_pg_interval(t).trim_matches('\'').to_owned()
         }
-        "geofence" | "period" => {
-            // Restrict to safe identifier/pipe tokens (e.g. "-1" or "1|2|3" or "month")
-            let filtered: String = t
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '|' | ','))
+        "geofence" => {
+            let ids: Vec<String> = t
+                .split(['|', ','])
+                .filter_map(|p| p.trim().parse::<i32>().ok())
+                .map(|n| n.to_string())
                 .collect();
-            if filtered.is_empty() { "-1".to_owned() } else { filtered }
+            if ids.is_empty() { "-1".to_owned() } else { ids.join("|") }
         }
+        "period" => match t {
+            "day" | "week" | "month" | "quarter" | "year" | "total" => t.to_owned(),
+            _ => "month".to_owned(),
+        },
         "min_duration_min"
         | "include_average_percentiles"
         | "high_precision"
@@ -864,22 +934,20 @@ fn sanitize_var_value(key: &str, raw: &str, is_trusted_raw: bool) -> String {
         | "duration" => t.parse::<i64>().map(|n| n.to_string()).unwrap_or_else(|_| "0".to_owned()),
         "action_filter" | "charge_type" => {
             // Grafana multi-select string variables belong inside `IN ($var)` or `ARRAY[$var]` -> `'A','B'`
-            if t.starts_with('\'') {
-                t.to_owned()
-            } else {
-                let joined = t
-                    .split([',', '|'])
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty() && *p != "$__all")
-                    .map(quote_sql_literal)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                if joined.is_empty() {
-                    "''".to_owned()
-                } else {
-                    joined
-                }
-            }
+            let joined = t
+                .split([',', '|'])
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != "$__all")
+                .map(|p| {
+                    let clean = match p.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+                        Some(inner) if !inner.contains('\'') => inner,
+                        _ => p,
+                    };
+                    quote_sql_literal(clean)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            if joined.is_empty() { "''".to_owned() } else { joined }
         }
         _ => t.replace('\'', "''"),
     }
@@ -1008,9 +1076,24 @@ pub async fn resolve_dashboard_vars_full(
         vars.insert("selected_car_id".to_owned(), first_car_id.to_string());
     }
 
-    // Apply request overrides before resolving dependent query vars
+    // Apply request overrides before resolving dependent query vars, blocking hidden
+    // computed (`hide == 2`) overrides other than route/car selection IDs.
+    let hidden_query_vars: HashSet<&str> = dash
+        .templating
+        .iter()
+        .filter(|t| t.kind == "query" && t.hide == 2)
+        .map(|t| t.name.as_str())
+        .collect();
     let mut req_keys: HashSet<String> = HashSet::new();
     for (k, v) in &req.vars {
+        if hidden_query_vars.contains(k.as_str())
+            && !matches!(
+                k.as_str(),
+                "car_id" | "selected_car_id" | "drive_id" | "charging_process_id"
+            )
+        {
+            continue;
+        }
         vars.insert(k.clone(), v.clone());
         req_keys.insert(k.clone());
     }
@@ -1112,11 +1195,14 @@ pub async fn resolve_dashboard_vars_full(
             )
     });
     if has_dynamic_query_vars
-        && let Ok(mut conn) = pool.acquire().await
-        && begin_readonly_tx(&mut conn).await.is_ok()
+        && let Ok(init_tx) = begin_readonly_tx(pool).await
     {
+        let mut tx_opt = Some(init_tx);
         for pass in 0..2 {
             for pv in &mut parsed_items {
+                let Some(ref mut tx) = tx_opt else {
+                    break;
+                };
                 if pv.kind != "query" || pv.q_sql.is_empty() {
                     continue;
                 }
@@ -1133,6 +1219,18 @@ pub async fn resolve_dashboard_vars_full(
                 ) {
                     continue;
                 }
+                if pv.name == "exclude_formatted_string" && dash.source == "builtin" {
+                    let safe_arr = build_exclude_formatted_string(
+                        vars.get("exclude").map(String::as_str).unwrap_or(""),
+                    );
+                    pv.options = vec![GrafanaVariableOption {
+                        value: safe_arr.clone(),
+                        text: safe_arr.clone(),
+                    }];
+                    vars.insert(pv.name.clone(), safe_arr);
+                    trusted_raw.insert(pv.name.clone());
+                    continue;
+                }
                 if pass == 1 && !pv.options.is_empty() {
                     continue;
                 }
@@ -1142,7 +1240,7 @@ pub async fn resolve_dashboard_vars_full(
                 let compiled =
                     compile_grafana_sql(&pv.q_sql, from_ms, to_ms, tz_mins, &vars, &trusted_raw);
                 if validate_read_only_sql(&compiled).is_ok() {
-                    match execute_on_conn(&mut conn, "var", &compiled, QueryExecMode::TableOrShared).await {
+                    match execute_on_conn(tx, "var", &compiled, QueryExecMode::TableOrShared).await {
                         Ok(df) => {
                             let val_col_idx = df
                                 .columns
@@ -1155,17 +1253,22 @@ pub async fn resolve_dashboard_vars_full(
                                 .position(|c| c.name == "__text")
                                 .unwrap_or(val_col_idx);
                             let mut fetched = Vec::new();
-                            for r in 0..df.row_count {
-                                let v_str = json_val_to_plain_str(&df.cols[val_col_idx][r]);
-                                let t_str = json_val_to_plain_str(&df.cols[text_col_idx][r]);
-                                if !v_str.is_empty()
-                                    || pv.name.starts_with("pg_stat_")
-                                    || pv.name == "exclude_formatted_string"
-                                {
-                                    fetched.push(GrafanaVariableOption {
-                                        value: v_str,
-                                        text: t_str,
-                                    });
+                            if !df.cols.is_empty()
+                                && val_col_idx < df.cols.len()
+                                && text_col_idx < df.cols.len()
+                            {
+                                for r in 0..df.row_count {
+                                    let v_str = json_val_to_plain_str(&df.cols[val_col_idx][r]);
+                                    let t_str = json_val_to_plain_str(&df.cols[text_col_idx][r]);
+                                    if !v_str.is_empty()
+                                        || is_allowed_pg_stat_var(&pv.name)
+                                        || pv.name == "exclude_formatted_string"
+                                    {
+                                        fetched.push(GrafanaVariableOption {
+                                            value: v_str,
+                                            text: t_str,
+                                        });
+                                    }
                                 }
                             }
                             if !fetched.is_empty() {
@@ -1176,9 +1279,12 @@ pub async fn resolve_dashboard_vars_full(
                             if pass == 1 && pv.hide == 2 && pv.options.is_empty() {
                                 hidden_var_err = Some(format!("var '${}' query failed: {e}", pv.name));
                             }
-                            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                            if begin_readonly_tx(&mut conn).await.is_err() {
-                                break;
+                            if let Some(prev_tx) = tx_opt.take() {
+                                let _ = prev_tx.rollback().await;
+                            }
+                            match begin_readonly_tx(pool).await {
+                                Ok(new_tx) => tx_opt = Some(new_tx),
+                                Err(_) => break,
                             }
                         }
                     }
@@ -1189,12 +1295,23 @@ pub async fn resolve_dashboard_vars_full(
                     && pv.name != "selected_car_id"
                     && let Some(first) = pv.options.first()
                 {
-                    vars.insert(pv.name.clone(), first.value.clone());
-                    trusted_raw.insert(pv.name.clone());
+                    if is_allowed_pg_stat_var(&pv.name) && dash.source == "builtin" {
+                        if validate_read_only_sql(&first.value).is_ok() {
+                            vars.insert(pv.name.clone(), first.value.clone());
+                            trusted_raw.insert(pv.name.clone());
+                        }
+                    } else {
+                        vars.insert(pv.name.clone(), first.value.clone());
+                    }
                 }
             }
+            if tx_opt.is_none() {
+                break;
+            }
         }
-        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        if let Some(tx) = tx_opt {
+            let _ = tx.rollback().await;
+        }
     }
 
     let mut var_texts: HashMap<String, String> = HashMap::new();
@@ -1332,18 +1449,22 @@ fn compact_cols_half(cols: &mut [Vec<Value>], row_count: &mut usize) {
     *row_count = new_len;
 }
 
-async fn begin_readonly_tx(conn: &mut PgConnection) -> std::result::Result<(), String> {
-    sqlx::query("BEGIN TRANSACTION READ ONLY")
-        .execute(&mut *conn)
+async fn begin_readonly_tx(
+    pool: &PgPool,
+) -> std::result::Result<sqlx::Transaction<'static, sqlx::Postgres>, String> {
+    let mut tx = pool
+        .begin_with("BEGIN TRANSACTION READ ONLY")
         .await
         .map_err(|e| format!("tx begin error: {e}"))?;
-    let _ = sqlx::query("SET LOCAL TimeZone = 'UTC'")
-        .execute(&mut *conn)
-        .await;
-    let _ = sqlx::query("SET LOCAL statement_timeout = '25000ms'")
-        .execute(&mut *conn)
-        .await;
-    Ok(())
+    sqlx::query("SET LOCAL TimeZone = 'UTC'")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("tx timezone error: {e}"))?;
+    sqlx::query("SET LOCAL statement_timeout = '25000ms'")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("tx timeout error: {e}"))?;
+    Ok(tx)
 }
 
 /// Execute a single read-only SQL statement inside `BEGIN TRANSACTION READ ONLY` via bounded streaming.
@@ -1372,10 +1493,9 @@ pub async fn execute_readonly_query_mode(
             error: None,
         });
     }
-    let mut conn = pool.acquire().await.map_err(|e| format!("pool error: {e}"))?;
-    begin_readonly_tx(&mut conn).await?;
-    let res = execute_on_conn(&mut conn, ref_id, sql, mode).await;
-    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+    let mut tx = begin_readonly_tx(pool).await?;
+    let res = execute_on_conn(&mut tx, ref_id, sql, mode).await;
+    let _ = tx.rollback().await;
     res
 }
 
@@ -1919,22 +2039,23 @@ async fn execute_drive_details_all_fast(
         tpms_pressure_rl: Option<f64>,
         tpms_pressure_rr: Option<f64>,
     }
-    let span_secs = ((to_ms - from_ms).abs() / 1000).max(1);
+    let span_ms = from_ms.max(to_ms).saturating_sub(from_ms.min(to_ms));
+    let span_secs = (span_ms / 1000).max(1);
     let step_secs: i64 = (span_secs / 900).max(15);
 
     let need_summary = want(38) || want(14) || want(34) || want(10) || want(20) || want(12) || want(18) || want(37) || want(35) || want(40);
     let need_rest = want(39) || want(6) || want(32);
     let need_pk_geo = want(4) || want(8);
 
-    // Run Summary (1) + REST B-tree probe (2) + Drive PK geo/elev probe (3) concurrently (3 pool conns max)
+    // Run Summary (1) + REST B-tree probe (2) concurrently (max 2 pool conns); run Drive PK geo/elev
+    // lazily afterwards only if Panel 4/8 requested or REST returned empty (max 2 pool conns).
     let p_sum = pool.clone();
     let sum_handle = tokio::spawn(async move {
         if !need_summary {
             return Ok(None);
         }
         let t0 = Instant::now();
-        let mut conn = p_sum.acquire().await.map_err(|e| format!("pool error: {e}"))?;
-        begin_readonly_tx(&mut conn).await?;
+        let mut tx = begin_readonly_tx(&p_sum).await?;
         let range_expr = if pref_range == "rated" {
             "(d.start_rated_range_km - d.end_rated_range_km)"
         } else {
@@ -1947,7 +2068,7 @@ async fn execute_drive_details_all_fast(
              COALESCE(sum({range_expr} * c.efficiency), 0)::float8, \
              COALESCE(sum(d.ascent), 0)::bigint, \
              COALESCE(sum(d.descent), 0)::bigint, \
-             COALESCE(sum(GREATEST(COALESCE(d.end_position_id, 0) - COALESCE(d.start_position_id, 0), 0)), 0)::bigint \
+             COALESCE(sum(GREATEST(COALESCE(d.end_position_id, 0)::bigint - COALESCE(d.start_position_id, 0)::bigint, 0)), 0)::bigint \
              FROM drives d JOIN cars c ON c.id = d.car_id \
              WHERE d.car_id = $1 AND d.end_date IS NOT NULL AND d.start_date >= $2 AND d.start_date <= $3"
         );
@@ -1956,10 +2077,10 @@ async fn execute_drive_details_all_fast(
             .bind(from_dt)
             .bind(to_dt)
             .persistent(false)
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| format!("{e}"));
-        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        let _ = tx.rollback().await;
         row.map(|r| Some((r, t0.elapsed().as_millis() as u64)))
     });
 
@@ -1969,8 +2090,7 @@ async fn execute_drive_details_all_fast(
             return Ok(None);
         }
         let t0 = Instant::now();
-        let mut conn = p_rest.acquire().await.map_err(|e| format!("pool error: {e}"))?;
-        begin_readonly_tx(&mut conn).await?;
+        let mut tx = begin_readonly_tx(&p_rest).await?;
         let q = "WITH buckets AS ( \
                 SELECT gs AS b_start, gs + make_interval(secs => $4::double precision) AS b_end \
                 FROM generate_series($2::timestamp, $3::timestamp, make_interval(secs => $4::double precision)) gs \
@@ -2006,73 +2126,75 @@ async fn execute_drive_details_all_fast(
             .bind(to_dt)
             .bind(step_secs as f64)
             .persistent(false)
-            .fetch_all(&mut *conn)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|e| format!("{e}"));
-        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-        rows.map(|r| Some((r, t0.elapsed().as_millis() as u64)))
-    });
-
-    let p_geo = pool.clone();
-    let geo_handle = tokio::spawn(async move {
-        if !need_pk_geo && !need_rest {
-            return Ok(None);
-        }
-        let t0 = Instant::now();
-        let mut conn = p_geo.acquire().await.map_err(|e| format!("pool error: {e}"))?;
-        begin_readonly_tx(&mut conn).await?;
-        let (min_probes, probe_budget, max_per_drive): (i32, f64, i32) = if span_secs >= 30 * 86400 {
-            (0, 1800.0, 35)
-        } else {
-            (1, 3600.0, 59)
-        };
-        let q = "WITH d_win AS ( \
-                SELECT id, start_position_id, end_position_id, \
-                       GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0) AS dur, \
-                       SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur, \
-                       COUNT(*) OVER () AS total_cnt \
-                FROM drives \
-                WHERE car_id = $1 AND end_date IS NOT NULL \
-                  AND start_position_id IS NOT NULL AND end_position_id IS NOT NULL \
-                  AND start_date >= $2 AND start_date <= $3 \
-            ), pts AS ( \
-                SELECT d.id AS d_id, d.end_position_id, \
-                       CASE WHEN n_max = 0 THEN (d.start_position_id + d.end_position_id) / 2 \
-                            ELSE d.start_position_id + ((d.end_position_id - d.start_position_id)::bigint * gs.i / n_max)::int END AS tid \
-                FROM d_win d \
-                CROSS JOIN LATERAL ( \
-                    SELECT GREATEST(CASE WHEN d.total_cnt > 400 THEN $4 ELSE 1 END, LEAST($5, CEIL($6 * d.dur / NULLIF(d.total_dur, 0))::int)) AS n_max \
-                ) cnt \
-                CROSS JOIN LATERAL generate_series(0, cnt.n_max) AS gs(i) \
-            ) \
-            SELECT DISTINCT ON (p.id) \
-                (extract(epoch FROM (p.date AT TIME ZONE 'UTC')) * 1000)::bigint, \
-                pts.d_id, p.latitude::float8, p.longitude::float8, p.elevation::float8, p.speed::float8, p.power::float8 \
-            FROM pts \
-            CROSS JOIN LATERAL ( \
-                SELECT id, date, latitude, longitude, elevation, speed, power \
-                FROM positions \
-                WHERE id >= pts.tid AND id <= pts.end_position_id AND drive_id = pts.d_id \
-                ORDER BY id ASC LIMIT 1 \
-            ) p ORDER BY p.id ASC";
-        let rows = sqlx::query_as::<_, (i64, i32, f64, f64, Option<f64>, Option<f64>, Option<f64>)>(q)
-            .bind(cid)
-            .bind(from_dt)
-            .bind(to_dt)
-            .bind(min_probes)
-            .bind(max_per_drive)
-            .bind(probe_budget)
-            .persistent(false)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(|e| format!("{e}"));
-        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        let _ = tx.rollback().await;
         rows.map(|r| Some((r, t0.elapsed().as_millis() as u64)))
     });
 
     let sum_res = sum_handle.await.unwrap_or_else(|e| Err(format!("{e}")));
     let rest_res = rest_handle.await.unwrap_or_else(|e| Err(format!("{e}")));
-    let geo_res = geo_handle.await.unwrap_or_else(|e| Err(format!("{e}")));
+    let need_geo_fallback = matches!(&rest_res, Ok(Some((rows, _))) if rows.is_empty());
+
+    let geo_res = if need_pk_geo || need_geo_fallback {
+        let t0 = Instant::now();
+        async {
+            let mut tx = begin_readonly_tx(pool).await?;
+            let (min_probes, probe_budget, max_per_drive): (i32, f64, i32) = if span_secs >= 30 * 86400 {
+                (0, 1800.0, 35)
+            } else {
+                (1, 3600.0, 59)
+            };
+            let q = "WITH d_win AS ( \
+                    SELECT id, start_position_id, end_position_id, \
+                           GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0) AS dur, \
+                           SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur, \
+                           COUNT(*) OVER () AS total_cnt \
+                    FROM drives \
+                    WHERE car_id = $1 AND end_date IS NOT NULL \
+                      AND start_position_id IS NOT NULL AND end_position_id IS NOT NULL \
+                      AND start_date >= $2 AND start_date <= $3 \
+                ), pts AS ( \
+                    SELECT d.id AS d_id, d.end_position_id, \
+                           LEAST(d.end_position_id::bigint, GREATEST(d.start_position_id::bigint, \
+                               CASE WHEN n_max = 0 THEN (d.start_position_id::bigint + d.end_position_id::bigint) / 2 \
+                                    ELSE d.start_position_id::bigint + ((d.end_position_id::bigint - d.start_position_id::bigint) * gs.i / n_max) END \
+                           ))::int AS tid \
+                    FROM d_win d \
+                    CROSS JOIN LATERAL ( \
+                        SELECT GREATEST(CASE WHEN d.total_cnt > 400 THEN $4 ELSE 1 END, LEAST($5, CEIL($6 * d.dur / NULLIF(d.total_dur, 0))::int)) AS n_max \
+                    ) cnt \
+                    CROSS JOIN LATERAL generate_series(0, cnt.n_max) AS gs(i) \
+                ) \
+                SELECT DISTINCT ON (p.id) \
+                    (extract(epoch FROM (p.date AT TIME ZONE 'UTC')) * 1000)::bigint, \
+                    pts.d_id, p.latitude::float8, p.longitude::float8, p.elevation::float8, p.speed::float8, p.power::float8 \
+                FROM pts \
+                CROSS JOIN LATERAL ( \
+                    SELECT id, date, latitude, longitude, elevation, speed, power \
+                    FROM positions \
+                    WHERE id >= pts.tid AND id <= pts.end_position_id AND drive_id = pts.d_id \
+                    ORDER BY id ASC LIMIT 1 \
+                ) p ORDER BY p.id ASC";
+            let rows = sqlx::query_as::<_, (i64, i32, f64, f64, Option<f64>, Option<f64>, Option<f64>)>(q)
+                .bind(cid)
+                .bind(from_dt)
+                .bind(to_dt)
+                .bind(min_probes)
+                .bind(max_per_drive)
+                .bind(probe_budget)
+                .persistent(false)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| format!("{e}"));
+            let _ = tx.rollback().await;
+            rows.map(|r| Some((r, t0.elapsed().as_millis() as u64)))
+        }
+        .await
+    } else {
+        Ok(None)
+    };
 
     let mut out: HashMap<String, PanelQueryResult> = HashMap::new();
     let mut est_pos_span: i64 = 0;
@@ -2165,7 +2287,9 @@ async fn execute_drive_details_all_fast(
                       AND start_date >= $2 AND start_date <= $3 \
                 ), pts AS ( \
                     SELECT d.id AS d_id, d.end_position_id, \
-                           d.start_position_id + FLOOR((d.end_position_id - d.start_position_id)::double precision * (gs.i + 0.5) / GREATEST(1, LEAST(80, CEIL(4200.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::int AS tid, \
+                           LEAST(d.end_position_id::bigint, GREATEST(d.start_position_id::bigint, \
+                               d.start_position_id::bigint + FLOOR((d.end_position_id::bigint - d.start_position_id::bigint)::double precision * (gs.i + 0.5) / GREATEST(1, LEAST(80, CEIL(4200.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::bigint \
+                           ))::int AS tid, \
                            (d.dur / GREATEST(1, LEAST(80, CEIL(4200.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::float8 AS weight_s \
                     FROM d_win d \
                     CROSS JOIN LATERAL generate_series(0, GREATEST(1, LEAST(80, CEIL(4200.0 * d.dur / NULLIF(d.total_dur, 0))::int)) - 1) AS gs(i) \
@@ -2176,17 +2300,16 @@ async fn execute_drive_details_all_fast(
                     ORDER BY id ASC LIMIT 1 \
                 ) p";
             let res = async {
-                let mut conn = p4.acquire().await.map_err(|e| format!("pool error: {e}"))?;
-                begin_readonly_tx(&mut conn).await?;
+                let mut tx = begin_readonly_tx(&p4).await?;
                 let r = sqlx::query_as::<_, (Option<f64>, Option<f64>, f64)>(q)
                     .bind(cid)
                     .bind(from_dt)
                     .bind(to_dt)
                     .persistent(false)
-                    .fetch_all(&mut *conn)
+                    .fetch_all(&mut *tx)
                     .await
                     .map_err(|e| format!("{e}"));
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                let _ = tx.rollback().await;
                 r
             }
             .await;
@@ -2245,18 +2368,17 @@ async fn execute_drive_details_all_fast(
                 );
                 let t0 = Instant::now();
                 let res = async {
-                    let mut conn = p4.acquire().await.map_err(|e| format!("pool error: {e}"))?;
-                    begin_readonly_tx(&mut conn).await?;
+                    let mut tx = begin_readonly_tx(&p4).await?;
                     let r = sqlx::query_as::<_, (i64, f64, String)>(&q35)
                         .bind(cid)
                         .bind(from_dt)
                         .bind(to_dt)
                         .bind(sum_dur_s)
                         .persistent(false)
-                        .fetch_all(&mut *conn)
+                        .fetch_all(&mut *tx)
                         .await
                         .map_err(|e| format!("{e}"));
-                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    let _ = tx.rollback().await;
                     r
                 }
                 .await;
@@ -2279,17 +2401,16 @@ async fn execute_drive_details_all_fast(
                     ) SELECT COALESCE(sum(power * (seconds / 3600.0)) * -1, 0)::float8 FROM data WHERE seconds IS NOT NULL AND seconds > 0 AND seconds < 1.5";
                 let t0 = Instant::now();
                 let res = async {
-                    let mut conn = p4.acquire().await.map_err(|e| format!("pool error: {e}"))?;
-                    begin_readonly_tx(&mut conn).await?;
+                    let mut tx = begin_readonly_tx(&p4).await?;
                     let r = sqlx::query_scalar::<_, f64>(q40)
                         .bind(cid)
                         .bind(from_dt)
                         .bind(to_dt)
                         .persistent(false)
-                        .fetch_one(&mut *conn)
+                        .fetch_one(&mut *tx)
                         .await
                         .map_err(|e| format!("{e}"));
-                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    let _ = tx.rollback().await;
                     r
                 }
                 .await;
@@ -2509,7 +2630,8 @@ fn drive_details_all_sql(panel_id: i64) -> Option<&'static str> {
 }
 
 fn parse_interval_secs(raw: &str, from_ms: i64, to_ms: i64) -> i64 {
-    let s = raw.trim().to_ascii_lowercase();
+    const MAX_INTERVAL_SECS: i64 = 365 * 86_400;
+    let s = raw.trim().trim_matches('\'').to_ascii_lowercase();
     if s.is_empty() || s == "auto" || s == "$__interval" {
         return match auto_interval_for_span(from_ms, to_ms).as_str() {
             "1 minute" => 60,
@@ -2520,17 +2642,43 @@ fn parse_interval_secs(raw: &str, from_ms: i64, to_ms: i64) -> i64 {
             _ => 86400,
         };
     }
-    if let Some(v) = s.strip_suffix('s').and_then(|n| n.trim().parse::<i64>().ok()) {
-        v.max(1)
-    } else if let Some(v) = s.strip_suffix('m').and_then(|n| n.trim().parse::<i64>().ok()) {
-        (v * 60).max(60)
-    } else if let Some(v) = s.strip_suffix('h').and_then(|n| n.trim().parse::<i64>().ok()) {
-        (v * 3600).max(60)
-    } else if let Some(v) = s.strip_suffix('d').and_then(|n| n.trim().parse::<i64>().ok()) {
-        (v * 86400).max(60)
-    } else {
-        21600
+    if let Some((num, unit)) = split_compact_interval(&s) {
+        let n = (num.min(MAX_INTERVAL_SECS as u64)) as i64;
+        let secs = match unit {
+            "seconds" => n.max(1),
+            "minutes" => n.saturating_mul(60).max(60),
+            "hours" => n.saturating_mul(3600).max(60),
+            "days" => n.saturating_mul(86_400).max(60),
+            "weeks" => n.saturating_mul(7 * 86_400).max(60),
+            "months" => n.saturating_mul(30 * 86_400).max(60),
+            "years" => MAX_INTERVAL_SECS,
+            _ => 21_600,
+        };
+        return secs.clamp(1, MAX_INTERVAL_SECS);
     }
+    let mut parts = s.split_whitespace();
+    if let (Some(num_s), Some(unit_s), None) = (parts.next(), parts.next(), parts.next())
+        && let Ok(n) = num_s.parse::<i64>()
+    {
+        let n = n.clamp(1, MAX_INTERVAL_SECS);
+        let mult = match unit_s {
+            "s" | "sec" | "secs" | "second" | "seconds" => Some(1i64),
+            "m" | "min" | "mins" | "minute" | "minutes" => Some(60i64),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600i64),
+            "d" | "day" | "days" => Some(86_400i64),
+            "w" | "wk" | "wks" | "week" | "weeks" => Some(7 * 86_400i64),
+            _ => None,
+        };
+        if let Some(m) = mult {
+            let secs = n.saturating_mul(m);
+            return if m == 1 {
+                secs.clamp(1, MAX_INTERVAL_SECS)
+            } else {
+                secs.clamp(60, MAX_INTERVAL_SECS)
+            };
+        }
+    }
+    21_600
 }
 
 /// Execute all three Projected Range (`riqUfXgRz`) panels via a single-pass bucketed scan
@@ -2637,18 +2785,17 @@ async fn execute_projected_range_fast(
     );
 
     let res = async {
-        let mut conn = pool.acquire().await.map_err(|e| format!("pool error: {e}"))?;
-        begin_readonly_tx(&mut conn).await?;
+        let mut tx = begin_readonly_tx(pool).await?;
         let r = sqlx::query_as::<_, BucketRow>(&sql)
             .bind(cid)
             .bind(from_dt)
             .bind(to_dt)
             .bind(bucket_secs)
             .persistent(false)
-            .fetch_all(&mut *conn)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|e| format!("{e}"));
-        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        let _ = tx.rollback().await;
         r
     }
     .await;
@@ -2948,7 +3095,7 @@ pub async fn query_grafana_dashboard(
         });
     }
 
-    let dash_span_ms = (to_ms - from_ms).abs();
+    let dash_span_ms = from_ms.max(to_ms).saturating_sub(from_ms.min(to_ms));
 
     // Collect every panel referenced as a shared source (whether `-- Dashboard --` or `-- Mixed --` per-target)
     let mut source_panel_ids: HashSet<i64> = HashSet::new();
@@ -2999,22 +3146,18 @@ pub async fn query_grafana_dashboard(
             Some(tf) => parse_panel_time_from(tf, to_ms),
             None => from_ms,
         };
-        let panel_span_ms = (to_ms - panel_from_ms).abs().max(dash_span_ms);
+        let panel_span_ms = to_ms
+            .max(panel_from_ms)
+            .saturating_sub(to_ms.min(panel_from_ms))
+            .max(dash_span_ms);
         handles.push(tokio::spawn(async move {
             let _permit = sem_c.acquire_owned().await.ok();
             let mut frames = Vec::new();
             let mut panel_err: Option<String> = None;
-            let mut conn_opt = match pool_c.acquire().await {
-                Ok(mut c) => {
-                    if let Err(e) = begin_readonly_tx(&mut c).await {
-                        panel_err = Some(e);
-                        None
-                    } else {
-                        Some(c)
-                    }
-                }
+            let mut tx_opt = match begin_readonly_tx(&pool_c).await {
+                Ok(tx) => Some(tx),
                 Err(e) => {
-                    panel_err = Some(format!("pool error: {e}"));
+                    panel_err = Some(e);
                     None
                 }
             };
@@ -3045,8 +3188,8 @@ pub async fn query_grafana_dashboard(
                     &texts_c,
                     &trusted_c,
                 );
-                if let Some(ref mut conn) = conn_opt {
-                    match execute_on_conn(conn, &t.ref_id, &compiled, exec_mode).await {
+                if let Some(ref mut tx) = tx_opt {
+                    match execute_on_conn(tx, &t.ref_id, &compiled, exec_mode).await {
                         Ok(df) => frames.push(df),
                         Err(e) => {
                             panel_err = Some(e.clone());
@@ -3059,10 +3202,14 @@ pub async fn query_grafana_dashboard(
                                 error: Some(e),
                             });
                             if idx + 1 < p.targets.len() {
-                                let _ = sqlx::query("ROLLBACK").execute(&mut **conn).await;
-                                if let Err(be) = begin_readonly_tx(conn).await {
-                                    panel_err = Some(be);
-                                    conn_opt = None;
+                                if let Some(prev_tx) = tx_opt.take() {
+                                    let _ = prev_tx.rollback().await;
+                                }
+                                match begin_readonly_tx(&pool_c).await {
+                                    Ok(new_tx) => tx_opt = Some(new_tx),
+                                    Err(be) => {
+                                        panel_err = Some(be);
+                                    }
                                 }
                             }
                         }
@@ -3079,8 +3226,8 @@ pub async fn query_grafana_dashboard(
                     });
                 }
             }
-            if let Some(mut conn) = conn_opt {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            if let Some(tx) = tx_opt {
+                let _ = tx.rollback().await;
             }
             (
                 p.id,

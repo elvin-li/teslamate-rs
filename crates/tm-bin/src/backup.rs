@@ -37,12 +37,37 @@ pub struct BackupVerifyResult {
     pub message: String,
 }
 
+fn is_executable_file(p: &Path) -> bool {
+    if !p.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub fn resolve_pg_dump_bin(override_bin: Option<&str>) -> Option<PathBuf> {
     if let Some(raw) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(raw);
-        if p.is_file() {
-            return Some(p);
+        let has_sep = raw.bytes().any(|b| std::path::is_separator(b as char));
+        if has_sep {
+            return is_executable_file(&p).then_some(p);
         }
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let cand = dir.join(raw);
+                if is_executable_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        return None;
     }
     let exe_name = if cfg!(windows) { "pg_dump.exe" } else { "pg_dump" };
     if let Ok(path_env) = std::env::var("PATH") {
@@ -174,13 +199,32 @@ pub fn create_backup_blocking(
         .stdout
         .take()
         .ok_or_else(|| "pg_dump stdout unavailable".to_owned())?;
+    let stderr_thread = child.stderr.take().map(|se| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = se.take(64 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
 
     let write_res = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| format!("failed to create backup file: {e}"))?
+        };
+        #[cfg(not(unix))]
         let file = File::create(&tmp_path)
             .map_err(|e| format!("failed to create backup file: {e}"))?;
         let mut gz = GzEncoder::new(file, Compression::default());
         let mut reader = BufReader::with_capacity(64 * 1024, stdout);
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = reader
                 .read(&mut buf)
@@ -199,17 +243,12 @@ pub fn create_backup_blocking(
         Ok(())
     })();
 
-    let output_err = child
-        .stderr
-        .take()
-        .and_then(|mut s| {
-            let mut msg = String::new();
-            s.read_to_string(&mut msg).ok().map(|_| msg)
-        })
-        .unwrap_or_default();
     let status = child
         .wait()
         .map_err(|e| format!("failed waiting on pg_dump: {e}"))?;
+    let output_err = stderr_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
 
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
@@ -378,55 +417,39 @@ pub(crate) fn apply_pg_env(cmd: &mut Command, db: &DbConfig) {
         cmd.env("PGDATABASE", &db.name);
     }
 
+    let has_db_url = db.database_url.as_deref().is_some_and(|s| !s.trim().is_empty());
     match &db.ssl {
         SslConfig::Disable => {
-            cmd.env("PGSSLMODE", "disable");
+            if !has_db_url {
+                cmd.env("PGSSLMODE", "disable");
+            }
         }
         SslConfig::NoVerify => {
             cmd.env("PGSSLMODE", "require");
         }
         SslConfig::VerifyPeer { ca_cert_file } => {
-            cmd.env("PGSSLMODE", "verify-ca");
+            cmd.env("PGSSLMODE", "verify-full");
             cmd.env("PGSSLROOTCERT", ca_cert_file);
         }
     }
 }
 
-fn parse_postgres_url(url: &str) -> Option<(String, Option<u16>, String, String, String)> {
-    let rest = url
-        .strip_prefix("postgres://")
-        .or_else(|| url.strip_prefix("postgresql://"))?;
-    let before_query = rest.split('?').next()?;
-    let (auth_part, host_db) = before_query.rsplit_once('@')?;
-    let (user_raw, pass_raw) = match auth_part.split_once(':') {
-        Some((u, p)) => (u, p),
-        None => (auth_part, ""),
-    };
-    let (host_port, db_raw) = match host_db.split_once('/') {
-        Some((hp, db)) => (hp, db),
-        None => (host_db, ""),
-    };
-    let (host_raw, port) = if let Some(stripped) = host_port.strip_prefix('[') {
-        if let Some((h, tail)) = stripped.split_once(']') {
-            let p = tail.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
-            (h, p)
-        } else {
-            (host_port, None)
-        }
-    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
-        if let Ok(p) = p_str.parse::<u16>() {
-            (h, Some(p))
-        } else {
-            (host_port, None)
-        }
-    } else {
-        (host_port, None)
-    };
+fn parse_postgres_url(url_str: &str) -> Option<(String, Option<u16>, String, String, String)> {
+    let parsed = url::Url::parse(url_str).ok()?;
+    if !matches!(parsed.scheme(), "postgres" | "postgresql") {
+        return None;
+    }
+    let host_raw = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let db_raw = parsed.path().trim_start_matches('/');
     Some((
         pct_decode(host_raw),
-        port,
-        pct_decode(user_raw),
-        pct_decode(pass_raw),
+        parsed.port(),
+        pct_decode(parsed.username()),
+        pct_decode(parsed.password().unwrap_or("")),
         pct_decode(db_raw),
     ))
 }

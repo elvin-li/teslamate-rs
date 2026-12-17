@@ -111,7 +111,7 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
     return () => {
       cancelAnimationFrame(raf);
       ro.disconnect();
-      chart.dispose();
+      chartRef.current?.dispose();
       chartRef.current = null;
     };
   }, []);

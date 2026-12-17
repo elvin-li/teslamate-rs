@@ -13,5 +13,5 @@ teslamate.example.com {
         X-Frame-Options "SAMEORIGIN"
         Referrer-Policy "strict-origin-when-cross-origin"
     }
-    reverse_proxy teslamate-rs:4000
+    reverse_proxy teslamate-rs:{$PORT:4000}
 }

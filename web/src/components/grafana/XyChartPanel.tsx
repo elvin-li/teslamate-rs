@@ -8,6 +8,7 @@ import {
 import { t, translateGrafanaLabel } from '../../lib/i18n';
 import { LazyEChart } from '../LazyEChart';
 import {
+  escHtml,
   GrafanaPanelBaseContext,
   interpolateRdYlGr,
   PanelHeader,
@@ -323,15 +324,15 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           const meta: { label: string; text: string }[] | undefined = p?.data?.meta;
           if (meta && meta.length > 0) {
             return [
-              `<div style="font-weight:600;margin-bottom:4px">${p.seriesName}</div>`,
+              `<div style="font-weight:600;margin-bottom:4px">${escHtml(p.seriesName)}</div>`,
               ...meta.map(
                 (m) =>
-                  `<div style="display:flex;justify-content:space-between;gap:12px"><span>${m.label}</span><strong>${m.text}</strong></div>`
+                  `<div style="display:flex;justify-content:space-between;gap:12px"><span>${escHtml(m.label)}</span><strong>${escHtml(m.text)}</strong></div>`
               ),
             ].join('');
           }
           const val = Array.isArray(p?.value) ? p.value : [];
-          return `${p.seriesName}: (${val[0] ?? '—'}, ${val[1] ?? '—'})`;
+          return `${escHtml(p.seriesName)}: (${escHtml(val[0] ?? '—')}, ${escHtml(val[1] ?? '—')})`;
         },
       },
       legend: {

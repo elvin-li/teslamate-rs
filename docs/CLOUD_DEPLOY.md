@@ -45,7 +45,7 @@ Pick **one** ingress mode below — every public mode automatically sets `HTTP_B
    ```bash
    sudo ufw allow 22/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw allow 443/udp && sudo ufw --force enable
    ```
-3. Run one command on a fresh Ubuntu / Debian / Rocky / Fedora / Alpine VM (`--install-docker` installs Docker Engine + Compose automatically if missing):
+3. Run one command on a fresh Ubuntu / Debian / Rocky / Fedora VM (`--install-docker` installs Docker Engine + Compose automatically if missing; on Alpine Linux install Docker first via `apk add docker docker-cli-compose`):
    ```bash
    curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- \
      --install-docker \
@@ -56,7 +56,7 @@ Pick **one** ingress mode below — every public mode automatically sets `HTTP_B
    ```
 4. Save the printed **Basic Auth password** and `/opt/teslamate-rs/.env` (`ENCRYPTION_KEY`) in your password manager, then open `https://teslamate.example.com/`.
 
-*(Already installed locally earlier and want to bind a domain later? Re-run with `--dir /opt/teslamate-rs --domain teslamate.example.com --upgrade` — your `.env` credentials and database volume stay intact.)*
+*(Already installed locally earlier and want to bind a domain later? Re-run with `--dir /opt/teslamate-rs --domain teslamate.example.com --upgrade` — your `.env` credentials and database volume stay intact. Note: Cloudflare Tunnel options require an `amd64` or `arm64` host for `cloudflare/cloudflared`.)*
 
 ### Option 2: Cloudflare Zero Trust Named Tunnel (Zero Open Ports / Home Server / NAT)
 
@@ -105,7 +105,7 @@ Inspect https://github.com/elvin-li/teslamate-rs and deploy TeslaMate-RS on this
 
 ## 5. Scheduled Hot Backups, Auto-Updates & Home Hosts
 
-- **Scheduled hot backups (`scripts/backup.sh`)**: Never point Dropbox / iCloud / Google Drive directly at a running PostgreSQL data directory (`pgdata`). Instead, use [`scripts/backup.sh`](../scripts/backup.sh) via `cron` or `systemd` (exports a verified `gzip -t` `pg_dump` snapshot and prunes older snapshots automatically; omits `.env` by default so plaintext secrets aren't synced to third-party drives):
+- **Scheduled hot backups (`scripts/backup.sh`)**: `install.sh` automatically places `backup.sh` in `<dir>/scripts/backup.sh`. Never point Dropbox / iCloud / Google Drive directly at a running PostgreSQL data directory (`pgdata`). Instead, use [`scripts/backup.sh`](../scripts/backup.sh) via `cron` or `systemd` (exports a verified `gzip -t` `pg_dump` snapshot and prunes older snapshots automatically; omits `.env` by default so plaintext secrets aren't synced to third-party drives):
   ```cron
   15 3 * * * /opt/teslamate-rs/scripts/backup.sh --dir /opt/teslamate-rs --out /var/backups/teslamate --keep 14 >/var/log/teslamate-backup.log 2>&1
   ```

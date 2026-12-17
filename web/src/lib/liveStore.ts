@@ -51,7 +51,10 @@ export function useLiveCarSummary(carId: number | string | null | undefined): Ve
     key ? summariesState[key] : undefined
   );
   useEffect(() => {
-    if (!key) return;
+    if (!key) {
+      setSummary(undefined);
+      return;
+    }
     const sync = () => {
       const next = summariesState[key];
       setSummary((prev) => (prev === next ? prev : next));

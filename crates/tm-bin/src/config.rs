@@ -5,6 +5,16 @@ use clap::Parser;
 use tm_db::{DbConfig, SslConfig};
 use tm_io::MqttConfig;
 
+fn parse_allow_empty_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
+    Ok(PathBuf::from(s.trim()))
+}
+
+fn clean_opt_path(slot: &mut Option<PathBuf>) {
+    if slot.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+        *slot = None;
+    }
+}
+
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "teslamate-rs",
@@ -31,7 +41,7 @@ pub struct AppConfig {
     #[arg(long, env = "DATABASE_NAME", default_value = "teslamate")]
     pub database_name: String,
 
-    #[arg(long, env = "DATABASE_SOCKET_DIR")]
+    #[arg(long, env = "DATABASE_SOCKET_DIR", value_parser = parse_allow_empty_path)]
     pub database_socket_dir: Option<PathBuf>,
 
     #[arg(long, env = "DATABASE_POOL_SIZE", default_value_t = 3)]
@@ -43,16 +53,16 @@ pub struct AppConfig {
     #[arg(long, env = "DATABASE_SSL", default_value = "false")]
     pub database_ssl: String,
 
-    #[arg(long, env = "DATABASE_SSL_CA_CERT_FILE")]
+    #[arg(long, env = "DATABASE_SSL_CA_CERT_FILE", value_parser = parse_allow_empty_path)]
     pub database_ssl_ca_cert_file: Option<PathBuf>,
 
     #[arg(long, env = "ENCRYPTION_KEY")]
     pub encryption_key: Option<String>,
 
-    #[arg(long, env = "IMPORT_DIR")]
+    #[arg(long, env = "IMPORT_DIR", value_parser = parse_allow_empty_path)]
     pub import_dir: Option<PathBuf>,
 
-    #[arg(long, env = "SRTM_CACHE_DIR")]
+    #[arg(long, env = "SRTM_CACHE_DIR", value_parser = parse_allow_empty_path)]
     pub srtm_cache_dir: Option<PathBuf>,
 
     #[arg(long, env = "DEFAULT_GEOFENCE")]
@@ -110,7 +120,7 @@ pub struct AppConfig {
     #[arg(long, env = "DISABLE_TESLA_API", default_value_t = false)]
     pub disable_tesla_api: bool,
 
-    #[arg(long, env = "BACKUP_DIR")]
+    #[arg(long, env = "BACKUP_DIR", value_parser = parse_allow_empty_path)]
     pub backup_dir: Option<PathBuf>,
 
     #[arg(long, env = "BACKUP_SCHEDULE_HOURS", default_value_t = 0)]
@@ -122,7 +132,7 @@ pub struct AppConfig {
     #[arg(long, env = "PG_DUMP_BIN")]
     pub pg_dump_bin: Option<String>,
 
-    #[arg(long, env = "GRAFANA_DASHBOARDS_DIR")]
+    #[arg(long, env = "GRAFANA_DASHBOARDS_DIR", value_parser = parse_allow_empty_path)]
     pub grafana_dashboards_dir: Option<PathBuf>,
 
     #[arg(long, env = "AUTH_USERNAME", default_value = "admin")]
@@ -133,17 +143,33 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub fn normalized(mut self) -> Self {
+        clean_opt_path(&mut self.database_socket_dir);
+        clean_opt_path(&mut self.database_ssl_ca_cert_file);
+        clean_opt_path(&mut self.import_dir);
+        clean_opt_path(&mut self.srtm_cache_dir);
+        clean_opt_path(&mut self.backup_dir);
+        clean_opt_path(&mut self.grafana_dashboards_dir);
+        if self.auth_username.trim().is_empty() {
+            self.auth_username = "admin".to_owned();
+        }
+        self
+    }
+
     pub fn to_db_config(&self) -> Result<DbConfig, String> {
-        let ssl = match self.database_ssl.as_str() {
+        let ssl_mode = self.database_ssl.trim().to_ascii_lowercase();
+        let ssl = match ssl_mode.as_str() {
+            "" | "false" => SslConfig::Disable,
+            "noverify" => SslConfig::NoVerify,
             "true" => {
                 let ca = self
                     .database_ssl_ca_cert_file
                     .clone()
+                    .filter(|p| !p.as_os_str().is_empty())
                     .ok_or_else(|| "DATABASE_SSL_CA_CERT_FILE must be set when DATABASE_SSL=true".to_owned())?;
                 SslConfig::VerifyPeer { ca_cert_file: ca }
             }
-            "noverify" => SslConfig::NoVerify,
-            _ => SslConfig::Disable,
+            other => return Err(format!("invalid DATABASE_SSL value: '{other}' (expected false, noverify, or true)")),
         };
 
         Ok(DbConfig {
@@ -153,7 +179,10 @@ impl AppConfig {
             host: self.database_host.clone(),
             port: self.database_port,
             name: self.database_name.clone(),
-            socket_dir: self.database_socket_dir.clone(),
+            socket_dir: self
+                .database_socket_dir
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty()),
             pool_size: self.database_pool_size.max(1),
             timeout_ms: self.database_timeout_ms,
             idle_timeout_secs: 60,
@@ -193,12 +222,12 @@ impl AppConfig {
         }
     }
 
-    pub fn http_socket_addr(&self) -> SocketAddr {
-        let ip: IpAddr = self
-            .http_binding_address
+    pub fn http_socket_addr(&self) -> Result<SocketAddr, String> {
+        let raw = self.http_binding_address.trim();
+        let ip: IpAddr = raw
             .parse()
-            .unwrap_or_else(|_| IpAddr::from([0, 0, 0, 0]));
-        SocketAddr::new(ip, self.port)
+            .map_err(|_| format!("invalid HTTP_BINDING_ADDRESS '{raw}'"))?;
+        Ok(SocketAddr::new(ip, self.port))
     }
 }
 
@@ -270,10 +299,34 @@ mod tests {
         let opts = build_connect_options(&db).unwrap();
         assert_eq!(opts.get_host(), "db.local");
         assert_eq!(opts.get_port(), 5433);
-        assert_eq!(cfg.http_socket_addr().to_string(), "127.0.0.1:4000");
+        assert_eq!(cfg.http_socket_addr().unwrap().to_string(), "127.0.0.1:4000");
 
         let bad_ssl = AppConfig::try_parse_from(["teslamate-rs", "--database-ssl", "true"]).unwrap();
         assert!(bad_ssl.to_db_config().is_err());
+
+        let unknown_ssl = AppConfig::try_parse_from(["teslamate-rs", "--database-ssl", "require"]).unwrap();
+        assert!(unknown_ssl.to_db_config().is_err());
+
+        let bad_bind = AppConfig::try_parse_from(["teslamate-rs", "--http-binding-address", "not-an-ip"]).unwrap();
+        assert!(bad_bind.http_socket_addr().is_err());
+
+        let empty_paths = AppConfig::try_parse_from([
+            "teslamate-rs",
+            "--database-ssl-ca-cert-file",
+            "",
+            "--import-dir",
+            "   ",
+            "--backup-dir",
+            "",
+            "--auth-username",
+            " ",
+        ])
+        .unwrap()
+        .normalized();
+        assert!(empty_paths.database_ssl_ca_cert_file.is_none());
+        assert!(empty_paths.import_dir.is_none());
+        assert!(empty_paths.backup_dir.is_none());
+        assert_eq!(empty_paths.auth_username, "admin");
     }
 
     #[test]

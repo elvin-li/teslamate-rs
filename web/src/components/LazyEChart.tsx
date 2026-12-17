@@ -13,10 +13,15 @@ let pendingLoad: Promise<(props: LazyEChartProps) => any> | null = null;
 function loadEChart(): Promise<(props: LazyEChartProps) => any> {
   if (cachedEChart) return Promise.resolve(cachedEChart);
   if (!pendingLoad) {
-    pendingLoad = import('./EChart').then((m) => {
-      cachedEChart = m.EChart;
-      return cachedEChart;
-    });
+    pendingLoad = import('./EChart')
+      .then((m) => {
+        cachedEChart = m.EChart;
+        return cachedEChart;
+      })
+      .catch((err) => {
+        pendingLoad = null;
+        throw err;
+      });
   }
   return pendingLoad;
 }
@@ -27,9 +32,11 @@ export function LazyEChart({ option, height = 240, onHoverTimeMs }: LazyEChartPr
   useEffect(() => {
     if (Comp) return;
     let alive = true;
-    loadEChart().then((loaded) => {
-      if (alive) setComp(() => loaded);
-    });
+    loadEChart()
+      .then((loaded) => {
+        if (alive) setComp(() => loaded);
+      })
+      .catch(() => {});
     return () => {
       alive = false;
     };

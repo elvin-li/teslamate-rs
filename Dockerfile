@@ -26,7 +26,7 @@ COPY dashboards_builtin/ ./dashboards_builtin/
 COPY tests/fixtures/ ./tests/fixtures/
 COPY crates/ ./crates/
 COPY --from=web-builder /app/web/dist ./web/dist
-RUN cargo build --release --bin teslamate-rs
+RUN cargo build --locked --release --bin teslamate-rs
 
 # Stage 3: Ultra-lean minimal runtime (< 20 MB with pg_dump)
 FROM alpine:3.21

@@ -1,4 +1,5 @@
 # Optional overlay: automatic Let's Encrypt HTTPS reverse proxy via Caddy (handles /ws/live WebSockets)
+# Tip: set HTTP_BIND_ADDR=127.0.0.1 in .env so port 4000 is not directly exposed bypassing UFW/Caddy.
 # Usage: docker compose -f docker-compose.yml -f deploy/docker-compose.caddy.yml up -d
 # Or set COMPOSE_FILE=docker-compose.yml:docker-compose.caddy.yml in .env (done automatically by install.sh --domain).
 services:
@@ -6,6 +7,8 @@ services:
     image: caddy:2-alpine
     container_name: teslamate-caddy
     restart: unless-stopped
+    environment:
+      PORT: "${PORT:-4000}"
     ports:
       - "80:80"
       - "443:443"

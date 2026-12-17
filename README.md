@@ -150,8 +150,8 @@ Alongside the **Classic Blue (`default`)** Light theme and **Sea Salt Mist (`oce
 ## Key Features
 
 ### 1. Built-In Web Cockpit & All 25 Official Dashboards
-- **Zero External Grafana Required**: Executes all **25 official TeslaMate Grafana JSON dashboards** (including **Tire Pressure**, `teslamate-tire-pressure`) plus a native **Monthly Report** directly against PostgreSQL inside read-only transactions, and supports importing custom Grafana JSON dashboards under **Settings → Advanced**.
-- **Two Navigation Modes & 3 Density Scales**: Switch between the **Collapsible Sidebar** (all 25 dashboards one click away) and **Classic Top Navbar**, and choose **Compact**, **Comfortable**, or **Large Text** readability.
+- **Zero External Grafana Required**: Executes all **25 official TeslaMate Grafana JSON dashboards** (including **Tire Pressure**, `teslamate-tire-pressure`) plus a native **Monthly Report** directly against PostgreSQL inside read-only transactions, and supports importing custom Grafana dashboards by pasting raw JSON under **Settings → Advanced**.
+- **Two Navigation Modes & 3 Density Scales**: Switch between the **Collapsible Sidebar** (**23** analytical/system dashboards in the sidebar plus **2** internal/report views — **25** official dashboards one click away) and **Classic Top Navbar**, and choose **Compact**, **Comfortable**, or **Large Text** readability.
 - **Interactive Telemetry & Trip Charging Stops**: Live WebSocket (`ws/live`) vehicle card with centered 4-tire TPMS readout, range projection, synced **ECharts 6 + Leaflet Canvas** telemetry scrubber on Drive Details (`Period Aggregate` or `Single Drive`), `⚡` charging-stop pins on the **Trip** map, and inline per-session cost/kWh editing on Charges.
 
 <details>
@@ -243,7 +243,7 @@ curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/
 # Upgrade an existing install in place (preserves .env, overlays, and volumes):
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- --upgrade
 ```
-Also supports `--dir <path>`, `--port <port>`, `--version <tag>` (`0.8.1` or `v0.8.1`), `--tz <zone>`, `--bind <addr>`, `--with-mqtt`, `--external-db` (`--db-host`), `--status`, `--logs`, `--uninstall` (`--purge`), and `--no-start`.
+Also supports `--dir <path>` (default `./teslamate-rs`; pass `--dir .` if running inside a cloned repo), `--port <port>`, `--version <tag>` (`0.8.1` or `v0.8.1`), `--tz <zone>`, `--bind <addr>`, `--with-mqtt`, `--external-db` (`--db-host`), `--email <email>`, `--with-auth`, `--auth-user <user>`, `--auth-password <pass>`, `--no-auth`, `--status`, `--logs`, `--uninstall` (`--purge`), and `--no-start` (note: `cloudflare/cloudflared` tunnel containers require `amd64`/`arm64`).
 
 > Launching a fresh VM on Hetzner, DigitalOcean, Vultr, Lightsail, or Oracle Cloud? See the **[Cloud & VPS Deployment Guide](docs/CLOUD_DEPLOY.md)** and zero-touch [deploy/cloud-init.yaml](deploy/cloud-init.yaml).
 
@@ -255,7 +255,7 @@ Also supports `--dir <path>`, `--port <port>`, `--version <tag>` (`0.8.1` or `v0
 
 See [teslamate-rs/DOCS.md](teslamate-rs/DOCS.md) for every add-on option.
 
-### Option C: Docker Compose (Multi-Arch `amd64` / `arm64`)
+### Option C: Docker Compose (Multi-Arch `amd64` / `arm64` / `armv7`)
 ```bash
 cp .env.example .env
 # Edit ENCRYPTION_KEY, POSTGRES_PASSWORD / DATABASE_PASS, and TZ (defaults to UTC)
@@ -265,10 +265,10 @@ docker compose up -d
 docker compose --profile mqtt up -d
 ```
 - Default [docker-compose.yml](docker-compose.yml) deploys tuned `postgres:17-alpine` (`mem_limit: 192m`, `shared_buffers=32MB`, `jit=off`) + `ghcr.io/elvin-li/teslamate-rs:latest` (`mem_limit: 64m`, `read_only: true`, `./backups`, `./import`, and `./srtm` mounted with built-in `/health/ready` check).
-- Composable cloud overlays under `deploy/`: [Caddy auto-HTTPS](deploy/docker-compose.caddy.yml) ([`Caddyfile.example`](deploy/Caddyfile.example)), [Cloudflare Tunnel](deploy/docker-compose.cf-tunnel.yml), [Cloudflare Quick Tunnel](deploy/docker-compose.quick-tunnel.yml), and [Watchtower app auto-update](deploy/docker-compose.watchtower.yml) (set `HTTP_BIND_ADDR=127.0.0.1` in `.env`).
+- Composable cloud overlays under `deploy/`: [Caddy auto-HTTPS](deploy/docker-compose.caddy.yml) ([`Caddyfile.example`](deploy/Caddyfile.example)), [Cloudflare Tunnel](deploy/docker-compose.cf-tunnel.yml), [Cloudflare Quick Tunnel](deploy/docker-compose.quick-tunnel.yml), and [Watchtower app auto-update](deploy/docker-compose.watchtower.yml) (set `HTTP_BIND_ADDR=127.0.0.1` in `.env`; note `cloudflare/cloudflared` images require `amd64`/`arm64`).
 - Connecting to an existing PostgreSQL server or official TeslaMate DB? Run:
   ```bash
-  docker compose -f deploy/docker-compose.external-db.yml up -d
+  docker compose --env-file .env -f deploy/docker-compose.external-db.yml up -d
   ```
 
 ### Option D: Prebuilt Binaries (`Linux` / `macOS` / `Windows`) & PostgreSQL Setup Script
@@ -277,13 +277,13 @@ Install or upgrade the verified native binary on **Linux (`amd64` / `arm64` / `a
 # Linux (with systemd unit & /etc/teslamate/teslamate.env):
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install-binary.sh | sh -s -- --with-systemd
 
-# macOS (Apple Silicon / Intel):
+# macOS Apple Silicon (/opt/homebrew/bin) — for Intel Macs, use --bin-dir /usr/local/bin:
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install-binary.sh | sh -s -- --bin-dir /opt/homebrew/bin
 ```
 
 | Distribution Channel | Target / Arch | Format | Notes |
 | --- | --- | --- | --- |
-| **GHCR Docker Package** | `linux/amd64`, `linux/arm64` | Multi-arch OCI container | Works on Linux, macOS (Docker Desktop / OrbStack), Windows WSL2; Home Assistant Add-on (`amd64`, `aarch64`) |
+| **GHCR Docker Package** | `linux/amd64`, `linux/arm64`, `linux/arm/v7` | Multi-arch OCI container | Works on Linux, macOS (Docker Desktop / OrbStack), Windows WSL2; `cloudflare/cloudflared` overlay requires `amd64`/`arm64`; HA Add-on (`amd64`, `aarch64`) |
 | **Linux Native (static musl)** | `linux-amd64`, `linux-arm64`, `linux-armv7` | Standalone binary + `.sha256` | Zero libc dependency (VPS, NAS, Raspberry Pi 2/3/4/5/Zero 2 W; `armv7` added in `v0.8.1+`) |
 | **macOS Native** | `darwin-arm64`, `darwin-amd64` | Standalone binary + `.sha256` | Apple Silicon & Intel (`v0.8.1+`; clear quarantine via `xattr -d com.apple.quarantine teslamate-rs-*` if browser-downloaded) |
 | **Windows Native** | `windows-amd64.exe` | Standalone `.exe` + `.sha256` | 64-bit Windows (`v0.8.1+`; connect to native PostgreSQL 15–19 or Docker) |
@@ -323,7 +323,7 @@ Bundled Docker Compose and the Home Assistant Add-on default to **`PostgreSQL 17
 
 | Script | Purpose |
 | --- | --- |
-| [`scripts/install.sh`](scripts/install.sh) | One-line Docker & Cloud VPS installer (`--install-docker`, `--domain`, `--cf-token`, `--quick-tunnel`, `--with-watchtower`, `--upgrade`, `--external-db`, `--with-mqtt`, `--with-auth`, `--status`, `--logs`, `--uninstall`) |
+| [`scripts/install.sh`](scripts/install.sh) | One-line Docker & Cloud VPS installer (`--dir`, `--install-docker`, `--domain`, `--email`, `--cf-token`, `--quick-tunnel`, `--with-watchtower`, `--upgrade`, `--external-db`, `--db-host`, `--with-mqtt`, `--with-auth`, `--auth-user`, `--auth-password`, `--no-auth`, `--no-start`, `--status`, `--logs`, `--uninstall`) |
 | [`scripts/install-binary.sh`](scripts/install-binary.sh) | Downloads verified prebuilt binary for **Linux & macOS** (`amd64`/`arm64`/`armv7`) + optional `systemd` setup & restart |
 | [`scripts/setup-postgres.sh`](scripts/setup-postgres.sh) | Installs PostgreSQL 15–19 + `contrib`, tunes low-RAM hosts (`--no-tune` for shared DBs), creates DB & `.env`, `--revoke-superuser` |
 | [`scripts/backup.sh`](scripts/backup.sh) | Portable hot-backup (`pg_dump` + `gzip -t` verify + `--keep` retention pruning for Docker or native PG) |
@@ -370,8 +370,8 @@ All environment variables are parsed by [`crates/tm-bin/src/config.rs`](crates/t
 | | `DATABASE_SOCKET_DIR` | *unset* | Unix domain socket directory (optional) |
 | | `DATABASE_POOL_SIZE` | `3` | Max pool connections (idle pool still scales down to `0`) |
 | | `DATABASE_TIMEOUT` | `60000` | Query timeout in milliseconds |
-| | `DATABASE_SSL` | `false` | TLS mode (`false`, `true`, or `noverify`) |
-| | `DATABASE_SSL_CA_CERT_FILE` | *unset* | Custom CA certificate path for Postgres TLS |
+| | `DATABASE_SSL` | `false` | TLS mode (`false`, `noverify`, or `true` requiring `DATABASE_SSL_CA_CERT_FILE`) |
+| | `DATABASE_SSL_CA_CERT_FILE` | *unset* | Custom CA certificate path (required when `DATABASE_SSL=true`) |
 | **Crypto & HTTP** | `ENCRYPTION_KEY` | *unset* | Key for `AES.GCM.V1` tokens & encrypted cloud backups (must match official DB when migrating) |
 | | `PORT` | `4000` | HTTP/WebSocket listening port |
 | | `HTTP_BINDING_ADDRESS` | `0.0.0.0` | HTTP server bind address |
@@ -430,9 +430,9 @@ All environment variables are parsed by [`crates/tm-bin/src/config.rs`](crates/t
 
 ```mermaid
 flowchart LR
-  subgraph Cloud["Tesla Cloud & Clients"]
-    Tesla["Tesla Owner API & Streaming WS<br/>Text + Binary JSON · Global / CN Auto-Route"]
-    Browser["Web Browser / HA Ingress<br/>HTTP/2 · /ws/live · ETag 304 · Gzip"]
+  subgraph Cloud["Tesla Cloud and Clients"]
+    Tesla["Tesla Owner API and Streaming WS<br/>Text + Binary JSON · Global / CN Auto-Route"]
+    Browser["Web Browser / HA Ingress<br/>HTTP/1.1 (HTTP/2 via Proxy) · /ws/live · ETag 304 · Gzip"]
   end
 
   subgraph Bin["TeslaMate-RS Single Binary (~7.8-10 MB · 4.1 MB Idle · 2-Worker Tokio)"]
@@ -445,7 +445,7 @@ flowchart LR
     Pool["Scale-to-Zero PG Pool<br/>min=0, max=3, idle=60s (0 Conns Asleep)"]
   end
 
-  subgraph Storage["Storage & External Systems"]
+  subgraph Storage["Storage and External Systems"]
     PG["PostgreSQL 15-19<br/>109 Ecto Migrations + 3 Additive tm_* Tables"]
     Broker["MQTT Broker / Home Assistant"]
     Disk["Local Disk<br/>backups/ · import/ · srtm/ (.hgt)"]
@@ -475,11 +475,11 @@ flowchart TB
   end
 
   subgraph M2["Mode 2: Standalone PG 18 / 19 (Peak Speed)"]
-    A2["teslamate-rs native binary<br/>systemd / launchd (~4.1-11 MB RAM)"] -->|"Local TCP or Unix Domain Socket<br/>Zero container overlay"| D2["Dedicated Host PostgreSQL 18 / 19<br/>PG 19 I/O & storage gains · matching pg_dump 19"]
+    A2["teslamate-rs native binary<br/>systemd / launchd (~4.1-11 MB RAM)"] -->|"Local TCP or Unix Domain Socket<br/>Zero container overlay"| D2["Dedicated Host PostgreSQL 18 / 19<br/>PG 19 I/O and storage gains · matching pg_dump 19"]
   end
 
   subgraph M3["Mode 3: Shared Single PG 19 (Multi-App)"]
-    A3["teslamate-rs<br/>(--no-tune + --revoke-superuser)"] --> D3["Single Shared PostgreSQL 19 Instance<br/>db: teslamate | db: immich | db: app_db"]
+    A3["teslamate-rs<br/>(--no-tune + --revoke-superuser)"] --> D3["Single Shared PostgreSQL 19 Instance<br/>db: teslamate · db: immich · db: app_db"]
     B3["Immich / VectorChord"] --> D3
     C3["Nextcloud / Other Apps"] --> D3
   end

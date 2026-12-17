@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -18,6 +18,7 @@ use futures_util::stream;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use tm_core::CarSettings;
 use tm_crypto_api::oauth::{jwt_expiry_unix, token_region};
 use tm_db::accounts::{
@@ -53,8 +54,8 @@ use crate::backup::{
 };
 use crate::cloud_backup::{
     CloudBackupConfigPatch, CloudBackupProgress, CloudSnapshotManifest, MaskedCloudBackupConfig,
-    RemoteStorage, decode_chunk, load_config as load_cloud_config, run_incremental_cloud_backup,
-    save_config as save_cloud_config,
+    RemoteStorage, decode_chunk, is_valid_chunk_hash, load_config as load_cloud_config,
+    run_incremental_cloud_backup, save_config as save_cloud_config, sha256_hex,
 };
 use crate::grafana_store::DashboardListItem;
 use tm_db::grafana_engine::GrafanaQueryRequest;
@@ -132,6 +133,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/ws/live", get(ws_live))
         .fallback(assets::serve_static)
         .layer(middleware::from_fn(compress_api_json))
+        .layer(middleware::from_fn(same_origin_csrf_guard))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             optional_basic_auth,
@@ -140,14 +142,79 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"teslamate-rs-basic-auth");
+    let tag = ring::hmac::sign(&key, a);
+    ring::hmac::verify(&key, b, tag.as_ref()).is_ok()
+}
+
+fn extract_header_host(raw: &str) -> Option<String> {
+    let first = raw.split(',').next()?.trim();
+    if first.is_empty() {
+        return None;
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    if let Some(after_bracket) = first.strip_prefix('[')
+        && let Some((ipv6, _)) = after_bracket.split_once(']')
+    {
+        return Some(ipv6.to_ascii_lowercase());
     }
-    diff == 0
+    Some(
+        first
+            .split(':')
+            .next()
+            .unwrap_or(first)
+            .trim()
+            .to_ascii_lowercase(),
+    )
+}
+
+async fn same_origin_csrf_guard(req: Request, next: Next) -> Response {
+    let is_state_changing = matches!(
+        req.method(),
+        &Method::POST | &Method::PUT | &Method::PATCH | &Method::DELETE
+    );
+    let is_ws = req.uri().path() == "/ws/live";
+    if is_state_changing || is_ws {
+        if let Some(sfs) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            && sfs.trim().eq_ignore_ascii_case("cross-site")
+        {
+            return (StatusCode::FORBIDDEN, "Cross-site request blocked").into_response();
+        }
+        if let Some(origin_raw) = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
+            let origin_host = url::Url::parse(origin_raw.trim())
+                .ok()
+                .and_then(|u| {
+                    u.host_str().map(|h| {
+                        h.trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .to_ascii_lowercase()
+                    })
+                });
+            let Some(oh) = origin_host else {
+                return (StatusCode::FORBIDDEN, "Invalid Origin header").into_response();
+            };
+            let fwd_host = req
+                .headers()
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .and_then(extract_header_host);
+            let host = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .and_then(extract_header_host);
+            if fwd_host.as_deref() != Some(oh.as_str()) && host.as_deref() != Some(oh.as_str()) {
+                return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 fn unauthorized_response() -> Response {
@@ -190,12 +257,10 @@ async fn optional_basic_auth(
     else {
         return unauthorized_response();
     };
-    let Some(b64) = auth_val
-        .strip_prefix("Basic ")
-        .or_else(|| auth_val.strip_prefix("basic "))
-    else {
+    if auth_val.len() < 6 || !auth_val.as_bytes()[..6].eq_ignore_ascii_case(b"basic ") {
         return unauthorized_response();
-    };
+    }
+    let b64 = &auth_val[6..];
 
     use base64::Engine as _;
     let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
@@ -207,7 +272,14 @@ async fn optional_basic_auth(
     let user = &decoded[..colon];
     let pass = &decoded[colon + 1..];
 
-    if ct_eq(user, state.config.auth_username.as_bytes()) && ct_eq(pass, expected_pass.as_bytes()) {
+    let expected_user = if state.config.auth_username.trim().is_empty() {
+        "admin"
+    } else {
+        state.config.auth_username.as_str()
+    };
+    let user_ok = ct_eq(user, expected_user.as_bytes());
+    let pass_ok = ct_eq(pass, expected_pass.as_bytes());
+    if user_ok & pass_ok {
         next.run(req).await
     } else {
         unauthorized_response()
@@ -244,9 +316,23 @@ async fn compress_api_json(req: Request, next: Next) -> Response {
         return res;
     }
 
+    if let Some(cl) = res
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        && cl > 16 * 1024 * 1024
+    {
+        return res;
+    }
+
     let body = std::mem::replace(res.body_mut(), Body::empty());
     let Ok(raw) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
-        return res;
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "response body exceeded compression limit",
+        )
+            .into_response();
     };
     if raw.len() < 1024 {
         *res.body_mut() = Body::from(raw);
@@ -298,14 +384,17 @@ async fn health_ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             StatusCode::OK,
             Json(serde_json::json!({ "status": "ready", "db": "ok" })),
         ),
-        Ok(Err(e)) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "status": "degraded",
-                "db": "error",
-                "error": e.to_string(),
-            })),
-        ),
+        Ok(Err(e)) => {
+            warn!(error = %e, "readiness database probe failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "degraded",
+                    "db": "error",
+                    "error": "database unavailable",
+                })),
+            )
+        }
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
@@ -645,7 +734,7 @@ async fn drives_export_csv(
     use std::fmt::Write as _;
 
     let rows = fetch_drives_rows(&state, q).await?;
-    let mut out = String::with_capacity(rows.len() * 140 + 256);
+    let mut out = String::with_capacity(rows.len().saturating_mul(140).saturating_add(256));
     out.push('\u{FEFF}');
     out.push_str(
         "drive_id,start_date,duration_min,distance,speed_avg,speed_max,power_max,\
@@ -690,7 +779,7 @@ async fn charges_export_csv(
         .await
         .map_err(db_err)?;
 
-    let mut out = String::with_capacity(rows.len() * 120 + 256);
+    let mut out = String::with_capacity(rows.len().saturating_mul(120).saturating_add(256));
     out.push('\u{FEFF}');
     out.push_str(
         "charge_id,start_date,end_date,duration_min,charger_type,\
@@ -1114,7 +1203,11 @@ async fn import_run(
         return Ok(Json(build_import_status(&state).await));
     }
 
-    let tz_offset_secs = body.and_then(|b| b.tz_offset).unwrap_or(0) * 60;
+    let tz_offset_secs = body
+        .and_then(|b| b.tz_offset)
+        .unwrap_or(0)
+        .clamp(-840, 840)
+        .saturating_mul(60);
     let st = Arc::clone(&state);
     tokio::spawn(async move {
         let res = execute_csv_import(&st, &dir, tz_offset_secs).await;
@@ -1172,7 +1265,8 @@ async fn execute_csv_import(
             continue;
         }
         let f = File::open(&file_info.path).map_err(|e| e.to_string())?;
-        let (rows, rejected) = parse_teslafi_csv_reader(BufReader::new(f), tz_offset_secs);
+        let (rows, rejected) = parse_teslafi_csv_reader(BufReader::new(f), tz_offset_secs)
+            .map_err(|e| e.to_string())?;
         for rej in rejected {
             total_rejected += 1;
             let _ = record_import_rejection(
@@ -1191,7 +1285,7 @@ async fn execute_csv_import(
             if let (Some(lat), Some(lon)) = (row.snapshot.drive.latitude, row.snapshot.drive.longitude)
                 && let (Some(lat_d), Some(lon_d)) = (dec6(lat), dec6(lon))
             {
-                let _ = batcher
+                batcher
                     .enqueue(NewPosition {
                         date: row.timestamp_utc,
                         latitude: lat_d,
@@ -1223,12 +1317,18 @@ async fn execute_csv_import(
                         tpms_pressure_rl: dec1(row.snapshot.tpms_pressure_rl),
                         tpms_pressure_rr: dec1(row.snapshot.tpms_pressure_rr),
                     })
-                    .await;
+                    .await
+                    .map_err(|e| format!("failed to write imported position batch: {e}"))?;
                 total_rows += 1;
             }
         }
-        let _ = batcher.flush().await;
-        let _ = mark_import_file_checkpoint(&state.pool, run.id, &file_info.filename, &fp).await;
+        batcher
+            .flush()
+            .await
+            .map_err(|e| format!("failed to flush imported positions: {e}"))?;
+        mark_import_file_checkpoint(&state.pool, run.id, &file_info.filename, &fp)
+            .await
+            .map_err(|e| format!("failed to record import checkpoint: {e}"))?;
     }
     let _ = finish_import_run(&state.pool, run.id, "completed").await;
     Ok(format!(
@@ -1763,20 +1863,62 @@ async fn accounts_update(
                 StatusCode::BAD_REQUEST,
                 "ENCRYPTION_KEY is not configured".to_owned(),
             ))?;
-            let cur_dec = state.decrypt_account_tokens(id).await;
-            let new_acc = body
+            if body
+                .refresh_token
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "refresh_token cannot be empty".to_owned(),
+                ));
+            }
+            let req_acc = body
                 .access_token
                 .as_deref()
                 .map(str::trim)
-                .map(str::to_owned)
-                .unwrap_or_else(|| cur_dec.as_ref().map(|c| c.access.clone()).unwrap_or_default());
-            let new_ref = body
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let req_ref = body
                 .refresh_token
                 .as_deref()
                 .map(str::trim)
-                .map(str::to_owned)
-                .unwrap_or_else(|| cur_dec.as_ref().map(|c| c.refresh.clone()).unwrap_or_default());
-            let reg = normalize_region_input(body.region.as_deref(), &new_acc, &new_ref);
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let cur_dec = if req_acc.is_none() || req_ref.is_none() {
+                state.decrypt_account_tokens(id).await
+            } else {
+                None
+            };
+            let new_acc = match req_acc {
+                Some(v) => v,
+                None => cur_dec
+                    .as_ref()
+                    .map(|c| c.access.clone())
+                    .filter(|s| !s.is_empty())
+                    .ok_or((
+                        StatusCode::BAD_REQUEST,
+                        "existing access_token unavailable; provide access_token explicitly"
+                            .to_owned(),
+                    ))?,
+            };
+            let new_ref = match req_ref {
+                Some(v) => v,
+                None => cur_dec
+                    .as_ref()
+                    .map(|c| c.refresh.clone())
+                    .filter(|s| !s.is_empty())
+                    .ok_or((
+                        StatusCode::BAD_REQUEST,
+                        "existing refresh_token unavailable; provide refresh_token explicitly"
+                            .to_owned(),
+                    ))?,
+            };
+            let reg = normalize_region_input(
+                body.region.as_deref().or(Some(existing.region.as_str())),
+                &new_acc,
+                &new_ref,
+            );
             let ea = vault.encrypt(&new_acc).map_err(db_err)?;
             let er = vault.encrypt(&new_ref).map_err(db_err)?;
             (Some(ea), Some(er), Some(reg))
@@ -1827,6 +1969,7 @@ async fn accounts_delete(
         return Err((StatusCode::NOT_FOUND, format!("account {id} not found")));
     }
     state.invalidate_account_cache(id).await;
+    state.account_locks.lock().await.remove(&id);
     state.reconcile_vehicles(false).await;
     Ok(Json(build_account_summaries(&state).await))
 }
@@ -1936,6 +2079,12 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                     break;
                 }
             }
+            inbound = socket.recv() => {
+                match inbound {
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
             res = rx.recv() => {
                 match res {
                     Ok(json) => {
@@ -1960,27 +2109,36 @@ fn json_with_etag<T: Serialize>(
     etag: String,
     payload: &T,
 ) -> Response {
+    let etag_hdr = HeaderValue::try_from(etag.as_str()).ok();
     if let Some(inm) = req_headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         && inm.split(',').any(|p| p.trim() == etag)
     {
-        return Response::builder()
+        let mut builder = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, "private, max-age=300")
-            .body(Body::empty())
-            .unwrap();
+            .header(header::CACHE_CONTROL, "private, max-age=300");
+        if let Some(hv) = etag_hdr {
+            builder = builder.header(header::ETAG, hv);
+        }
+        return builder.body(Body::empty()).unwrap_or_else(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        });
     }
 
     match serde_json::to_vec(payload) {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, "private, max-age=300")
-            .body(Body::from(bytes))
-            .unwrap(),
+        Ok(bytes) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "private, max-age=300");
+            if let Some(hv) = etag_hdr {
+                builder = builder.header(header::ETAG, hv);
+            }
+            builder.body(Body::from(bytes)).unwrap_or_else(|e| {
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            })
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -2031,7 +2189,9 @@ async fn grafana_dashboard_query(
     if is_gzip {
         builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
-    Ok(builder.body(Body::from(body)).unwrap())
+    builder
+        .body(Body::from(body))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn grafana_sync_upstream(
@@ -2127,23 +2287,57 @@ async fn cloud_status(State(state): State<Arc<AppState>>) -> Json<CloudBackupPro
 
 async fn cloud_run(State(state): State<Arc<AppState>>) -> ApiRes<CloudBackupProgress> {
     {
-        let cur = state.cloud_progress.read().await;
+        let mut cur = state.cloud_progress.write().await;
         if cur.running {
             return Ok(Json(cur.clone()));
         }
+        *cur = CloudBackupProgress {
+            running: true,
+            phase: "starting".to_owned(),
+            message: Some("Connecting to cloud storage…".to_owned()),
+            ..Default::default()
+        };
     }
-    let dir = cloud_cfg_dir(&state)?;
-    let cfg = load_cloud_config(dir, state.vault.as_ref())
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let db_cfg = state
-        .config
-        .to_db_config()
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let storage = Arc::new(
-        RemoteStorage::connect(state.http.clone(), cfg.clone())
-            .await
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
-    );
+    let dir = match cloud_cfg_dir(&state) {
+        Ok(d) => d,
+        Err(e) => {
+            let mut p = state.cloud_progress.write().await;
+            p.running = false;
+            p.phase = "error".to_owned();
+            p.message = Some(e.1.clone());
+            return Err(e);
+        }
+    };
+    let cfg = match load_cloud_config(dir, state.vault.as_ref()) {
+        Ok(c) => c,
+        Err(e) => {
+            let mut p = state.cloud_progress.write().await;
+            p.running = false;
+            p.phase = "error".to_owned();
+            p.message = Some(e.clone());
+            return Err((StatusCode::BAD_REQUEST, e));
+        }
+    };
+    let db_cfg = match state.config.to_db_config() {
+        Ok(c) => c,
+        Err(e) => {
+            let mut p = state.cloud_progress.write().await;
+            p.running = false;
+            p.phase = "error".to_owned();
+            p.message = Some(e.clone());
+            return Err((StatusCode::BAD_REQUEST, e));
+        }
+    };
+    let storage = match RemoteStorage::connect(state.http.clone(), cfg.clone()).await {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            let mut p = state.cloud_progress.write().await;
+            p.running = false;
+            p.phase = "error".to_owned();
+            p.message = Some(e.clone());
+            return Err((StatusCode::BAD_REQUEST, e));
+        }
+    };
     let schema_ver: Option<(i64,)> =
         sqlx::query_as("SELECT COALESCE(MAX(version), 0) FROM public.schema_migrations")
             .fetch_optional(&state.pool)
@@ -2154,15 +2348,6 @@ async fn cloud_run(State(state): State<Arc<AppState>>) -> ApiRes<CloudBackupProg
     let enc_key = state.config.encryption_key.clone().filter(|s| !s.is_empty());
     let pg_dump = state.config.pg_dump_bin.clone();
     let prog = Arc::clone(&state.cloud_progress);
-    {
-        let mut p = prog.write().await;
-        *p = CloudBackupProgress {
-            running: true,
-            phase: "starting".to_owned(),
-            message: Some("Connecting to cloud storage…".to_owned()),
-            ..Default::default()
-        };
-    }
 
     tokio::spawn(async move {
         if let Err(err) = run_incremental_cloud_backup(
@@ -2239,7 +2424,13 @@ async fn cloud_snapshot_download(
     tokio::spawn(async move {
         let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         for hash in &snap.chunks {
-            let shard = &hash[..2.min(hash.len())];
+            if !is_valid_chunk_hash(hash) {
+                let _ = tx
+                    .send(Err(std::io::Error::other(format!("invalid chunk hash '{hash}'"))))
+                    .await;
+                return;
+            }
+            let shard = &hash[..2];
             let rel = if prefix.is_empty() {
                 format!("chunks/{shard}/{hash}.bin")
             } else {
@@ -2260,6 +2451,15 @@ async fn cloud_snapshot_download(
                     return;
                 }
             };
+            let actual_hash = sha256_hex(&raw);
+            if actual_hash != *hash {
+                let _ = tx
+                    .send(Err(std::io::Error::other(format!(
+                        "chunk integrity check failed for {hash} (got {actual_hash})"
+                    ))))
+                    .await;
+                return;
+            }
             if std::io::Write::write_all(&mut gz_enc, &raw).is_err() {
                 return;
             }
@@ -2299,11 +2499,42 @@ async fn cloud_snapshot_delete(
 }
 
 async fn cloud_prune(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
-    let st = connect_cloud(&state).await?;
-    let (deleted_chunks, kept_chunks) = st
-        .prune_unreferenced_chunks()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    {
+        let mut p = state.cloud_progress.write().await;
+        if p.running {
+            return Err((
+                StatusCode::CONFLICT,
+                "Another cloud backup or prune operation is already running".to_owned(),
+            ));
+        }
+        p.running = true;
+        p.phase = "pruning".to_owned();
+        p.message = Some("Pruning unreferenced cloud chunks…".to_owned());
+    }
+    let res = async {
+        let st = connect_cloud(&state).await?;
+        st.prune_unreferenced_chunks()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e))
+    }
+    .await;
+    {
+        let mut p = state.cloud_progress.write().await;
+        p.running = false;
+        match &res {
+            Ok((deleted, kept)) => {
+                p.phase = "completed".to_owned();
+                p.message = Some(format!(
+                    "Pruned {deleted} unreferenced chunks ({kept} kept)"
+                ));
+            }
+            Err((_, e)) => {
+                p.phase = "error".to_owned();
+                p.message = Some(format!("Cloud prune failed: {e}"));
+            }
+        }
+    }
+    let (deleted_chunks, kept_chunks) = res?;
     Ok(Json(serde_json::json!({
         "deleted_chunks": deleted_chunks,
         "kept_chunks": kept_chunks
@@ -2358,6 +2589,7 @@ mod tests {
             car_cmds: Arc::new(RwLock::new(HashMap::new())),
             account_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             token_cache: Arc::new(RwLock::new(HashMap::new())),
+            failed_accounts: Arc::new(RwLock::new(HashSet::new())),
             car_bindings: Arc::new(RwLock::new(HashMap::new())),
             actor_handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             shutdown_tx,
@@ -2377,8 +2609,8 @@ mod tests {
         let data = tm_db::analytics::ColumnarDriveTelemetry {
             drive_id: 42,
             ts: vec![1_700_000_000_000, 1_700_000_005_000, 1_700_000_010_000],
-            lat: vec![24.480501, f64::NAN, 24.481234],
-            lon: vec![118.183333, 118.184, 200.0],
+            lat: vec![31.230401, f64::NAN, 31.231234],
+            lon: vec![121.473701, 121.474, 200.0],
             elev: vec![Some(18), Some(20), Some(22)],
             speed: vec![Some(64), Some(70), Some(72)],
             power: vec![Some(15), None, Some(10)],
@@ -2390,7 +2622,7 @@ mod tests {
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
         assert!(xml.contains("<gpx version=\"1.1\" creator=\"teslamate-rs\""));
         assert!(xml.contains("<name>Drive #42</name>"));
-        assert!(xml.contains("<trkpt lat=\"24.480501\" lon=\"118.183333\">"));
+        assert!(xml.contains("<trkpt lat=\"31.230401\" lon=\"121.473701\">"));
         assert!(xml.contains("<ele>18</ele>"));
         assert!(xml.contains("<time>2023-11-14T22:13:20Z</time>"));
         assert!(xml.contains("<tm:speed_kmh>64</tm:speed_kmh>"));
@@ -2470,7 +2702,7 @@ mod tests {
     #[test]
     fn csv_escape_handles_commas_quotes_and_newlines() {
         assert_eq!(csv_escape("Home"), "Home");
-        assert_eq!(csv_escape("Xiamen, Fujian"), "\"Xiamen, Fujian\"");
+        assert_eq!(csv_escape("Example City, Country"), "\"Example City, Country\"");
         assert_eq!(csv_escape("He said \"Hi\""), "\"He said \"\"Hi\"\"\"");
         assert_eq!(csv_escape("Line1\nLine2"), "\"Line1\nLine2\"");
     }

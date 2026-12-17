@@ -2,9 +2,9 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS, Transport};
+use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Outgoing, QoS, Transport};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::Serialize;
 use tm_core::VehicleSummary;
@@ -459,7 +459,11 @@ pub fn spawn_mqtt_client(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     status: Arc<MqttStatus>,
 ) -> tokio::task::JoinHandle<()> {
-    let client_id = format!("teslamate-rs-{}", std::process::id());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let client_id = format!("teslamate-rs-{}-{:08x}", std::process::id(), nanos);
     let mut opts = MqttOptions::new(client_id, &cfg.host, cfg.port);
     opts.set_keep_alive(Duration::from_secs(30));
     opts.set_max_packet_size(1024 * 1024, 1024 * 1024);
@@ -485,10 +489,19 @@ pub fn spawn_mqtt_client(
 
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         status.connected.store(false, Ordering::Relaxed);
-                        let _ = client.disconnect().await;
+                        if client.try_disconnect().is_ok() {
+                            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                                while let Ok(ev) = event_loop.poll().await {
+                                    if matches!(ev, Event::Outgoing(Outgoing::Disconnect)) {
+                                        break;
+                                    }
+                                }
+                            })
+                            .await;
+                        }
                         info!("MQTT client disconnected gracefully");
                         break;
                     }
@@ -502,11 +515,15 @@ pub fn spawn_mqtt_client(
                             *status.last_error.write().await = None;
                             dirty.clear();
                             discovery_dirty.clear();
-                            let _ = client.subscribe(&sub_topic, QoS::AtLeastOnce).await;
+                            if let Err(e) = client.try_subscribe(&sub_topic, QoS::AtLeastOnce) {
+                                warn!(topic = %sub_topic, error = %e, "MQTT try_subscribe failed");
+                            }
                             // Clear stale retained `healthy` topics upon connect
                             for &cid in &car_ids {
                                 let t = build_topic(cfg.namespace.as_deref(), cid, "healthy");
-                                let _ = client.publish(t, QoS::AtLeastOnce, true, "").await;
+                                if let Err(e) = client.try_publish(t, QoS::AtLeastOnce, true, "") {
+                                    warn!(car_id = cid, error = %e, "MQTT try_publish clear healthy failed");
+                                }
                             }
                             if cfg.discovery_enabled {
                                 for summary in last_summaries.values() {
@@ -524,21 +541,23 @@ pub fn spawn_mqtt_client(
                                     }
                                 }
                             }
-                            while let Some(msg) = offline_buf.pop_front() {
-                                if client.try_publish(&msg.topic, QoS::AtLeastOnce, msg.retain, msg.payload.as_bytes()).is_err() {
-                                    offline_buf.push_front(msg);
-                                    break;
-                                }
-                                status.mark_published();
-                            }
+                            drain_offline(&client, &mut offline_buf, &status, 32);
                         }
                         Ok(Event::Incoming(Incoming::Publish(pub_msg))) => {
-                            if let Some(cmd) = parse_command_topic(cfg.namespace.as_deref(), &pub_msg.topic, &pub_msg.payload) {
+                            if pub_msg.retain {
+                                debug!(topic = %pub_msg.topic, "ignoring retained MQTT message");
+                            } else if let Some(cmd) = parse_command_topic(cfg.namespace.as_deref(), &pub_msg.topic, &pub_msg.payload) {
                                 debug!(?cmd, "received MQTT command");
-                                let _ = cmd_tx.try_send(cmd);
+                                if let Err(e) = cmd_tx.try_send(cmd) {
+                                    warn!(topic = %pub_msg.topic, error = %e, "failed to forward MQTT command to supervisor");
+                                }
                             }
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            if connected && !offline_buf.is_empty() {
+                                drain_offline(&client, &mut offline_buf, &status, 8);
+                            }
+                        }
                         Err(e) => {
                             if connected {
                                 warn!(error = %e, "MQTT connection error");
@@ -546,11 +565,21 @@ pub fn spawn_mqtt_client(
                             connected = false;
                             status.connected.store(false, Ordering::Relaxed);
                             *status.last_error.write().await = Some(e.to_string());
-                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            tokio::select! {
+                                res = shutdown_rx.changed() => {
+                                    if res.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            }
                         }
                     }
                 }
-                Some(summary) = summary_rx.recv() => {
+                maybe_summary = summary_rx.recv() => {
+                    let Some(summary) = maybe_summary else {
+                        break;
+                    };
                     if cfg.discovery_enabled {
                         if legacy_cleared.insert(summary.car_id) {
                             for topic in legacy_discovery_topics(&cfg, summary.car_id) {
@@ -591,10 +620,36 @@ pub fn spawn_mqtt_client(
                             status.mark_published();
                         }
                     }
+                    if connected && !offline_buf.is_empty() {
+                        drain_offline(&client, &mut offline_buf, &status, 16);
+                    }
                 }
             }
         }
     })
+}
+
+fn drain_offline(
+    client: &AsyncClient,
+    offline_buf: &mut VecDeque<OutgoingMessage>,
+    status: &MqttStatus,
+    max_batch: usize,
+) {
+    let mut sent = 0usize;
+    while sent < max_batch {
+        let Some(msg) = offline_buf.pop_front() else {
+            break;
+        };
+        if client
+            .try_publish(&msg.topic, QoS::AtLeastOnce, msg.retain, msg.payload.as_bytes())
+            .is_err()
+        {
+            offline_buf.push_front(msg);
+            break;
+        }
+        status.mark_published();
+        sent += 1;
+    }
 }
 
 fn publish_or_queue(
@@ -603,19 +658,18 @@ fn publish_or_queue(
     connected: bool,
     msg: OutgoingMessage,
 ) -> bool {
-    if connected {
-        if client
-            .try_publish(&msg.topic, QoS::AtLeastOnce, msg.retain, msg.payload.as_bytes())
-            .is_err()
-        {
-            push_offline(offline_buf, msg);
-            false
-        } else {
-            true
-        }
-    } else {
+    if !connected || !offline_buf.is_empty() {
+        push_offline(offline_buf, msg);
+        return false;
+    }
+    if client
+        .try_publish(&msg.topic, QoS::AtLeastOnce, msg.retain, msg.payload.as_bytes())
+        .is_err()
+    {
         push_offline(offline_buf, msg);
         false
+    } else {
+        true
     }
 }
 

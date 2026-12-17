@@ -85,7 +85,7 @@ LEFT JOIN (
     COALESCE(NULLIF(LEAST(SUM(CASE WHEN p1.elevation_diff > 0 THEN p1.elevation_diff ELSE 0 END), 32768), 32768), 0) AS elevation_gains,
     COALESCE(NULLIF(LEAST(SUM(CASE WHEN p1.elevation_diff < 0 THEN ABS(p1.elevation_diff) ELSE 0 END), 32768), 32768), 0) AS elevation_losses
   FROM (
-    SELECT p.elevation - lag(p.elevation) OVER (ORDER BY p.date ASC, p.id ASC) AS elevation_diff
+    SELECT p.elevation::integer - lag(p.elevation::integer) OVER (ORDER BY p.date ASC, p.id ASC) AS elevation_diff
     FROM scoped_positions p
     WHERE p.elevation IS NOT NULL
   ) AS p1

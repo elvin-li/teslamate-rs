@@ -8,13 +8,29 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PARENT_DIR="$(cd "$REPO_DIR/.." && pwd)"
 PARENT_ENV="$PARENT_DIR/.env"
 
-export PATH="/opt/homebrew/opt/postgresql@19/bin:/opt/homebrew/opt/postgresql@18/bin:/opt/homebrew/opt/postgresql@17/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="/opt/homebrew/opt/postgresql@19/bin:/opt/homebrew/opt/postgresql@18/bin:/opt/homebrew/opt/postgresql@17/bin:/usr/local/opt/postgresql@19/bin:/usr/local/opt/postgresql@18/bin:/usr/local/opt/postgresql@17/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 if [[ -f "$PARENT_ENV" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "$PARENT_ENV"
-  set +a
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
+    if [[ "$line" == export\ * ]]; then
+      line="${line#export }"
+      line="${line#"${line%%[![:space:]]*}"}"
+    fi
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [[ ${#val} -ge 2 && "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+      val="${val:1:${#val}-2}"
+    elif [[ ${#val} -ge 2 && "${val:0:1}" == '"' && "${val: -1}" == '"' ]]; then
+      val="${val:1:${#val}-2}"
+    fi
+    export "${key}=${val}"
+  done < "$PARENT_ENV"
 fi
 
 export DATABASE_USER="${DATABASE_USER:-${POSTGRES_USER:-teslamate}}"

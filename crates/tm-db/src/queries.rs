@@ -655,17 +655,17 @@ struct ChargeAgg {
     outside_temp_avg: Option<Decimal>,
     charge_energy_added: Option<Decimal>,
     duration_min: Option<i32>,
-    fast_charger_type: Option<String>,
+    is_supercharger: Option<bool>,
 }
 
 /// Closes a charging process atomically, computing energy added, phase-corrected
 /// energy used (matching migration `20260808090000`), duration, and geofence cost
 /// unless the vehicle has `free_supercharging` at a Supercharger.
-pub async fn complete_charging_process(
-    pool: &PgPool,
+pub async fn complete_charging_process<'c>(
+    conn: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
     charging_process_id: i32,
 ) -> Result<ChargingProcessRow> {
-    let mut tx = pool.begin().await?;
+    let mut tx = conn.begin().await?;
 
     let cproc: ChargingProcessRow = sqlx::query_as(
         "SELECT id, start_date, end_date, charge_energy_added, charge_energy_used,
@@ -684,7 +684,7 @@ pub async fn complete_charging_process(
 
     let agg: Option<ChargeAgg> = sqlx::query_as(
         "WITH fc AS (
-            SELECT mode() WITHIN GROUP (ORDER BY fast_charger_type) AS fast_charger_type
+            SELECT bool_or(fast_charger_brand = 'Tesla' OR fast_charger_type LIKE 'Tesla%') AS is_supercharger
             FROM public.charges
             WHERE charging_process_id = $1 AND charger_power > 0
          )
@@ -700,8 +700,8 @@ pub async fn complete_charging_process(
             avg(c.outside_temp) OVER w AS outside_temp_avg,
             (COALESCE(NULLIF(last_value(c.charge_energy_added) OVER w, 0), max(c.charge_energy_added) OVER w)
              - first_value(c.charge_energy_added) OVER w) AS charge_energy_added,
-            round(extract(epoch FROM (last_value(c.date) OVER w - first_value(c.date) OVER w)) / 60)::integer AS duration_min,
-            fc.fast_charger_type
+            LEAST(GREATEST(round(extract(epoch FROM (last_value(c.date) OVER w - first_value(c.date) OVER w)) / 60), 0), 32767)::integer AS duration_min,
+            fc.is_supercharger
          FROM public.charges c
          CROSS JOIN fc
          WHERE c.charging_process_id = $1
@@ -760,8 +760,8 @@ pub async fn complete_charging_process(
     let dur_min = agg.as_ref().and_then(|a| a.duration_min);
     let is_supercharger = agg
         .as_ref()
-        .and_then(|a| a.fast_charger_type.as_deref())
-        .is_some_and(|t| t == "Tesla");
+        .and_then(|a| a.is_supercharger)
+        .unwrap_or(false);
 
     let mut cost: Option<Decimal> = cproc.cost;
     if cost.is_none()
@@ -1394,7 +1394,7 @@ pub async fn add_terrain_elevation(
                     COALESCE(NULLIF(LEAST(SUM(CASE WHEN c.elevation_diff > 0 THEN c.elevation_diff ELSE 0 END), 32768), 32768), 0)::smallint AS elevation_gains,
                     COALESCE(NULLIF(LEAST(SUM(CASE WHEN c.elevation_diff < 0 THEN ABS(c.elevation_diff) ELSE 0 END), 32768), 32768), 0)::smallint AS elevation_losses
                 FROM (
-                    SELECT p.elevation - lag(p.elevation) OVER (ORDER BY p.date ASC, p.id ASC) AS elevation_diff
+                    SELECT p.elevation::integer - lag(p.elevation::integer) OVER (ORDER BY p.date ASC, p.id ASC) AS elevation_diff
                     FROM public.positions p
                     WHERE p.drive_id = $1 AND p.elevation IS NOT NULL
                 ) c

@@ -126,6 +126,7 @@ pub async fn refresh_access_token_with_region(
         access_token: parsed.access_token,
         refresh_token: parsed
             .refresh_token
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| refresh_token.to_owned()),
         expires_in: parsed.expires_in,
     })

@@ -3,8 +3,9 @@
 #
 # Before launching your VM:
 #   1. Point DNS A/AAAA record for teslamate.example.com to your VPS IP (or remove --domain/--email and use --cf-token / --quick-tunnel).
-#   2. Replace teslamate.example.com, you@example.com, replace_with_strong_password, and UTC below.
-#   3. On Oracle Cloud (OCI), also allow TCP 80 and 443 in your VCN Security List / NSG.
+#   2. Replace teslamate.example.com, you@example.com, and UTC below.
+#   3. After first boot, read the auto-generated UI password from /var/log/cloud-init-output.log or /opt/teslamate-rs/.env (AUTH_PASSWORD).
+#   4. On Oracle Cloud (OCI), also allow TCP 80 and 443 in your VCN Security List / NSG.
 
 package_update: true
 packages:
@@ -18,4 +19,4 @@ runcmd:
   - ufw allow 443/tcp
   - ufw allow 443/udp
   - ufw --force enable
-  - curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- --install-docker --dir /opt/teslamate-rs --domain teslamate.example.com --email you@example.com --tz UTC --auth-password replace_with_strong_password
+  - curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh -o /tmp/install.sh && sh /tmp/install.sh --install-docker --dir /opt/teslamate-rs --domain teslamate.example.com --email you@example.com --tz UTC && rm -f /tmp/install.sh

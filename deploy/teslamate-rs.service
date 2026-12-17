@@ -12,6 +12,7 @@ ExecStart=/usr/local/bin/teslamate-rs
 Restart=on-failure
 RestartSec=5
 StateDirectory=teslamate
+WorkingDirectory=/var/lib/teslamate
 MemoryMax=64M
 MemoryHigh=32M
 NoNewPrivileges=true

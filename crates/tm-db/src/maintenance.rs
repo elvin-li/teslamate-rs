@@ -9,7 +9,7 @@ use tm_core::units::haversine_meters;
 
 use crate::close_drive::{CloseDriveOutcome, close_drive};
 use crate::error::{DbError, Result};
-use crate::queries::{complete_charging_process, recalculate_efficiency, update_drive_addresses};
+use crate::queries::{complete_charging_process, recalculate_efficiency};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct DbTableStats {
@@ -420,9 +420,10 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
         return Err(DbError::Config("at least 2 distinct drive IDs required".to_owned()));
     }
 
+    type DriveMergeRow = (i32, i16, Option<i32>, Option<i32>, Option<NaiveDateTime>);
     let mut tx = pool.begin().await?;
-    let rows: Vec<(i32, i16, Option<i32>, Option<i32>)> = sqlx::query_as(
-        "SELECT id, car_id, start_address_id, end_address_id
+    let rows: Vec<DriveMergeRow> = sqlx::query_as(
+        "SELECT id, car_id, start_address_id, end_address_id, end_date
          FROM public.drives
          WHERE id = ANY($1)
          ORDER BY start_date ASC, id ASC
@@ -434,6 +435,9 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
 
     if rows.len() != ids.len() {
         return Err(DbError::Config("one or more drives not found".to_owned()));
+    }
+    if rows.iter().any(|r| r.4.is_none()) {
+        return Err(DbError::Config("cannot merge open drive(s)".to_owned()));
     }
     let car_id = rows[0].1;
     if rows.iter().any(|r| r.1 != car_id) {
@@ -462,13 +466,21 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
         .execute(&mut *tx)
         .await?;
 
-    tx.commit().await?;
-
-    let outcome = close_drive(pool, primary_id).await?;
+    let outcome = close_drive(&mut *tx, primary_id).await?;
     let (distance_km, duration_min) = match outcome {
         CloseDriveOutcome::Closed(d) => {
             if first_start_addr.is_some() || last_end_addr.is_some() {
-                update_drive_addresses(pool, primary_id, first_start_addr, last_end_addr).await?;
+                sqlx::query(
+                    "UPDATE public.drives
+                     SET start_address_id = COALESCE($2, start_address_id),
+                         end_address_id = COALESCE($3, end_address_id)
+                     WHERE id = $1",
+                )
+                .bind(primary_id)
+                .bind(first_start_addr)
+                .bind(last_end_addr)
+                .execute(&mut *tx)
+                .await?;
             }
             (d.distance, d.duration_min)
         }
@@ -476,6 +488,8 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
             return Err(DbError::DriveNotFound(primary_id));
         }
     };
+
+    tx.commit().await?;
 
     Ok(MergeDrivesResult {
         kept_drive_id: primary_id,
@@ -496,8 +510,8 @@ pub async fn merge_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<MergeCha
     }
 
     let mut tx = pool.begin().await?;
-    let rows: Vec<(i32, i16, Option<Decimal>)> = sqlx::query_as(
-        "SELECT id, car_id, cost
+    let rows: Vec<(i32, i16, Option<Decimal>, Option<NaiveDateTime>)> = sqlx::query_as(
+        "SELECT id, car_id, cost, end_date
          FROM public.charging_processes
          WHERE id = ANY($1)
          ORDER BY start_date ASC, id ASC
@@ -509,6 +523,9 @@ pub async fn merge_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<MergeCha
 
     if rows.len() != ids.len() {
         return Err(DbError::Config("one or more charging processes not found".to_owned()));
+    }
+    if rows.iter().any(|r| r.3.is_none()) {
+        return Err(DbError::Config("cannot merge open charging process(es)".to_owned()));
     }
     let car_id = rows[0].1;
     if rows.iter().any(|r| r.1 != car_id) {
@@ -580,9 +597,9 @@ pub async fn merge_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<MergeCha
         .execute(&mut *tx)
         .await?;
 
+    let updated = complete_charging_process(&mut *tx, primary_id).await?;
     tx.commit().await?;
 
-    let updated = complete_charging_process(pool, primary_id).await?;
     let _ = recalculate_efficiency(pool, car_id).await;
 
     Ok(MergeChargesResult {
@@ -652,9 +669,25 @@ pub async fn repair_orphan_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<(u
     let mut closed = 0usize;
     let mut deleted = 0usize;
     for id in ids {
-        match close_drive(pool, id).await {
-            Ok(CloseDriveOutcome::Closed(_)) => closed += 1,
-            Ok(CloseDriveOutcome::Deleted) => deleted += 1,
+        let mut tx = pool.begin().await?;
+        let end_date: Option<Option<NaiveDateTime>> = sqlx::query_scalar(
+            "SELECT end_date FROM public.drives WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(None) = end_date else {
+            continue;
+        };
+        match close_drive(&mut *tx, id).await {
+            Ok(CloseDriveOutcome::Closed(_)) => {
+                tx.commit().await?;
+                closed += 1;
+            }
+            Ok(CloseDriveOutcome::Deleted) => {
+                tx.commit().await?;
+                deleted += 1;
+            }
             Err(DbError::DriveNotFound(_)) => {}
             Err(e) => return Err(e),
         }
@@ -670,32 +703,39 @@ pub async fn repair_orphan_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<
     let mut deleted = 0usize;
     let mut touched_cars = HashSet::new();
     for id in ids {
-        let info: Option<(i16, i64)> = sqlx::query_as(
+        let mut tx = pool.begin().await?;
+        let info: Option<(i16, Option<NaiveDateTime>, i64)> = sqlx::query_as(
             "SELECT cp.car_id,
+                    cp.end_date,
                     (SELECT count(*) FROM public.charges c WHERE c.charging_process_id = cp.id)
              FROM public.charging_processes cp
-             WHERE cp.id = $1",
+             WHERE cp.id = $1
+             FOR UPDATE",
         )
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        let Some((car_id, sample_count)) = info else {
+        let Some((car_id, end_date, sample_count)) = info else {
             continue;
         };
+        if end_date.is_some() {
+            continue;
+        }
         if sample_count > 0 {
-            complete_charging_process(pool, id).await?;
+            complete_charging_process(&mut *tx, id).await?;
             touched_cars.insert(car_id);
             completed += 1;
         } else {
             let aff = sqlx::query("DELETE FROM public.charging_processes WHERE id = $1")
                 .bind(id)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?
                 .rows_affected();
             if aff > 0 {
                 deleted += 1;
             }
         }
+        tx.commit().await?;
     }
     for cid in touched_cars {
         let _ = recalculate_efficiency(pool, cid).await;
@@ -717,7 +757,7 @@ pub async fn merge_cars(
 
     let mut tx = pool.begin().await?;
     let cars: Vec<(i16, i64)> = sqlx::query_as(
-        "SELECT id, settings_id FROM public.cars WHERE id = $1 OR id = $2 FOR UPDATE",
+        "SELECT id, settings_id FROM public.cars WHERE id = $1 OR id = $2 ORDER BY id ASC FOR UPDATE",
     )
     .bind(source_car_id)
     .bind(target_car_id)
@@ -755,6 +795,15 @@ pub async fn merge_cars(
         .await?
         .rows_affected();
 
+    sqlx::query(
+        "UPDATE public.states
+         SET end_date = COALESCE(end_date, NOW() AT TIME ZONE 'UTC')
+         WHERE car_id = $1 AND end_date IS NULL",
+    )
+    .bind(source_car_id)
+    .execute(&mut *tx)
+    .await?;
+
     let moved_states = sqlx::query("UPDATE public.states SET car_id = $2 WHERE car_id = $1")
         .bind(source_car_id)
         .bind(target_car_id)
@@ -774,14 +823,14 @@ pub async fn merge_cars(
             .bind(source_car_id)
             .execute(&mut *tx)
             .await?;
-        let _ = sqlx::query(
+        sqlx::query(
             "DELETE FROM public.car_settings cs
              WHERE cs.id = $1
                AND NOT EXISTS (SELECT 1 FROM public.cars c WHERE c.settings_id = cs.id)",
         )
         .bind(src_settings_id)
         .execute(&mut *tx)
-        .await;
+        .await?;
         true
     } else {
         false

@@ -48,7 +48,7 @@ configuration:
     description: Set to 0 to disable scheduled backups.
   backup_retention_count:
     name: Auto Backup Retention Count
-    description: Number of scheduled backups to keep (manual backups are never pruned).
+    description: Maximum number of managed teslamate-backup-*.sql.gz snapshots to keep (0 keeps all; custom-named files are never pruned).
   disable_terrain:
     name: Disable SRTM Elevation Backfill
   tz:

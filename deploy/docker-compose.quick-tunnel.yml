@@ -1,4 +1,5 @@
 # Optional overlay: Cloudflare Quick Tunnel (temporary https://*.trycloudflare.com URL without owning a domain)
+# Note: cloudflare/cloudflared Docker images support amd64 and arm64 only (not 32-bit linux/arm/v7).
 # Note: URL changes on every container restart; always set AUTH_PASSWORD in .env when using Quick Tunnel.
 # Usage: docker compose -f docker-compose.yml -f deploy/docker-compose.quick-tunnel.yml up -d
 services:

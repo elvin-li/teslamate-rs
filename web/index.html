@@ -15,13 +15,14 @@
             ocean: 'ocean',
             forest: 'forest',
             sunset: 'sunset',
+            lavender: 'lavender',
             midnight: 'ocean',
             nord: 'graphite',
             crimson: 'graphite',
             emerald: 'forest',
             amber: 'sunset',
           };
-          var style = styleMap[rawStyle] || 'default';
+          var style = Object.prototype.hasOwnProperty.call(styleMap, rawStyle) ? styleMap[rawStyle] : 'default';
           if (style !== rawStyle) localStorage.setItem('tm-theme-style', style);
           var density = localStorage.getItem('tm-density') || 'comfortable';
           var lang = localStorage.getItem('tm-lang');

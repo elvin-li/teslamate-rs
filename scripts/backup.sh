@@ -9,15 +9,22 @@ TARGET_DIR="."
 OUT_DIR=""
 KEEP_COUNT="14"
 ENV_FILE=""
+ENV_FILE_EXPLICIT=0
 INCLUDE_ENV=0
 TMP_FILE=""
+TMP_RC_FILE=""
 
 cleanup() {
   if [ -n "${TMP_FILE:-}" ] && [ -f "${TMP_FILE:-}" ]; then
     rm -f "$TMP_FILE"
   fi
+  if [ -n "${TMP_RC_FILE:-}" ] && [ -f "${TMP_RC_FILE:-}" ]; then
+    rm -f "$TMP_RC_FILE"
+  fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
   cat <<'EOF'
@@ -56,6 +63,7 @@ while [ "$#" -gt 0 ]; do
     --env-file)
       [ "$#" -ge 2 ] || { echo "Missing value for --env-file" >&2; exit 1; }
       ENV_FILE="$2"
+      ENV_FILE_EXPLICIT=1
       shift 2
       ;;
     --include-env)
@@ -91,6 +99,9 @@ if [ -z "$ENV_FILE" ]; then
   elif [ -f "/etc/teslamate/teslamate.env" ]; then
     ENV_FILE="/etc/teslamate/teslamate.env"
   fi
+elif [ "$ENV_FILE_EXPLICIT" -eq 1 ] && [ ! -f "$ENV_FILE" ]; then
+  echo "Error: specified env file not found: ${ENV_FILE}" >&2
+  exit 1
 fi
 
 ENV_DATABASE_URL=""
@@ -189,30 +200,53 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 TMP_FILE="${OUT_DIR}/.teslamate-${STAMP}.sql.gz.tmp"
 OUT_FILE="${OUT_DIR}/teslamate-${STAMP}.sql.gz"
 
-COMPOSE_FILE="${TARGET_DIR}/docker-compose.yml"
+BASE_COMPOSE_YML="${TARGET_DIR}/docker-compose.yml"
 USE_DOCKER=0
-if [ -f "$COMPOSE_FILE" ] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  if (cd "$TARGET_DIR" && docker compose ps --status running --services 2>/dev/null | grep -qx "database"); then
+if [ -z "$ENV_DATABASE_URL" ] && [ "$DB_HOST" = "database" ] && [ -f "$BASE_COMPOSE_YML" ] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  if (unset COMPOSE_FILE; cd "$TARGET_DIR" && docker compose ps --status running --services 2>/dev/null | grep -qx "database"); then
     USE_DOCKER=1
   fi
 fi
 
 umask 077
+TMP_RC_FILE=$(mktemp)
 if [ "$USE_DOCKER" -eq 1 ]; then
   echo "Dumping PostgreSQL from running Docker 'database' container..."
-  (cd "$TARGET_DIR" && docker compose exec -T database pg_dump -U "$DB_USER" "$DB_NAME") | gzip -9 > "$TMP_FILE"
+  (
+    unset COMPOSE_FILE
+    cd "$TARGET_DIR"
+    if docker compose exec -T database pg_dump -U "$DB_USER" "$DB_NAME"; then
+      printf '0\n' > "$TMP_RC_FILE"
+    else
+      printf '%s\n' "$?" > "$TMP_RC_FILE"
+    fi
+  ) | gzip -9 > "$TMP_FILE"
 else
   PG_DUMP_EXE=$(find_pg_dump || true)
   [ -n "$PG_DUMP_EXE" ] || { echo "Error: pg_dump not found (and no running Docker 'database' container)." >&2; exit 1; }
   echo "Dumping PostgreSQL via ${PG_DUMP_EXE}..."
   if [ -n "$ENV_DATABASE_URL" ]; then
-    "$PG_DUMP_EXE" "$ENV_DATABASE_URL" | gzip -9 > "$TMP_FILE"
+    if "$PG_DUMP_EXE" "$ENV_DATABASE_URL"; then
+      printf '0\n' > "$TMP_RC_FILE"
+    else
+      printf '%s\n' "$?" > "$TMP_RC_FILE"
+    fi | gzip -9 > "$TMP_FILE"
   else
-    PGPASSWORD="$DB_PASS" "$PG_DUMP_EXE" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" "$DB_NAME" | gzip -9 > "$TMP_FILE"
+    if PGPASSWORD="$DB_PASS" "$PG_DUMP_EXE" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" "$DB_NAME"; then
+      printf '0\n' > "$TMP_RC_FILE"
+    else
+      printf '%s\n' "$?" > "$TMP_RC_FILE"
+    fi | gzip -9 > "$TMP_FILE"
   fi
 fi
 
+DUMP_RC=$(cat "$TMP_RC_FILE" 2>/dev/null || printf '1')
+rm -f "$TMP_RC_FILE"
+TMP_RC_FILE=""
+[ "$DUMP_RC" -eq 0 ] || { echo "Error: pg_dump failed with exit code ${DUMP_RC}." >&2; exit 1; }
+
 gzip -t "$TMP_FILE"
+[ "$(gzip -dc "$TMP_FILE" | head -c 1 | wc -c)" -gt 0 ] || { echo "Error: pg_dump produced empty SQL output." >&2; exit 1; }
 chmod 600 "$TMP_FILE"
 mv -f "$TMP_FILE" "$OUT_FILE"
 TMP_FILE=""

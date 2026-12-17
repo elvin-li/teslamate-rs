@@ -4,7 +4,7 @@ use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
-use crate::error::Result;
+use crate::error::{DbError, Result};
 use crate::types::BillingType;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,13 +77,27 @@ pub fn parse_tz_offset_secs(tz: &str) -> i32 {
     }
     if let Some(sign) = t.strip_prefix('+') {
         if let Some((hh, mm)) = sign.split_once(':')
+            && hh.len() <= 2
+            && mm.len() == 2
+            && hh.bytes().all(|b| b.is_ascii_digit())
+            && mm.bytes().all(|b| b.is_ascii_digit())
             && let (Ok(h), Ok(m)) = (hh.parse::<i32>(), mm.parse::<i32>())
+            && (0..=14).contains(&h)
+            && (0..=59).contains(&m)
+            && !(h == 14 && m > 0)
         {
             return h * 3600 + m * 60;
         }
     } else if let Some(sign) = t.strip_prefix('-')
         && let Some((hh, mm)) = sign.split_once(':')
+        && hh.len() <= 2
+        && mm.len() == 2
+        && hh.bytes().all(|b| b.is_ascii_digit())
+        && mm.bytes().all(|b| b.is_ascii_digit())
         && let (Ok(h), Ok(m)) = (hh.parse::<i32>(), mm.parse::<i32>())
+        && (0..=14).contains(&h)
+        && (0..=59).contains(&m)
+        && !(h == 14 && m > 0)
     {
         return -(h * 3600 + m * 60);
     }
@@ -92,16 +106,18 @@ pub fn parse_tz_offset_secs(tz: &str) -> i32 {
 
 fn rule_matches(local_dt: DateTime<FixedOffset>, rule: &TariffRule) -> bool {
     let wd = local_dt.weekday().num_days_from_monday() as i16;
-    if (rule.days_mask & (1 << wd)) == 0 {
-        return false;
-    }
     let m = (local_dt.hour() * 60 + local_dt.minute()) as i16;
     if rule.start_minute == rule.end_minute {
-        true
+        (rule.days_mask & (1 << wd)) != 0
     } else if rule.start_minute < rule.end_minute {
-        m >= rule.start_minute && m < rule.end_minute
+        (rule.days_mask & (1 << wd)) != 0 && m >= rule.start_minute && m < rule.end_minute
+    } else if m >= rule.start_minute {
+        (rule.days_mask & (1 << wd)) != 0
+    } else if m < rule.end_minute {
+        let prev_wd = (wd + 6) % 7;
+        (rule.days_mask & (1 << prev_wd)) != 0
     } else {
-        m >= rule.start_minute || m < rule.end_minute
+        false
     }
 }
 
@@ -163,6 +179,19 @@ pub async fn replace_geofence_tariffs(
     geofence_id: i32,
     rules: &[TariffRuleInput],
 ) -> Result<Vec<TariffRule>> {
+    for rule in rules {
+        if !rule.cost_per_kwh.is_finite() || rule.cost_per_kwh < 0.0 {
+            return Err(DbError::Config(
+                "cost_per_kwh must be a finite non-negative number".to_owned(),
+            ));
+        }
+        if (rule.days_mask & 127) == 0 {
+            return Err(DbError::Config(
+                "days_mask must enable at least one weekday bit (1..127)".to_owned(),
+            ));
+        }
+    }
+
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM public.tm_geofence_tariffs WHERE geofence_id = $1")
         .bind(geofence_id)
@@ -172,8 +201,8 @@ pub async fn replace_geofence_tariffs(
     for rule in rules {
         let start_m = rule.start_minute.clamp(0, 1439);
         let end_m = rule.end_minute.clamp(0, 1439);
-        let mask = if rule.days_mask <= 0 { 127 } else { rule.days_mask & 127 };
-        let rate = Decimal::from_f64(rule.cost_per_kwh.max(0.0)).unwrap_or(Decimal::ZERO);
+        let mask = rule.days_mask & 127;
+        let rate = Decimal::from_f64(rule.cost_per_kwh).unwrap_or(Decimal::ZERO);
         sqlx::query(
             "INSERT INTO public.tm_geofence_tariffs
                 (geofence_id, label, start_minute, end_minute, cost_per_kwh, days_mask)
@@ -198,6 +227,15 @@ pub async fn apply_tou_cost_for_charge(
     pool: &PgPool,
     charging_process_id: i32,
     tz_offset_secs: i32,
+) -> Result<Option<f64>> {
+    apply_tou_cost_for_charge_with_rules(pool, charging_process_id, tz_offset_secs, None).await
+}
+
+async fn apply_tou_cost_for_charge_with_rules(
+    pool: &PgPool,
+    charging_process_id: i32,
+    tz_offset_secs: i32,
+    preloaded_rules: Option<&[TariffRule]>,
 ) -> Result<Option<f64>> {
     let cp_row = sqlx::query(
         "SELECT
@@ -229,22 +267,32 @@ pub async fn apply_tou_cost_for_charge(
         return Ok(None);
     }
 
-    let rules = list_geofence_tariffs(pool, geofence_id).await?;
+    let owned_rules;
+    let rules = match preloaded_rules {
+        Some(r) => r,
+        None => {
+            owned_rules = list_geofence_tariffs(pool, geofence_id).await?;
+            &owned_rules
+        }
+    };
     if rules.is_empty() {
         return Ok(None);
     }
 
     let free_sc: bool = cp.try_get("free_supercharging")?;
     if free_sc {
-        let fc_brand: Option<String> = sqlx::query_scalar(
-            "SELECT mode() WITHIN GROUP (ORDER BY fast_charger_type)
-             FROM public.charges
-             WHERE charging_process_id = $1 AND charger_power > 0",
+        let is_supercharger: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM public.charges
+                 WHERE charging_process_id = $1
+                   AND charger_power > 0
+                   AND (fast_charger_brand = 'Tesla' OR fast_charger_type LIKE 'Tesla%')
+             )",
         )
         .bind(charging_process_id)
         .fetch_one(pool)
         .await?;
-        if fc_brand.as_deref() == Some("Tesla") {
+        if is_supercharger {
             return Ok(None);
         }
     }
@@ -298,7 +346,13 @@ pub async fn apply_tou_cost_for_charge(
 
     let target_kwh = cp
         .try_get::<Option<f64>, _>("energy_used")?
-        .or(cp.try_get::<Option<f64>, _>("energy_added")?)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            cp.try_get::<Option<f64>, _>("energy_added")
+                .ok()
+                .flatten()
+                .filter(|v| v.is_finite() && *v > 0.0)
+        })
         .unwrap_or(raw_sum);
 
     if raw_sum <= 0.0 && target_kwh > 0.0 {
@@ -318,7 +372,7 @@ pub async fn apply_tou_cost_for_charge(
 
     let fallback = cp.try_get::<Option<f64>, _>("cost_per_unit")?;
     let session_fee = cp.try_get::<Option<f64>, _>("session_fee")?.unwrap_or(0.0);
-    let energy_cost = compute_tou_cost(&intervals, &rules, fallback, tz_offset_secs);
+    let energy_cost = compute_tou_cost(&intervals, rules, fallback, tz_offset_secs);
     let total_cost = ((energy_cost + session_fee) * 100.0).round() / 100.0;
 
     if let Some(dec) = Decimal::from_f64(total_cost).and_then(|d| d.round_dp(2).to_f64()) {
@@ -338,6 +392,11 @@ pub async fn recalculate_geofence_tou_costs(
     geofence_id: i32,
     tz_offset_secs: i32,
 ) -> Result<u64> {
+    let rules = list_geofence_tariffs(pool, geofence_id).await?;
+    if rules.is_empty() {
+        return Ok(0);
+    }
+
     let ids: Vec<i32> = sqlx::query_scalar(
         "SELECT id FROM public.charging_processes
          WHERE geofence_id = $1 AND end_date IS NOT NULL
@@ -349,7 +408,7 @@ pub async fn recalculate_geofence_tou_costs(
 
     let mut updated = 0u64;
     for id in ids {
-        if apply_tou_cost_for_charge(pool, id, tz_offset_secs)
+        if apply_tou_cost_for_charge_with_rules(pool, id, tz_offset_secs, Some(&rules))
             .await?
             .is_some()
         {

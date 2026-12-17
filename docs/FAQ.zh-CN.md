@@ -67,14 +67,14 @@
 <summary><strong>Home Assistant 加载项应选 embedded 还是 external 模式？</strong></summary>
 
 - **`database_mode: embedded`（默认）**：适合全新安装。加载项内部自带超低内存 PostgreSQL 17（`shared_buffers=32MB`、`jit=off`），数据保存在 `/data/pgdata`，随 HA 快照一并备份。
-- **`database_mode: external`**：适合已有 `core-postgres`、NAS 数据库或迁移老库的用户，容器内 **0 MB 额外数据库内存开销**，支持 HA Ingress 免密无缝嵌入。
+- **`database_mode: external`**：适合已有 `core-postgres`、NAS 数据库或迁移老库的用户，容器内 **0 MB 额外数据库内存开销**，通过相对路径路由（`base: './'` 并保持尾部 `/`）支持 HA Ingress 免密无缝嵌入。
 
 </details>
 
 <details>
 <summary><strong>预编译安装包支持哪些系统架构？为什么 GitHub Packages (GHCR) 只显示 Linux？</strong></summary>
 
-- **GitHub Packages (`ghcr.io/elvin-li/teslamate-rs`)** 分发的是 **Docker / OCI 容器镜像（`linux/amd64`、`linux/arm64`）**——所有标准容器镜像均基于 Linux 构建，在 macOS（Docker Desktop / OrbStack）与 Windows（Docker Desktop / WSL2）下均可直接拉取运行，同时配套提供 Home Assistant 加载项镜像。
+- **GitHub Packages (`ghcr.io/elvin-li/teslamate-rs`)** 分发的是 **Docker / OCI 容器镜像（`linux/amd64`、`linux/arm64`、`linux/arm/v7`）**——所有标准容器镜像均基于 Linux 构建，在 macOS（Docker Desktop / OrbStack）与 Windows（Docker Desktop / WSL2）下均可直接拉取运行，同时配套提供 Home Assistant 加载项镜像（`amd64` 与 `aarch64`）。注：可选 `cloudflare/cloudflared` 隧道仅支持 `amd64`/`arm64`。
 - **GitHub Releases** 则提供覆盖 **6 大常见平台** 的原生免配置单文件二进制及 `.sha256` / `SHA256SUMS` 校验：
   - **Linux 静态二进制（`musl`）**：`linux-amd64`、`linux-arm64`、`linux-armv7`
   - **macOS**：`darwin-arm64`（Apple Silicon M 系列）、`darwin-amd64`（Intel）
@@ -133,7 +133,7 @@ TeslaMate-RS 同时通过 **特斯拉实时流（已完整支持 Text 与 Binary
 <summary><strong>如何导入自定义 Grafana JSON 仪表盘？内置看板有几套？</strong></summary>
 
 内置全部 **25 套官方看板**（含第 25 套 **四轮胎压走势**）与 **月度出行报告**，均带单调 `ETag` / `304` 协商缓存。自定义看板支持两种方式：
-1. 在网页端 **设置 → 高级** 直接上传 Grafana `.json` 文件。
+1. 在网页端 **设置 → 高级** 直接粘贴 Grafana 原始 JSON 内容导入。
 2. 设置环境变量 `GRAFANA_DASHBOARDS_DIR` 指向自定义 `.json` 目录。
 
 </details>
@@ -348,6 +348,13 @@ sudo -u postgres psql -c "ALTER ROLE teslamate WITH SUPERUSER;"
 
 - **重置网页密码**：修改 `.env` 中的 `AUTH_PASSWORD=...`（或留空 `AUTH_PASSWORD=` 关闭认证），然后重启服务生效。
 - **特斯拉 API 401 / Token 失效**：前往 **设置 → 账号管理** 查看过期状态，使用 [Tesla Auth](https://github.com/adriankumpf/tesla_auth) 重新生成令牌后粘贴更新即可。
+
+</details>
+
+<details>
+<summary><strong>容器无法启动：提示 "Set ENCRYPTION_KEY in .env" 或 "Set POSTGRES_PASSWORD or DATABASE_PASS in .env"</strong></summary>
+
+`docker-compose.yml` 与 `deploy/docker-compose.external-db.yml` 均要求在 `.env` 中配置非空密钥。可直接运行 `./scripts/install.sh` 自动生成 `.env`，或复制 `.env.example` 为 `.env` 后手动填入 `ENCRYPTION_KEY` 与 `DATABASE_PASS` / `POSTGRES_PASSWORD`。
 
 </details>
 

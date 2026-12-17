@@ -1,4 +1,5 @@
 #!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
 set -euo pipefail
 
 DB_MODE="$(bashio::config 'database_mode')"
@@ -16,22 +17,26 @@ gen_hex() {
   head -c "$bytes" /dev/urandom | od -An -tx1 | tr -d ' \n'
 }
 
-sql_str() { printf '%s' "$1" | sed "s/'/''/g"; }
-sql_ident() { printf '%s' "$1" | sed 's/"/""/g'; }
+b64_one() {
+  printf '%s' "$1" | base64 | tr -d '\n\r'
+}
 
 if bashio::config.true 'mqtt_enabled'; then
   export DISABLE_MQTT="false"
   MQTT_HOST_CFG="$(bashio::config 'mqtt_host')"
   if [[ -n "$MQTT_HOST_CFG" ]]; then
     export MQTT_HOST="$MQTT_HOST_CFG"
-    export MQTT_PORT="$(bashio::config 'mqtt_port')"
-    export MQTT_USERNAME="$(bashio::config 'mqtt_username')"
-    export MQTT_PASSWORD="$(bashio::config 'mqtt_password')"
+    MQTT_PORT_CFG="$(bashio::config 'mqtt_port')"
+    export MQTT_PORT="${MQTT_PORT_CFG:-1883}"
+    MQTT_USERNAME="$(bashio::config 'mqtt_username')"
+    export MQTT_USERNAME
+    MQTT_PASSWORD="$(bashio::config 'mqtt_password')"
+    export MQTT_PASSWORD
   elif bashio::services.available 'mqtt'; then
     export MQTT_HOST
     MQTT_HOST="$(bashio::services mqtt 'host')"
-    export MQTT_PORT
-    MQTT_PORT="$(bashio::services mqtt 'port')"
+    MQTT_PORT_SVC="$(bashio::services mqtt 'port')"
+    export MQTT_PORT="${MQTT_PORT_SVC:-1883}"
     export MQTT_USERNAME
     MQTT_USERNAME="$(bashio::services mqtt 'username')"
     export MQTT_PASSWORD
@@ -40,7 +45,8 @@ if bashio::config.true 'mqtt_enabled'; then
     bashio::log.warning "MQTT enabled but mqtt_host is empty and Supervisor mqtt service not found; disabling MQTT"
     export DISABLE_MQTT="true"
   fi
-  export MQTT_NAMESPACE="$(bashio::config 'mqtt_namespace')"
+  MQTT_NAMESPACE="$(bashio::config 'mqtt_namespace')"
+  export MQTT_NAMESPACE
   export MQTT_HOME_ASSISTANT_DISCOVERY
   MQTT_HOME_ASSISTANT_DISCOVERY="$(bashio::config 'mqtt_home_assistant_discovery')"
   export MQTT_HOME_ASSISTANT_DISCOVERY_PREFIX
@@ -72,7 +78,10 @@ if [[ "$DB_MODE" == "embedded" ]]; then
   if [[ -z "$ENCRYPTION_KEY_CFG" ]]; then
     KEY_FILE="/data/.encryption_key"
     if [[ ! -s "$KEY_FILE" ]]; then
-      gen_hex 32 > "$KEY_FILE"
+      (
+        umask 077
+        gen_hex 32 > "$KEY_FILE"
+      )
       chmod 600 "$KEY_FILE"
       bashio::log.warning "Generated new ENCRYPTION_KEY in /data/.encryption_key — back up this Add-on snapshot or copy the key if migrating later!"
     fi
@@ -83,7 +92,10 @@ if [[ "$DB_MODE" == "embedded" ]]; then
   if [[ -z "$DB_PASS" ]]; then
     PASS_FILE="/data/.pg_pass"
     if [[ ! -s "$PASS_FILE" ]]; then
-      gen_hex 24 > "$PASS_FILE"
+      (
+        umask 077
+        gen_hex 24 > "$PASS_FILE"
+      )
       chmod 600 "$PASS_FILE"
     fi
     DB_PASS="$(cat "$PASS_FILE")"
@@ -123,29 +135,48 @@ if [[ "$DB_MODE" == "embedded" ]]; then
     bashio::exit.nok "Embedded PostgreSQL 17 failed to become ready within 30s"
   fi
 
-  ROLE_ESC="$(sql_str "$DB_USER")"
-  PASS_ESC="$(sql_str "$DB_PASS")"
-  ROLE_IDENT="$(sql_ident "$DB_USER")"
-  DB_ESC="$(sql_str "$DB_NAME")"
-  DB_IDENT="$(sql_ident "$DB_NAME")"
+  for _cfg_val in "$DB_USER" "$DB_NAME" "$DB_PASS"; do
+    case "$_cfg_val" in
+      *$'\n'*|*$'\r'*) bashio::exit.nok "Database user, name, and password must not contain newlines" ;;
+    esac
+  done
+  ROLE_B64="$(b64_one "$DB_USER")"
+  PASS_B64="$(b64_one "$DB_PASS")"
+  DB_B64="$(b64_one "$DB_NAME")"
 
   su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d postgres >/dev/null <<SQL
+SELECT set_config('tm.role', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'), false),
+       set_config('tm.pass', convert_from(decode('${PASS_B64}', 'base64'), 'UTF8'), false);
 DO \$\$
+DECLARE
+  v_role text := current_setting('tm.role');
+  v_pass text := current_setting('tm.pass');
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${ROLE_ESC}') THEN
-    CREATE ROLE "${ROLE_IDENT}" WITH LOGIN SUPERUSER PASSWORD '${PASS_ESC}';
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+    EXECUTE format('CREATE ROLE %I WITH LOGIN SUPERUSER PASSWORD %L', v_role, v_pass);
   ELSE
-    ALTER ROLE "${ROLE_IDENT}" WITH LOGIN SUPERUSER PASSWORD '${PASS_ESC}';
+    EXECUTE format('ALTER ROLE %I WITH LOGIN SUPERUSER PASSWORD %L', v_role, v_pass);
   END IF;
 END
 \$\$;
 SQL
 
-  DB_EXISTS="$(su-exec postgres psql -h 127.0.0.1 -p 5432 -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '${DB_ESC}';")"
+  DB_EXISTS="$(su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d postgres -tA <<SQL
+SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_database WHERE datname = convert_from(decode('${DB_B64}', 'base64'), 'UTF8')) THEN '1' ELSE '0' END;
+SQL
+)"
   if [[ "$DB_EXISTS" != "1" ]]; then
-    su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d postgres -c "CREATE DATABASE \"${DB_IDENT}\" OWNER \"${ROLE_IDENT}\" ENCODING 'UTF8';" >/dev/null
+    su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d postgres >/dev/null <<SQL
+SELECT set_config('tm.db', convert_from(decode('${DB_B64}', 'base64'), 'UTF8'), false),
+       set_config('tm.role', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'), false);
+SELECT format('CREATE DATABASE %I OWNER %I ENCODING ''UTF8''', current_setting('tm.db'), current_setting('tm.role'));
+\gexec
+SQL
   fi
-  su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d "$DB_NAME" -c "ALTER SCHEMA public OWNER TO \"${ROLE_IDENT}\";" >/dev/null
+  su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d "$DB_NAME" >/dev/null <<SQL
+SELECT format('ALTER SCHEMA public OWNER TO %I', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'));
+\gexec
+SQL
 
   export DATABASE_HOST="127.0.0.1"
   export DATABASE_PORT="5432"
@@ -170,8 +201,8 @@ SQL
 
   /usr/local/bin/teslamate-rs &
   CHILD_PID="$!"
-  wait "$CHILD_PID"
-  EXIT_CODE=$?
+  EXIT_CODE=0
+  wait "$CHILD_PID" || EXIT_CODE=$?
   su-exec postgres pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
   exit "$EXIT_CODE"
 fi
@@ -182,8 +213,8 @@ DATABASE_HOST="$(bashio::config 'database_host')"
 if [[ -z "$DATABASE_HOST" ]]; then
   bashio::exit.nok "database_host must be configured when database_mode is 'external'"
 fi
-export DATABASE_PORT
-DATABASE_PORT="$(bashio::config 'database_port')"
+DB_PORT_CFG="$(bashio::config 'database_port')"
+export DATABASE_PORT="${DB_PORT_CFG:-5432}"
 export DATABASE_NAME="$DB_NAME"
 export DATABASE_USER="$DB_USER"
 export DATABASE_PASS="$DB_PASS"

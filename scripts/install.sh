@@ -14,6 +14,7 @@ DB_HOST="host.docker.internal"
 WITH_AUTH=0
 NO_AUTH=0
 AUTH_USER="admin"
+AUTH_USER_SET=0
 AUTH_PASS=""
 AUTH_PASS_EXPLICIT=0
 INSTALL_DOCKER=0
@@ -27,12 +28,15 @@ ACTION="install"
 PURGE=0
 NO_START=0
 TMP_COMPOSE=""
+TMP_ENV=""
 DOCKER_SUDO=""
 
 cleanup() {
-  rm -f "${TMP_COMPOSE:-}"
+  rm -f "${TMP_COMPOSE:-}" "${TMP_ENV:-}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
   cat <<'EOF'
@@ -151,6 +155,7 @@ while [ "$#" -gt 0 ]; do
     --auth-user)
       [ "$#" -ge 2 ] || { echo "Missing value for --auth-user" >&2; exit 1; }
       AUTH_USER="$2"
+      AUTH_USER_SET=1
       shift 2
       ;;
     --auth-password)
@@ -243,6 +248,55 @@ if [ -n "$EMAIL" ]; then
   esac
 fi
 
+NL_CHAR=$(printf '\n_')
+NL_CHAR=${NL_CHAR%_}
+CR_CHAR=$(printf '\r')
+check_no_newlines() {
+  flag_name="$1"
+  flag_val="$2"
+  case "$flag_val" in
+    *"$NL_CHAR"*|*"$CR_CHAR"*)
+      echo "Invalid ${flag_name}: value must not contain newline characters." >&2
+      exit 1
+      ;;
+  esac
+}
+check_no_newlines "--domain" "$DOMAIN"
+check_no_newlines "--email" "$EMAIL"
+check_no_newlines "--cf-token" "$CF_TOKEN"
+check_no_newlines "--auth-user" "$AUTH_USER"
+check_no_newlines "--auth-password" "$AUTH_PASS"
+check_no_newlines "--tz" "$TZ_ARG"
+check_no_newlines "--db-host" "$DB_HOST"
+check_no_newlines "--bind" "$BIND_ARG"
+
+if [ "$VERSION" != "latest" ]; then
+  case "$VERSION" in
+    ''|*[!0-9A-Za-z._-]*)
+      echo "Invalid --version: '$VERSION' (expected latest or semver tag like 0.8.1)" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if [ "$AUTH_PASS_EXPLICIT" -eq 1 ]; then
+  case "$AUTH_PASS" in
+    ''|replace_with*)
+      echo "Error: --auth-password must not be empty or a placeholder (replace_with*)." >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if [ -n "$CF_TOKEN" ] || [ "$QUICK_TUNNEL" -eq 1 ]; then
+  case "$(uname -m)" in
+    armv7l|armv8l|armv7|armhf)
+      echo "Error: Cloudflare Tunnel Docker images (cloudflare/cloudflared) only support amd64 and arm64 (detected $(uname -m)). Use --domain (Caddy HTTPS), Tailscale, or native cloudflared-linux-arm instead." >&2
+      exit 1
+      ;;
+  esac
+fi
+
 fetch_url() {
   url="$1"
   dest="$2"
@@ -324,7 +378,7 @@ ensure_docker() {
 ensure_docker
 
 dc() {
-  (cd "$INSTALL_DIR" && $DOCKER_SUDO docker compose "$@")
+  (unset COMPOSE_FILE; cd "$INSTALL_DIR" && $DOCKER_SUDO docker compose "$@")
 }
 
 # Safely read a single key from .env without executing shell code
@@ -359,33 +413,37 @@ upsert_env_var() {
   file="$1"
   key="$2"
   val="$3"
-  tmp_env="${file}.tmp.$$"
-  TM_UPSERT_VAL="$val" awk -v k="$key" '
-    BEGIN { found = 0; v = ENVIRON["TM_UPSERT_VAL"] }
-    {
-      line = $0
-      raw = line
-      sub(/^[[:space:]]*export[[:space:]]+/, "", raw)
-      idx = index(raw, "=")
-      if (raw !~ /^[[:space:]]*#/ && idx > 0) {
-        name = substr(raw, 1, idx - 1)
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
-        if (name == k) {
-          if (!found) {
-            print k "=" v
-            found = 1
+  TMP_ENV="${file}.tmp.$$"
+  (
+    umask 077
+    TM_UPSERT_VAL="$val" awk -v k="$key" '
+      BEGIN { found = 0; v = ENVIRON["TM_UPSERT_VAL"] }
+      {
+        line = $0
+        raw = line
+        sub(/^[[:space:]]*export[[:space:]]+/, "", raw)
+        idx = index(raw, "=")
+        if (raw !~ /^[[:space:]]*#/ && idx > 0) {
+          name = substr(raw, 1, idx - 1)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+          if (name == k) {
+            if (!found) {
+              print k "=" v
+              found = 1
+            }
+            next
           }
-          next
         }
+        print line
       }
-      print line
-    }
-    END {
-      if (!found) print k "=" v
-    }
-  ' "$file" > "$tmp_env"
-  chmod 600 "$tmp_env"
-  mv -f "$tmp_env" "$file"
+      END {
+        if (!found) print k "=" v
+      }
+    ' "$file" > "$TMP_ENV"
+    chmod 600 "$TMP_ENV"
+  )
+  mv -f "$TMP_ENV" "$file"
+  TMP_ENV=""
 }
 
 detect_tz() {
@@ -458,7 +516,7 @@ port_in_use() {
 }
 
 ENV_FILE="${INSTALL_DIR}/.env"
-COMPOSE_FILE="${INSTALL_DIR}/docker-compose.yml"
+BASE_COMPOSE_YML="${INSTALL_DIR}/docker-compose.yml"
 
 resolve_profile_args() {
   if [ "$WITH_MQTT" -eq 1 ]; then
@@ -473,8 +531,8 @@ resolve_profile_args() {
       return
     fi
   fi
-  if [ -f "$COMPOSE_FILE" ]; then
-    if dc ps --status running --services 2>/dev/null | grep -qx "mosquitto"; then
+  if [ -f "$BASE_COMPOSE_YML" ]; then
+    if dc --profile mqtt ps --status running --services 2>/dev/null | grep -qx "mosquitto"; then
       printf '%s' "--profile mqtt"
       return
     fi
@@ -495,28 +553,42 @@ effective_port() {
   fi
 }
 
+effective_probe_host() {
+  cur_bind=$(read_env_var "$ENV_FILE" "HTTP_BIND_ADDR")
+  if [ -n "$cur_bind" ] && [ "$cur_bind" != "0.0.0.0" ] && [ "$cur_bind" != "::" ] && [ "$cur_bind" != "127.0.0.1" ]; then
+    case "$cur_bind" in
+      \[*\]) printf '%s' "$cur_bind" ;;
+      *:*) printf '[%s]' "$cur_bind" ;;
+      *) printf '%s' "$cur_bind" ;;
+    esac
+  else
+    printf '127.0.0.1'
+  fi
+}
+
 if [ "$ACTION" = "status" ]; then
-  [ -f "$COMPOSE_FILE" ] || { echo "No docker-compose.yml found in ${INSTALL_DIR}" >&2; exit 1; }
+  [ -f "$BASE_COMPOSE_YML" ] || { echo "No docker-compose.yml found in ${INSTALL_DIR}" >&2; exit 1; }
   CHECK_PORT=$(effective_port)
+  PROBE_HOST=$(effective_probe_host)
   dc --profile mqtt ps
   echo ""
-  if http_probe_ok "http://127.0.0.1:${CHECK_PORT}/health/ready"; then
-    echo "Health check: READY (http://127.0.0.1:${CHECK_PORT}/health/ready)"
+  if http_probe_ok "http://${PROBE_HOST}:${CHECK_PORT}/health/ready"; then
+    echo "Health check: READY (http://${PROBE_HOST}:${CHECK_PORT}/health/ready)"
   else
-    echo "Health check: NOT READY (http://127.0.0.1:${CHECK_PORT}/health/ready)"
+    echo "Health check: NOT READY (http://${PROBE_HOST}:${CHECK_PORT}/health/ready)"
     exit 1
   fi
   exit 0
 fi
 
 if [ "$ACTION" = "logs" ]; then
-  [ -f "$COMPOSE_FILE" ] || { echo "No docker-compose.yml found in ${INSTALL_DIR}" >&2; exit 1; }
+  [ -f "$BASE_COMPOSE_YML" ] || { echo "No docker-compose.yml found in ${INSTALL_DIR}" >&2; exit 1; }
   dc logs --tail=100 teslamate-rs
   exit 0
 fi
 
 if [ "$ACTION" = "uninstall" ]; then
-  [ -f "$COMPOSE_FILE" ] || { echo "No docker-compose.yml found in ${INSTALL_DIR}" >&2; exit 1; }
+  [ -f "$BASE_COMPOSE_YML" ] || { echo "No docker-compose.yml found in ${INSTALL_DIR}" >&2; exit 1; }
   if [ "$PURGE" -eq 1 ]; then
     echo "Stopping containers and removing Docker volumes (--purge)..."
     dc --profile mqtt down -v --remove-orphans
@@ -533,14 +605,14 @@ if [ "$ACTION" = "upgrade" ]; then
     echo "Error: existing installation not found in ${INSTALL_DIR} (missing ${ENV_FILE})." >&2
     exit 1
   }
-  if [ "$EXTERNAL_DB" -eq 0 ] && [ -f "$COMPOSE_FILE" ]; then
-    if ! grep -q '^  database:' "$COMPOSE_FILE" 2>/dev/null; then
+  if [ "$EXTERNAL_DB" -eq 0 ] && [ -f "$BASE_COMPOSE_YML" ]; then
+    if ! grep -q '^  database:' "$BASE_COMPOSE_YML" 2>/dev/null; then
       EXTERNAL_DB=1
     fi
   fi
 fi
 
-mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/backups" "$INSTALL_DIR/import" "$INSTALL_DIR/srtm"
+mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/backups" "$INSTALL_DIR/import" "$INSTALL_DIR/srtm" "$INSTALL_DIR/scripts"
 
 if [ "$EXTERNAL_DB" -eq 1 ]; then
   COMPOSE_URL="${RAW_BASE}/deploy/docker-compose.external-db.yml"
@@ -558,19 +630,27 @@ if [ "$EXTERNAL_DB" -eq 1 ]; then
       -e 's|\.\./backups:|./backups:|g' \
       -e 's|\.\./import:|./import:|g' \
       -e 's|\.\./srtm:|./srtm:|g' \
-      "$TMP_COMPOSE" > "${COMPOSE_FILE}.new"
+      "$TMP_COMPOSE" > "${BASE_COMPOSE_YML}.new"
 else
-  sed -e '/^[[:space:]]*build:/d' "$TMP_COMPOSE" > "${COMPOSE_FILE}.new"
+  sed -e '/^[[:space:]]*build:/d' "$TMP_COMPOSE" > "${BASE_COMPOSE_YML}.new"
 fi
 rm -f "$TMP_COMPOSE"
 TMP_COMPOSE=""
 
 if [ "$VERSION" != "latest" ]; then
-  sed "s|ghcr.io/${REPO}:latest|ghcr.io/${REPO}:${VERSION}|g" "${COMPOSE_FILE}.new" > "$COMPOSE_FILE"
-  rm -f "${COMPOSE_FILE}.new"
+  sed "s|ghcr.io/${REPO}:latest|ghcr.io/${REPO}:${VERSION}|g" "${BASE_COMPOSE_YML}.new" > "$BASE_COMPOSE_YML"
+  rm -f "${BASE_COMPOSE_YML}.new"
 else
-  mv -f "${COMPOSE_FILE}.new" "$COMPOSE_FILE"
+  mv -f "${BASE_COMPOSE_YML}.new" "$BASE_COMPOSE_YML"
 fi
+
+TMP_COMPOSE="${INSTALL_DIR}/scripts/backup.sh.tmp.$$"
+if fetch_url "${RAW_BASE}/scripts/backup.sh" "$TMP_COMPOSE" 2>/dev/null; then
+  chmod 0755 "$TMP_COMPOSE"
+  mv -f "$TMP_COMPOSE" "${INSTALL_DIR}/scripts/backup.sh"
+fi
+rm -f "$TMP_COMPOSE"
+TMP_COMPOSE=""
 
 # Resolve active overlays (CLI flags override, otherwise preserve existing setup on re-run/--upgrade)
 WANT_CADDY=0
@@ -644,17 +724,26 @@ EXT_NEEDS_CONFIG=0
 
 if [ -f "$ENV_FILE" ]; then
   echo "Existing ${ENV_FILE} found; preserving credentials and configuration."
-  if [ "$PUBLIC_INGRESS" -eq 1 ] && [ "$NO_AUTH" -eq 0 ] && [ "$AUTH_PASS_EXPLICIT" -eq 0 ]; then
+  cur_auth_user=$(read_env_var "$ENV_FILE" "AUTH_USERNAME")
+  if [ "$AUTH_PASS_EXPLICIT" -eq 1 ]; then
+    if [ "$AUTH_USER_SET" -eq 1 ] || [ -z "$cur_auth_user" ]; then
+      upsert_env_var "$ENV_FILE" "AUTH_USERNAME" "$AUTH_USER"
+    fi
+    upsert_env_var "$ENV_FILE" "AUTH_PASSWORD" "$AUTH_PASS"
+  elif [ "$ACTION" != "upgrade" ] && { [ "$PUBLIC_INGRESS" -eq 1 ] || [ "$WITH_AUTH" -eq 1 ]; } && [ "$NO_AUTH" -eq 0 ]; then
     cur_auth=$(read_env_var "$ENV_FILE" "AUTH_PASSWORD")
     if [ -z "$cur_auth" ]; then
       AUTH_PASS=$(gen_secret)
       AUTH_GENERATED="$AUTH_PASS"
-      upsert_env_var "$ENV_FILE" "AUTH_USERNAME" "$AUTH_USER"
+      if [ "$AUTH_USER_SET" -eq 1 ] || [ -z "$cur_auth_user" ]; then
+        upsert_env_var "$ENV_FILE" "AUTH_USERNAME" "$AUTH_USER"
+      fi
       upsert_env_var "$ENV_FILE" "AUTH_PASSWORD" "$AUTH_PASS"
+    elif [ "$AUTH_USER_SET" -eq 1 ]; then
+      upsert_env_var "$ENV_FILE" "AUTH_USERNAME" "$AUTH_USER"
     fi
-  elif [ "$AUTH_PASS_EXPLICIT" -eq 1 ]; then
+  elif [ "$AUTH_USER_SET" -eq 1 ]; then
     upsert_env_var "$ENV_FILE" "AUTH_USERNAME" "$AUTH_USER"
-    upsert_env_var "$ENV_FILE" "AUTH_PASSWORD" "$AUTH_PASS"
   fi
 else
   TZ_VAL=$(detect_tz)
@@ -751,8 +840,11 @@ fi
 [ -n "$DOMAIN" ] && upsert_env_var "$ENV_FILE" "TESLAMATE_DOMAIN" "$DOMAIN"
 [ -n "$CF_TOKEN" ] && upsert_env_var "$ENV_FILE" "CF_TUNNEL_TOKEN" "$CF_TOKEN"
 [ "$PORT_SET" -eq 1 ] && upsert_env_var "$ENV_FILE" "PORT" "$PORT"
+[ "$WITH_MQTT" -eq 1 ] && upsert_env_var "$ENV_FILE" "DISABLE_MQTT" "false"
+[ -n "$TZ_ARG" ] && upsert_env_var "$ENV_FILE" "TZ" "$TZ_ARG"
 
 CHECK_PORT=$(effective_port)
+PROBE_HOST=$(effective_probe_host)
 
 if [ "$WANT_CADDY" -eq 1 ]; then
   CADDY_FILE="${INSTALL_DIR}/Caddyfile"
@@ -766,8 +858,8 @@ if [ "$WANT_CADDY" -eq 1 ]; then
       if [ -n "$EMAIL" ]; then
         printf '{\n    email %s\n}\n\n' "$EMAIL"
       fi
-      cat <<EOF
-${DOMAIN} {
+      printf '%s {\n' "$DOMAIN"
+      cat <<'EOF'
     encode zstd gzip
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -775,7 +867,7 @@ ${DOMAIN} {
         X-Frame-Options "SAMEORIGIN"
         Referrer-Policy "strict-origin-when-cross-origin"
     }
-    reverse_proxy teslamate-rs:${CHECK_PORT}
+    reverse_proxy teslamate-rs:{$PORT:4000}
 }
 EOF
     } > "$CADDY_FILE"
@@ -818,11 +910,11 @@ else
   dc up -d --no-build --remove-orphans
 fi
 
-echo "Waiting for http://127.0.0.1:${CHECK_PORT}/health/ready ..."
+echo "Waiting for http://${PROBE_HOST}:${CHECK_PORT}/health/ready ..."
 READY=0
 i=0
 while [ "$i" -lt 30 ]; do
-  if http_probe_ok "http://127.0.0.1:${CHECK_PORT}/health/ready"; then
+  if http_probe_ok "http://${PROBE_HOST}:${CHECK_PORT}/health/ready"; then
     READY=1
     break
   fi
@@ -854,13 +946,13 @@ fi
 EFF_DOMAIN="${DOMAIN:-$(read_env_var "$ENV_FILE" "TESLAMATE_DOMAIN")}"
 if [ "$WANT_CADDY" -eq 1 ] && [ -n "$EFF_DOMAIN" ]; then
   echo "  Public URL  : https://${EFF_DOMAIN}/ (Caddy auto-HTTPS)"
-  echo "  Local probe : http://127.0.0.1:${CHECK_PORT}/health/ready"
+  echo "  Local probe : http://${PROBE_HOST}:${CHECK_PORT}/health/ready"
   if [ "$(uname -s)" = "Linux" ]; then
     echo "  Firewall    : Ensure TCP 80, 443 (and UDP 443) are open (e.g. sudo ufw allow 22,80,443/tcp && sudo ufw allow 443/udp && sudo ufw enable)"
   fi
 elif [ "$WANT_CF" -eq 1 ]; then
   echo "  Cloudflare  : Point your Zero Trust Public Hostname to http://teslamate-rs:${CHECK_PORT}"
-  echo "  Local probe : http://127.0.0.1:${CHECK_PORT}/health/ready"
+  echo "  Local probe : http://${PROBE_HOST}:${CHECK_PORT}/health/ready"
 elif [ "$WANT_QUICK" -eq 1 ]; then
   if [ -n "$QUICK_URL" ]; then
     echo "  Quick Tunnel: ${QUICK_URL}/ (temporary URL — changes on container restart)"
@@ -868,11 +960,12 @@ elif [ "$WANT_QUICK" -eq 1 ]; then
     echo "  Quick Tunnel: Still initializing; check URL with: cd ${INSTALL_DIR} && docker compose logs cloudflared | grep trycloudflare.com"
   fi
 else
-  echo "  Local URL   : http://localhost:${CHECK_PORT}/"
+  echo "  Local URL   : http://${PROBE_HOST}:${CHECK_PORT}/"
 fi
 
 if [ -n "$AUTH_GENERATED" ]; then
-  echo "  Basic Auth  : user=${AUTH_USER} password=${AUTH_GENERATED}"
+  eff_auth_user=$(read_env_var "$ENV_FILE" "AUTH_USERNAME")
+  echo "  Basic Auth  : user=${eff_auth_user:-admin} password=${AUTH_GENERATED}"
   echo "  (Store this Basic Auth password now — it will not be printed again.)"
 fi
 
@@ -880,4 +973,4 @@ echo "Secrets stored in ${ENV_FILE} — back up ENCRYPTION_KEY safely!"
 echo "Useful commands:"
 echo "  Upgrade : curl -fsSL ${RAW_BASE}/scripts/install.sh | sh -s -- --dir ${INSTALL_DIR} --upgrade"
 echo "  Status  : cd ${INSTALL_DIR} && docker compose ps"
-echo "  Diagnose: curl -fsSL ${RAW_BASE}/scripts/doctor.sh | sh -s -- --dir ${INSTALL_DIR} --url http://127.0.0.1:${CHECK_PORT}"
+echo "  Diagnose: curl -fsSL ${RAW_BASE}/scripts/doctor.sh | sh -s -- --dir ${INSTALL_DIR} --url http://${PROBE_HOST}:${CHECK_PORT}"
