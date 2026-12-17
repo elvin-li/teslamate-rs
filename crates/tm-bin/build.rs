@@ -24,6 +24,16 @@ fn collect_files(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
+fn is_precompressed(path: &str) -> bool {
+    path.ends_with(".webp")
+        || path.ends_with(".png")
+        || path.ends_with(".jpg")
+        || path.ends_with(".jpeg")
+        || path.ends_with(".gif")
+        || path.ends_with(".woff2")
+        || path.ends_with(".avif")
+}
+
 fn content_type_for(path: &str) -> &'static str {
     if path.ends_with(".html") {
         "text/html; charset=utf-8"
@@ -67,7 +77,8 @@ fn main() {
          \x20   pub content_type: &'static str,\n\
          \x20   pub etag: &'static str,\n\
          \x20   pub immutable: bool,\n\
-         \x20   pub br: &'static [u8],\n\
+         \x20   pub compressed: bool,\n\
+         \x20   pub data: &'static [u8],\n\
          }\n\n\
          pub static ASSETS: &[EmbeddedAsset] = &[\n",
     );
@@ -84,20 +95,26 @@ fn main() {
         fs::write(&br_path, &br_buf).unwrap();
         total_br_bytes += br_buf.len();
         table.push_str(&format!(
-            "    EmbeddedAsset {{ path: \"/index.html\", content_type: \"text/html; charset=utf-8\", etag: \"\\\"placeholder\\\"\", immutable: false, br: include_bytes!({:?}) }},\n",
+            "    EmbeddedAsset {{ path: \"/index.html\", content_type: \"text/html; charset=utf-8\", etag: \"\\\"placeholder\\\"\", immutable: false, compressed: true, data: include_bytes!({:?}) }},\n",
             br_path.to_string_lossy()
         ));
     } else {
         for (idx, (web_path, disk_path)) in files.iter().enumerate() {
             println!("cargo:rerun-if-changed={}", disk_path.display());
             let raw = fs::read(disk_path).unwrap();
-            let mut br_buf = Vec::new();
-            {
-                let mut comp = brotli::CompressorWriter::new(&mut br_buf, 4096, 11, 22);
-                comp.write_all(&raw).unwrap();
-            }
+            let precompressed = is_precompressed(web_path);
+            let (stored, ext) = if precompressed {
+                (raw, "bin")
+            } else {
+                let mut br_buf = Vec::new();
+                {
+                    let mut comp = brotli::CompressorWriter::new(&mut br_buf, 4096, 11, 22);
+                    comp.write_all(&raw).unwrap();
+                }
+                (br_buf, "br")
+            };
             let mut hasher = Sha256::new();
-            hasher.update(&br_buf);
+            hasher.update(&stored);
             let digest = hasher.finalize();
             let etag = format!(
                 "\"{}\"",
@@ -107,19 +124,20 @@ fn main() {
                     .collect::<String>()
             );
 
-            let br_path = br_dir.join(format!("{idx}.br"));
-            fs::write(&br_path, &br_buf).unwrap();
-            total_br_bytes += br_buf.len();
+            let out_path = br_dir.join(format!("{idx}.{ext}"));
+            fs::write(&out_path, &stored).unwrap();
+            total_br_bytes += stored.len();
 
             let immutable = web_path.starts_with("/assets/");
             let ctype = content_type_for(web_path);
             table.push_str(&format!(
-                "    EmbeddedAsset {{ path: {:?}, content_type: {:?}, etag: {:?}, immutable: {}, br: include_bytes!({:?}) }},\n",
+                "    EmbeddedAsset {{ path: {:?}, content_type: {:?}, etag: {:?}, immutable: {}, compressed: {}, data: include_bytes!({:?}) }},\n",
                 web_path,
                 ctype,
                 etag,
                 immutable,
-                br_path.to_string_lossy()
+                !precompressed,
+                out_path.to_string_lossy()
             ));
         }
     }

@@ -35,3 +35,6 @@ url = "2"
 brotli.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

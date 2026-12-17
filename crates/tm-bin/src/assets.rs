@@ -54,21 +54,28 @@ pub async fn serve_static(uri: Uri, req_headers: HeaderMap) -> Response {
         "no-store, must-revalidate"
     };
 
-    let mut builder = Response::builder()
+    let builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, HeaderValue::from_static(asset.content_type))
         .header(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl))
-        .header(header::ETAG, HeaderValue::from_static(asset.etag))
-        .header(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        .header(header::ETAG, HeaderValue::from_static(asset.etag));
 
-    if accepts_br {
-        builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
-        builder.body(Body::from(asset.br)).unwrap()
+    if !asset.compressed {
+        builder.body(Body::from(asset.data)).unwrap()
+    } else if accepts_br {
+        builder
+            .header(header::VARY, HeaderValue::from_static("Accept-Encoding"))
+            .header(header::CONTENT_ENCODING, HeaderValue::from_static("br"))
+            .body(Body::from(asset.data))
+            .unwrap()
     } else {
         let mut raw = Vec::new();
-        let mut dec = brotli::Decompressor::new(asset.br, 4096);
+        let mut dec = brotli::Decompressor::new(asset.data, 4096);
         let _ = dec.read_to_end(&mut raw);
-        builder.body(Body::from(raw)).unwrap()
+        builder
+            .header(header::VARY, HeaderValue::from_static("Accept-Encoding"))
+            .body(Body::from(raw))
+            .unwrap()
     }
 }
 

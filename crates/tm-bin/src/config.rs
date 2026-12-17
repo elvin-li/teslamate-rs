@@ -124,6 +124,12 @@ pub struct AppConfig {
 
     #[arg(long, env = "GRAFANA_DASHBOARDS_DIR")]
     pub grafana_dashboards_dir: Option<PathBuf>,
+
+    #[arg(long, env = "AUTH_USERNAME", default_value = "admin")]
+    pub auth_username: String,
+
+    #[arg(long, env = "AUTH_PASSWORD")]
+    pub auth_password: Option<String>,
 }
 
 impl AppConfig {

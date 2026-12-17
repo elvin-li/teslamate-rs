@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.5
+
+- **GPX 1.1 & CSV Track/Record Exports**: Added `GET /api/drives/{id}/gpx` (WGS-84 track points with `<ele>`, UTC `<time>`, and `<tm:speed_kmh>`/`<tm:power_kw>`/`<tm:soc>` extensions) plus toolbar download buttons on Drive Details and native Drive views, and UTF-8 BOM RFC-4180 CSV exports (`GET /api/drives/export.csv` and `GET /api/charges/export.csv`) with toolbar buttons on Drives (`Y8upc6ZRk`) and Charges (`TSmNYvRRk`).
+- **Health Probes, Graceful WS Close & Optional Basic Auth**: Added `/health` and DB-checked `/health/ready` readiness probes (503 on failure/timeout) with Docker/Compose `HEALTHCHECK`, clean WebSocket `Close` frames on shutdown, and optional HTTP Basic Auth (`AUTH_USERNAME` / `AUTH_PASSWORD`, keeping health endpoints exempt).
+- **Dashboard `ETag` Caching & Asset Optimization**: Added monotonic `catalog_version` `ETag` / `304 Not Modified` negotiation on `/api/grafana/dashboards` and `/api/grafana/dashboards/{uid}`, skipped redundant Brotli compression on pre-compressed images/fonts (`.webp`/`.png`/`.jpg`/`.woff2`), enabled Bulma PurgeCSS (`453 kB` → `376.7 kB`), and lazy-loaded `SettingsView` & `GeofencesView` (`index.js` `198 kB` → `142.9 kB`).
+- **Faster Multi-Arch CI, Release Binaries & One-Line Installer**: Added `cargo-chef` dependency layer caching in `Dockerfile`, switched CI `linux/arm64` builds to native `ubuntu-24.04-arm` runners (no QEMU emulation), attached prebuilt Linux `amd64`/`arm64` static binaries + `.sha256` checksums to tagged Releases, and added `scripts/install.sh`.
+
 ## 0.7.4
 
 - **Cockpit Surface Depth & Native UI Polish**: Added subtle architectural sidebar tints and dual-layer light elevation (`web/src/styles/themes/_light.scss`), subtle top specular inner highlight on dark cards (`web/src/styles/themes/_dark.scss`), native `scrollbar-color` / `::selection`, unified `.select` chevrons, crisp `:focus-visible` outlines, tactile active press scaling, and arrow-animated `<details.box>` + blurred `<dialog>` overlays.

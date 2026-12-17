@@ -14,6 +14,7 @@
     "preact": "^10.25.4"
   },
   "devDependencies": {
+    "@fullhuman/postcss-purgecss": "^9.1.0",
     "@preact/preset-vite": "^2.9.2",
     "@types/leaflet": "^1.9.16",
     "sass": "^1.109.0",

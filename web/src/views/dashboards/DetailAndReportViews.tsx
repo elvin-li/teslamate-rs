@@ -137,11 +137,25 @@ export function DriveDetailPanel({
               : ''}
           </p>
         </div>
-        {onClose && (
-          <button type="button" class="button is-small" onClick={onClose}>
-            {t(lang, 'detail.back')}
-          </button>
-        )}
+        <div class="is-flex is-align-items-center" style={{ gap: '0.4rem' }}>
+          <a
+            class="button is-small"
+            href={`/api/drives/${detail.drive_id}/gpx`}
+            download={`teslamate-drive-${detail.drive_id}.gpx`}
+            title={lang === 'zh' ? '导出本次行程 GPX 轨迹 (WGS-84)' : 'Export this drive as GPX track (WGS-84)'}
+            style={{ gap: '0.25rem' }}
+          >
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 2v8M4.5 7.5 8 11l3.5-3.5M3 13.5h10" />
+            </svg>
+            <span>GPX</span>
+          </a>
+          {onClose && (
+            <button type="button" class="button is-small" onClick={onClose}>
+              {t(lang, 'detail.back')}
+            </button>
+          )}
+        </div>
       </div>
 
       <div class="columns is-mobile is-multiline mb-0">

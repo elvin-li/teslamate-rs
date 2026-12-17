@@ -1,3 +1,4 @@
+import type { ComponentType } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   api,
@@ -11,31 +12,43 @@ import { TmLogoSvg } from './components/GrafanaWidgets';
 import { NavIcon, NavIconName, TeslaBrandEmblem, TeslaVehicleSvg } from './components/TeslaIcons';
 import { Lang, normalizeLang, t, translateDashboardTitle, translateVehicleState } from './lib/i18n';
 import { HomeView } from './views/HomeView';
-import { GeofencesView } from './views/GeofencesView';
-import { SettingsView } from './views/SettingsView';
 
-type DashboardsHostComp = typeof import('./views/dashboards/DashboardsHost').DashboardsHost;
+type DashboardsHostProps = Parameters<typeof import('./views/dashboards/DashboardsHost').DashboardsHost>[0];
+type GeofencesViewProps = Parameters<typeof import('./views/GeofencesView').GeofencesView>[0];
+type SettingsViewProps = Parameters<typeof import('./views/SettingsView').SettingsView>[0];
 
-function LazyDashboardsHost(props: Parameters<DashboardsHostComp>[0]) {
-  const [Mod, setMod] = useState<DashboardsHostComp | null>(null);
-  useEffect(() => {
-    let alive = true;
-    import('./views/dashboards/DashboardsHost').then((m) => {
-      if (alive) setMod(() => m.DashboardsHost);
-    });
-    return () => {
-      alive = false;
-    };
-  }, []);
-  if (!Mod) {
-    return (
-      <div class="box has-text-centered py-6 is-size-7 has-text-grey">
-        …
-      </div>
-    );
-  }
-  return <Mod {...props} />;
+function makeLazyView<P extends object>(loader: () => Promise<ComponentType<P>>) {
+  return function LazyView(props: P) {
+    const [Mod, setMod] = useState<ComponentType<P> | null>(null);
+    useEffect(() => {
+      let alive = true;
+      loader().then((comp) => {
+        if (alive) setMod(() => comp);
+      });
+      return () => {
+        alive = false;
+      };
+    }, []);
+    if (!Mod) {
+      return (
+        <div class="box has-text-centered py-6 is-size-7 has-text-grey">
+          …
+        </div>
+      );
+    }
+    return <Mod {...props} />;
+  };
 }
+
+const LazyDashboardsHost = makeLazyView<DashboardsHostProps>(() =>
+  import('./views/dashboards/DashboardsHost').then((m) => m.DashboardsHost)
+);
+const LazyGeofencesView = makeLazyView<GeofencesViewProps>(() =>
+  import('./views/GeofencesView').then((m) => m.GeofencesView)
+);
+const LazySettingsView = makeLazyView<SettingsViewProps>(() =>
+  import('./views/SettingsView').then((m) => m.SettingsView)
+);
 
 function SidebarCarHead({
   car,
@@ -571,7 +584,7 @@ export function App() {
       )}
 
       {section === 'geofences' && (
-        <GeofencesView
+        <LazyGeofencesView
           geofences={boot.geofences}
           lang={lang}
           initialRoute={geoInit}
@@ -581,7 +594,7 @@ export function App() {
       )}
 
       {section === 'settings' && (
-        <SettingsView
+        <LazySettingsView
           bootstrap={boot}
           selectedCarId={activeCarId}
           resolvedTheme={resolvedThemeMode}

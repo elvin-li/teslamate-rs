@@ -57,11 +57,14 @@ use crate::cloud_backup::{
     save_config as save_cloud_config,
 };
 use crate::grafana_store::DashboardListItem;
-use tm_db::grafana_engine::{GrafanaQueryRequest, NormalizedDashboard};
+use tm_db::grafana_engine::GrafanaQueryRequest;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/health", get(health))
+        .route("/health/ready", get(health_ready))
         .route("/api/health", get(health))
+        .route("/api/health/ready", get(health_ready))
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/home-summary", get(home_summary))
         .route("/api/cars/{id}/live", get(car_live))
@@ -69,10 +72,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/cars/{id}/resume", post(car_resume))
         .route("/api/cars/{id}/settings", patch(patch_car_settings))
         .route("/api/drives", get(drives_list))
+        .route("/api/drives/export.csv", get(drives_export_csv))
         .route("/api/drives/picker", get(drives_picker))
         .route("/api/drives/{id}", get(drive_detail))
+        .route("/api/drives/{id}/gpx", get(drive_gpx))
         .route("/api/drives/{id}/speed-bands", get(drive_speed_bands))
         .route("/api/charges", get(charges_list))
+        .route("/api/charges/export.csv", get(charges_export_csv))
         .route("/api/charges/{id}/curve", get(charge_curve))
         .route("/api/charges/{id}", patch(patch_charge_cost))
         .route("/api/battery-health", get(battery_health))
@@ -122,7 +128,86 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/ws/live", get(ws_live))
         .fallback(assets::serve_static)
         .layer(middleware::from_fn(compress_api_json))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            optional_basic_auth,
+        ))
         .with_state(state)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn unauthorized_response() -> Response {
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"TeslaMate-RS\", charset=\"UTF-8\""),
+        )
+        .body(Body::from("Unauthorized"))
+        .unwrap()
+}
+
+async fn optional_basic_auth(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(expected_pass) = state
+        .config
+        .auth_password
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    else {
+        return next.run(req).await;
+    };
+
+    let path = req.uri().path();
+    if matches!(
+        path,
+        "/health" | "/health/ready" | "/api/health" | "/api/health/ready"
+    ) {
+        return next.run(req).await;
+    }
+
+    let Some(auth_val) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return unauthorized_response();
+    };
+    let Some(b64) = auth_val
+        .strip_prefix("Basic ")
+        .or_else(|| auth_val.strip_prefix("basic "))
+    else {
+        return unauthorized_response();
+    };
+
+    use base64::Engine as _;
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+        return unauthorized_response();
+    };
+    let Some(colon) = decoded.iter().position(|&b| b == b':') else {
+        return unauthorized_response();
+    };
+    let user = &decoded[..colon];
+    let pass = &decoded[colon + 1..];
+
+    if ct_eq(user, state.config.auth_username.as_bytes()) && ct_eq(pass, expected_pass.as_bytes()) {
+        next.run(req).await
+    } else {
+        unauthorized_response()
+    }
 }
 
 async fn compress_api_json(req: Request, next: Next) -> Response {
@@ -132,7 +217,11 @@ async fn compress_api_json(req: Request, next: Next) -> Response {
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|enc| enc.split(',').any(|p| p.trim().starts_with("gzip")));
-    let eligible = accepts_gzip && path.starts_with("/api/") && !path.ends_with("/download");
+    let eligible = accepts_gzip
+        && path.starts_with("/api/")
+        && !path.ends_with("/download")
+        && !path.ends_with("/gpx")
+        && !path.ends_with(".csv");
 
     let mut res = next.run(req).await;
     if !eligible
@@ -192,6 +281,36 @@ async fn health() -> Json<HealthResp> {
         status: "ok",
         brotli_assets_bytes: assets::TOTAL_BROTLI_BYTES,
     })
+}
+
+async fn health_ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let check = tokio::time::timeout(
+        Duration::from_secs(3),
+        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.pool),
+    )
+    .await;
+    match check {
+        Ok(Ok(_)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready", "db": "ok" })),
+        ),
+        Ok(Err(e)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "degraded",
+                "db": "error",
+                "error": e.to_string(),
+            })),
+        ),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "degraded",
+                "db": "error",
+                "error": "database readiness check timed out",
+            })),
+        ),
+    }
 }
 
 #[derive(Serialize)]
@@ -447,13 +566,13 @@ async fn drives_picker(
     Ok(Json(rows))
 }
 
-async fn drives_list(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<DrivesQuery>,
-) -> ApiRes<Vec<tm_db::analytics::DriveListRow>> {
+async fn fetch_drives_rows(
+    state: &AppState,
+    q: DrivesQuery,
+) -> Result<Vec<tm_db::analytics::DriveListRow>, (StatusCode, String)> {
     let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
     let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
-    let rows = list_drives(
+    list_drives(
         &state.pool,
         &DrivesFilter {
             car_id: q.car_id,
@@ -473,8 +592,129 @@ async fn drives_list(
         },
     )
     .await
-    .map_err(db_err)?;
+    .map_err(db_err)
+}
+
+async fn drives_list(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DrivesQuery>,
+) -> ApiRes<Vec<tm_db::analytics::DriveListRow>> {
+    let rows = fetch_drives_rows(&state, q).await?;
     Ok(Json(rows))
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_owned()
+    }
+}
+
+fn fmt_opt_display<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_default()
+}
+
+fn fmt_opt_f64(v: Option<f64>, decimals: usize) -> String {
+    v.map(|x| format!("{x:.decimals$}")).unwrap_or_default()
+}
+
+fn build_csv_response(filename: &str, body: String) -> Result<Response, (StatusCode, String)> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn drives_export_csv(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DrivesQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    use std::fmt::Write as _;
+
+    let rows = fetch_drives_rows(&state, q).await?;
+    let mut out = String::with_capacity(rows.len() * 140 + 256);
+    out.push('\u{FEFF}');
+    out.push_str(
+        "drive_id,start_date,duration_min,distance,speed_avg,speed_max,power_max,\
+         start_battery_level,end_battery_level,outside_temp,consumption_kwh,efficiency,\
+         start_address,end_address\r\n",
+    );
+    for r in rows {
+        let start_s = r
+            .start_date
+            .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r",
+            fmt_opt_display(r.drive_id),
+            csv_escape(&start_s),
+            fmt_opt_display(r.duration_min),
+            fmt_opt_display(r.distance),
+            fmt_opt_display(r.speed_avg),
+            fmt_opt_display(r.speed_max),
+            fmt_opt_display(r.power_max),
+            fmt_opt_display(r.start_battery_level),
+            fmt_opt_display(r.end_battery_level),
+            fmt_opt_display(r.outside_temp),
+            fmt_opt_f64(r.consumption_kwh, 2),
+            fmt_opt_f64(r.efficiency, 3),
+            csv_escape(r.start_address.as_deref().unwrap_or("")),
+            csv_escape(r.end_address.as_deref().unwrap_or("")),
+        );
+    }
+    build_csv_response("teslamate-drives.csv", out)
+}
+
+async fn charges_export_csv(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ChargesQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    use std::fmt::Write as _;
+
+    let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
+    let rows = list_charges(&state.pool, q.car_id, from, to)
+        .await
+        .map_err(db_err)?;
+
+    let mut out = String::with_capacity(rows.len() * 120 + 256);
+    out.push('\u{FEFF}');
+    out.push_str(
+        "charge_id,start_date,end_date,duration_min,charger_type,\
+         charge_energy_added_kwh,charge_energy_used_kwh,start_battery_level,\
+         end_battery_level,outside_temp,cost,location\r\n",
+    );
+    for r in rows {
+        let start_s = r.start_date.format("%Y-%m-%d %H:%M:%S").to_string();
+        let end_s = r
+            .end_date
+            .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{},{},{},{}\r",
+            r.id,
+            csv_escape(&start_s),
+            csv_escape(&end_s),
+            fmt_opt_display(r.duration_min),
+            csv_escape(&r.charger_type),
+            fmt_opt_display(r.charge_energy_added),
+            fmt_opt_display(r.charge_energy_used),
+            fmt_opt_display(r.start_battery_level),
+            fmt_opt_display(r.end_battery_level),
+            fmt_opt_display(r.outside_temp_avg),
+            fmt_opt_display(r.cost),
+            csv_escape(r.location.as_deref().unwrap_or("")),
+        );
+    }
+    build_csv_response("teslamate-charges.csv", out)
 }
 
 async fn drive_detail(
@@ -483,6 +723,115 @@ async fn drive_detail(
 ) -> ApiRes<tm_db::analytics::ColumnarDriveTelemetry> {
     let data = get_drive_telemetry(&state.pool, id).await.map_err(db_err)?;
     Ok(Json(data))
+}
+
+fn is_valid_wgs84(lat: f64, lon: f64) -> bool {
+    lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0
+}
+
+fn fmt_gpx_time(ts_ms: i64) -> Option<String> {
+    DateTime::<Utc>::from_timestamp_millis(ts_ms)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+}
+
+fn build_drive_gpx_xml(data: &tm_db::analytics::ColumnarDriveTelemetry) -> String {
+    use std::fmt::Write as _;
+
+    let valid_indices: Vec<usize> = (0..data.ts.len())
+        .filter(|&i| {
+            matches!(
+                (data.lat.get(i).copied(), data.lon.get(i).copied()),
+                (Some(lat), Some(lon)) if is_valid_wgs84(lat, lon)
+            )
+        })
+        .collect();
+
+    let mut xml = String::with_capacity(valid_indices.len().saturating_mul(160) + 512);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str(
+        "<gpx version=\"1.1\" creator=\"teslamate-rs\" \
+         xmlns=\"http://www.topografix.com/GPX/1/1\" \
+         xmlns:tm=\"https://github.com/elvin-li/teslamate-rs/gpx/1\">\n",
+    );
+    xml.push_str("  <metadata>\n");
+    let _ = writeln!(xml, "    <name>Drive #{}</name>", data.drive_id);
+    if let Some(first_time) = valid_indices
+        .first()
+        .and_then(|&i| data.ts.get(i).copied())
+        .and_then(fmt_gpx_time)
+    {
+        let _ = writeln!(xml, "    <time>{first_time}</time>");
+    }
+    xml.push_str("  </metadata>\n");
+    xml.push_str("  <trk>\n");
+    let _ = writeln!(xml, "    <name>Drive #{}</name>", data.drive_id);
+    xml.push_str("    <trkseg>\n");
+
+    for i in valid_indices {
+        let lat = data.lat[i];
+        let lon = data.lon[i];
+        let _ = writeln!(xml, "      <trkpt lat=\"{lat:.6}\" lon=\"{lon:.6}\">");
+        if let Some(Some(ele)) = data.elev.get(i).copied() {
+            let _ = writeln!(xml, "        <ele>{ele}</ele>");
+        }
+        if let Some(time_str) = data.ts.get(i).copied().and_then(fmt_gpx_time) {
+            let _ = writeln!(xml, "        <time>{time_str}</time>");
+        }
+        let spd = data.speed.get(i).copied().flatten();
+        let pwr = data.power.get(i).copied().flatten();
+        let soc = data.soc.get(i).copied().flatten();
+        if spd.is_some() || pwr.is_some() || soc.is_some() {
+            xml.push_str("        <extensions>\n");
+            if let Some(v) = spd {
+                let _ = writeln!(xml, "          <tm:speed_kmh>{v}</tm:speed_kmh>");
+            }
+            if let Some(v) = pwr {
+                let _ = writeln!(xml, "          <tm:power_kw>{v}</tm:power_kw>");
+            }
+            if let Some(v) = soc {
+                let _ = writeln!(xml, "          <tm:soc>{v}</tm:soc>");
+            }
+            xml.push_str("        </extensions>\n");
+        }
+        xml.push_str("      </trkpt>\n");
+    }
+
+    xml.push_str("    </trkseg>\n");
+    xml.push_str("  </trk>\n");
+    xml.push_str("</gpx>\n");
+    xml
+}
+
+async fn drive_gpx(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> Result<Response, (StatusCode, String)> {
+    let data = get_drive_telemetry(&state.pool, id).await.map_err(db_err)?;
+    let has_points = !data.ts.is_empty()
+        && (0..data.ts.len()).any(|i| {
+            matches!(
+                (data.lat.get(i).copied(), data.lon.get(i).copied()),
+                (Some(lat), Some(lon)) if is_valid_wgs84(lat, lon)
+            )
+        });
+    if !has_points {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("Drive #{id} not found or has no GPS points"),
+        ));
+    }
+
+    let xml = build_drive_gpx_xml(&data);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/gpx+xml; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"teslamate-drive-{id}.gpx\""),
+        )
+        .header(header::CACHE_CONTROL, "private, max-age=300")
+        .body(Body::from(xml))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -1507,6 +1856,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
                     break;
                 }
             }
@@ -1534,22 +1884,57 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
 // Generic Grafana JSON Engine Endpoints
 // ============================================================================
 
+fn json_with_etag<T: Serialize>(
+    req_headers: &HeaderMap,
+    etag: String,
+    payload: &T,
+) -> Response {
+    if let Some(inm) = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && inm.split(',').any(|p| p.trim() == etag)
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "private, max-age=300")
+            .body(Body::empty())
+            .unwrap();
+    }
+
+    match serde_json::to_vec(payload) {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "private, max-age=300")
+            .body(Body::from(bytes))
+            .unwrap(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 async fn grafana_dashboards_list(
     State(state): State<Arc<AppState>>,
-) -> Json<Vec<DashboardListItem>> {
-    Json(state.grafana.list().await)
+    headers: HeaderMap,
+) -> Response {
+    let list = state.grafana.list().await;
+    let etag = format!("\"gf-list-v{}\"", state.grafana.catalog_version());
+    json_with_etag(&headers, etag, &list)
 }
 
 async fn grafana_dashboard_get(
     State(state): State<Arc<AppState>>,
     Path(uid): Path<String>,
-) -> ApiRes<NormalizedDashboard> {
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
     let norm = state
         .grafana
         .get_normalized(&state.pool, &uid)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    Ok(Json(norm))
+    let etag = format!("\"gf-dash-{uid}-v{}\"", state.grafana.catalog_version());
+    Ok(json_with_etag(&headers, etag, &norm))
 }
 
 async fn grafana_dashboard_query(
@@ -1852,4 +2237,245 @@ async fn cloud_prune(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::V
         "deleted_chunks": deleted_chunks,
         "kept_chunks": kept_chunks
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use axum::http::Method;
+    use clap::Parser;
+    use sqlx::postgres::PgPoolOptions;
+    use tokio::sync::{RwLock, broadcast, watch};
+    use tower::ServiceExt;
+
+    use crate::config::AppConfig;
+    use crate::grafana_store::GrafanaStore;
+
+    fn make_test_router() -> Router {
+        make_test_router_with_auth(None)
+    }
+
+    fn make_test_router_with_auth(auth_password: Option<&str>) -> Router {
+        let mut cfg = AppConfig::parse_from(["teslamate-rs"]);
+        cfg.auth_password = auth_password.map(str::to_owned);
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://127.0.0.1:1/teslamate")
+            .expect("lazy PgPool URL should parse");
+        let http = reqwest::Client::new();
+        let owner_api = tm_crypto_api::OwnerApiClient::new(http.clone(), None);
+        let geocoder = Arc::new(tm_io::OsmGeocoder::new(http.clone()));
+        let srtm = tm_io::SrtmReader::new(None);
+        let (ws_tx, _) = broadcast::channel(8);
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let state = Arc::new(AppState {
+            config: cfg,
+            pool,
+            vault: None,
+            http,
+            owner_api,
+            geocoder,
+            srtm,
+            geofences: Arc::new(RwLock::new(Vec::new())),
+            summaries: Arc::new(RwLock::new(HashMap::new())),
+            ws_tx,
+            mqtt_tx: None,
+            car_cmds: Arc::new(RwLock::new(HashMap::new())),
+            account_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            token_cache: Arc::new(RwLock::new(HashMap::new())),
+            car_bindings: Arc::new(RwLock::new(HashMap::new())),
+            actor_handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            shutdown_tx,
+            import_running: Arc::new(AtomicBool::new(false)),
+            import_message: Arc::new(RwLock::new(None)),
+            backup_running: Arc::new(AtomicBool::new(false)),
+            backup_message: Arc::new(RwLock::new(None)),
+            cloud_progress: Arc::new(RwLock::new(CloudBackupProgress::default())),
+            grafana: Arc::new(GrafanaStore::load(None)),
+        });
+
+        build_router(state)
+    }
+
+    #[test]
+    fn build_drive_gpx_xml_emits_valid_gpx_1_1() {
+        let data = tm_db::analytics::ColumnarDriveTelemetry {
+            drive_id: 42,
+            ts: vec![1_700_000_000_000, 1_700_000_005_000, 1_700_000_010_000],
+            lat: vec![24.480501, f64::NAN, 24.481234],
+            lon: vec![118.183333, 118.184, 200.0],
+            elev: vec![Some(18), Some(20), Some(22)],
+            speed: vec![Some(64), Some(70), Some(72)],
+            power: vec![Some(15), None, Some(10)],
+            soc: vec![Some(78), Some(78), Some(77)],
+            ..Default::default()
+        };
+
+        let xml = build_drive_gpx_xml(&data);
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(xml.contains("<gpx version=\"1.1\" creator=\"teslamate-rs\""));
+        assert!(xml.contains("<name>Drive #42</name>"));
+        assert!(xml.contains("<trkpt lat=\"24.480501\" lon=\"118.183333\">"));
+        assert!(xml.contains("<ele>18</ele>"));
+        assert!(xml.contains("<time>2023-11-14T22:13:20Z</time>"));
+        assert!(xml.contains("<tm:speed_kmh>64</tm:speed_kmh>"));
+        assert!(xml.contains("<tm:power_kw>15</tm:power_kw>"));
+        assert!(xml.contains("<tm:soc>78</tm:soc>"));
+        // Invalid NaN / out-of-range longitude points are excluded
+        assert_eq!(xml.matches("<trkpt ").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn health_liveness_returns_200() {
+        let app = make_test_router();
+        for path in ["/api/health", "/health"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "path {path}");
+            let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["status"], "ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn health_ready_returns_503_when_db_unreachable() {
+        let app = make_test_router();
+        for path in ["/health/ready", "/api/health/ready"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "path {path}");
+            let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["status"], "degraded");
+            assert_eq!(v["db"], "error");
+        }
+    }
+
+    #[tokio::test]
+    async fn spa_does_not_shadow_unknown_api_or_asset_routes() {
+        let app = make_test_router();
+        for path in ["/api/does-not-exist", "/assets/missing.js"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "path {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn spa_client_route_falls_back_to_index_html() {
+        let app = make_test_router();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/dashboards/drives")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ct = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/html"), "unexpected content-type: {ct}");
+    }
+
+    #[test]
+    fn csv_escape_handles_commas_quotes_and_newlines() {
+        assert_eq!(csv_escape("Home"), "Home");
+        assert_eq!(csv_escape("Xiamen, Fujian"), "\"Xiamen, Fujian\"");
+        assert_eq!(csv_escape("He said \"Hi\""), "\"He said \"\"Hi\"\"\"");
+        assert_eq!(csv_escape("Line1\nLine2"), "\"Line1\nLine2\"");
+    }
+
+    #[tokio::test]
+    async fn grafana_dashboards_list_supports_etag_304() {
+        let app = make_test_router();
+        let req1 = Request::builder()
+            .method(Method::GET)
+            .uri("/api/grafana/dashboards")
+            .body(Body::empty())
+            .unwrap();
+        let res1 = app.clone().oneshot(req1).await.unwrap();
+        assert_eq!(res1.status(), StatusCode::OK);
+        let etag = res1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag header should be present")
+            .to_owned();
+
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("/api/grafana/dashboards")
+            .header(header::IF_NONE_MATCH, etag)
+            .body(Body::empty())
+            .unwrap();
+        let res2 = app.oneshot(req2).await.unwrap();
+        assert_eq!(res2.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn basic_auth_protects_routes_but_allows_health_probes() {
+        use base64::Engine as _;
+
+        let app = make_test_router_with_auth(Some("secret123"));
+
+        // Health probes stay exempt even when Basic Auth is enabled
+        for path in ["/health", "/health/ready", "/api/health", "/api/health/ready"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_ne!(res.status(), StatusCode::UNAUTHORIZED, "path {path}");
+        }
+
+        // Protected route without credentials -> 401
+        let unauth_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/grafana/dashboards")
+            .body(Body::empty())
+            .unwrap();
+        let unauth_res = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
+        assert!(unauth_res.headers().contains_key(header::WWW_AUTHENTICATE));
+
+        // Wrong password -> 401
+        let bad_tok = base64::engine::general_purpose::STANDARD.encode("admin:wrong");
+        let bad_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/grafana/dashboards")
+            .header(header::AUTHORIZATION, format!("Basic {bad_tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let bad_res = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_res.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid credentials -> 200
+        let ok_tok = base64::engine::general_purpose::STANDARD.encode("admin:secret123");
+        let ok_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/grafana/dashboards")
+            .header(header::AUTHORIZATION, format!("Basic {ok_tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let ok_res = app.oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+    }
 }

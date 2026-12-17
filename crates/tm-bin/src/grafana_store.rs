@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -232,6 +233,7 @@ pub struct GrafanaStore {
     override_dir: Option<PathBuf>,
     catalog: RwLock<HashMap<String, CatalogEntry>>,
     norm_cache: RwLock<HashMap<String, CachedNorm>>,
+    version: AtomicU64,
     pub cache: DashCache,
 }
 
@@ -246,8 +248,13 @@ impl GrafanaStore {
             override_dir,
             catalog: RwLock::new(catalog),
             norm_cache: RwLock::new(HashMap::new()),
+            version: AtomicU64::new(1),
             cache: DashCache::new(),
         }
+    }
+
+    pub fn catalog_version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 
     pub async fn reload_overrides(&self) {
@@ -259,6 +266,7 @@ impl GrafanaStore {
         *self.catalog.write().await = fresh;
         self.norm_cache.write().await.clear();
         self.cache.clear().await;
+        self.version.fetch_add(1, Ordering::Release);
     }
 
     pub async fn evict_expired(&self) -> usize {
@@ -455,6 +463,7 @@ impl GrafanaStore {
             );
         }
         self.cache.clear().await;
+        self.version.fetch_add(1, Ordering::Release);
         Ok(meta)
     }
 

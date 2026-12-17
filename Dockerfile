@@ -6,10 +6,20 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
-# Stage 2: Static musl release binary with compile-time Brotli-11 embedded assets
-FROM rust:1-alpine AS rust-builder
+# Stage 2a: cargo-chef base & dependency recipe planner
+FROM lukemathwalker/cargo-chef:latest-rust-1-alpine AS chef
 RUN apk add --no-cache musl-dev
 WORKDIR /app
+
+FROM chef AS planner
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+RUN cargo chef prepare --recipe-path recipe.json
+
+# Stage 2b: Cook cached dependencies, then build static musl release binary
+FROM chef AS rust-builder
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY migrations_ecto/ ./migrations_ecto/
 COPY dashboards_builtin/ ./dashboards_builtin/
@@ -23,4 +33,6 @@ FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata postgresql17-client
 COPY --from=rust-builder /app/target/release/teslamate-rs /usr/local/bin/teslamate-rs
 EXPOSE 4000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -qO- "http://127.0.0.1:${PORT:-4000}/health/ready" >/dev/null 2>&1 || exit 1
 ENTRYPOINT ["/usr/local/bin/teslamate-rs"]

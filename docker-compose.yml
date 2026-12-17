@@ -70,11 +70,19 @@ services:
       IMPORT_DIR: /import
       TZ: ${TZ:-Asia/Shanghai}
       PORT: ${PORT:-4000}
+      AUTH_USERNAME: ${AUTH_USERNAME:-admin}
+      AUTH_PASSWORD: ${AUTH_PASSWORD:-}
     volumes:
       - ./backups:/backups
       - ./import:/import
     ports:
       - "${PORT:-4000}:${PORT:-4000}"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- \"http://127.0.0.1:$${PORT:-4000}/health/ready\" >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     cap_drop:
       - ALL
     read_only: true
