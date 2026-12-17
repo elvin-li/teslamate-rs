@@ -585,7 +585,17 @@ fn process_vehicle_data(
                 effects.push(Effect::FlushPositions);
                 effects.push(Effect::CloseDrive { drive_id: did });
             }
-            if let Some(start_snapshot) = last_snap {
+            if let Some(mut start_snapshot) = last_snap {
+                if let Some(min_ts) = state.last_stream_ts_ms {
+                    let clamped_ts = start_snapshot.timestamp_ms.map_or(min_ts, |t| t.max(min_ts));
+                    start_snapshot.timestamp_ms = Some(clamped_ts);
+                    start_snapshot.charge.timestamp_ms = Some(
+                        start_snapshot
+                            .charge
+                            .timestamp_ms
+                            .map_or(min_ts, |t| t.max(min_ts)),
+                    );
+                }
                 effects.push(Effect::RecordOfflineCharge {
                     start_snapshot,
                     end_snapshot: Box::new(data.clone()),

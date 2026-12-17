@@ -198,6 +198,17 @@
             ],
             "limit": 50
           }
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "TeslaMate"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  p.latitude,\n  p.longitude,\n  '⚡ ' || COALESCE(\n    g.name,\n    NULLIF(CONCAT_WS(', ', COALESCE(a.name, NULLIF(CONCAT_WS(' ', a.road, a.house_number), '')), COALESCE(a.city, a.neighbourhood)), ''),\n    'Charging'\n  ) || ' (+' || ROUND(COALESCE(cp.charge_energy_added, 0)::numeric, 1) || ' kWh · ' || COALESCE(cp.duration_min, 0) || ' min)' AS location,\n  COALESCE(cp.charge_energy_added, 0)::float8 AS energy_kwh\nFROM charging_processes cp\nJOIN positions p ON p.id = cp.position_id\nLEFT JOIN geofences g ON g.id = cp.geofence_id\nLEFT JOIN addresses a ON a.id = cp.address_id\nWHERE cp.car_id = $car_id\n  AND $__timeFilter(cp.start_date)\nORDER BY cp.start_date ASC",
+          "refId": "B"
         }
       ],
       "transparent": true,

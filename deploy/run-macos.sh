@@ -8,7 +8,7 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PARENT_DIR="$(cd "$REPO_DIR/.." && pwd)"
 PARENT_ENV="$PARENT_DIR/.env"
 
-export PATH="/opt/homebrew/opt/postgresql@17/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="/opt/homebrew/opt/postgresql@19/bin:/opt/homebrew/opt/postgresql@18/bin:/opt/homebrew/opt/postgresql@17/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 if [[ -f "$PARENT_ENV" ]]; then
   set -a

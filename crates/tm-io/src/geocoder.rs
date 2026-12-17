@@ -87,36 +87,62 @@ impl OsmGeocoder {
         let parsed: NominatimResponse = serde_json::from_value(raw_val.clone()).ok()?;
         let addr = parsed.address.as_ref();
         let city = addr.and_then(|a| {
-            a.city
-                .clone()
-                .or_else(|| a.town.clone())
-                .or_else(|| a.municipality.clone())
-                .or_else(|| a.village.clone())
+            non_empty(a.city.clone())
+                .or_else(|| non_empty(a.town.clone()))
+                .or_else(|| non_empty(a.municipality.clone()))
+                .or_else(|| non_empty(a.village.clone()))
         });
 
         let saved = upsert_address(
             pool,
             &NewAddress {
-                display_name: parsed.display_name,
+                display_name: non_empty(parsed.display_name),
                 latitude: Some(lat),
                 longitude: Some(lon),
-                name: parsed.name,
-                house_number: addr.and_then(|a| a.house_number.clone()),
-                road: addr.and_then(|a| a.road.clone()),
-                neighbourhood: addr.and_then(|a| a.neighbourhood.clone()),
+                name: non_empty(parsed.name),
+                house_number: addr.and_then(|a| non_empty(a.house_number.clone())),
+                road: addr.and_then(|a| non_empty(a.road.clone())),
+                neighbourhood: addr.and_then(|a| non_empty(a.neighbourhood.clone())),
                 city,
-                county: addr.and_then(|a| a.county.clone()),
-                postcode: addr.and_then(|a| a.postcode.clone()),
-                state: addr.and_then(|a| a.state.clone()),
-                state_district: addr.and_then(|a| a.state_district.clone()),
-                country: addr.and_then(|a| a.country.clone()),
+                county: addr.and_then(|a| non_empty(a.county.clone())),
+                postcode: addr.and_then(|a| non_empty(a.postcode.clone())),
+                state: addr.and_then(|a| non_empty(a.state.clone())),
+                state_district: addr.and_then(|a| non_empty(a.state_district.clone())),
+                country: addr.and_then(|a| non_empty(a.country.clone())),
                 raw: Some(raw_val),
                 osm_id: parsed.osm_id,
-                osm_type: parsed.osm_type,
+                osm_type: non_empty(parsed.osm_type),
             },
         )
         .await
         .ok()?;
         Some(saved.id)
+    }
+}
+
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::non_empty;
+
+    #[test]
+    fn non_empty_normalizes_blank_and_whitespace() {
+        assert_eq!(non_empty(None), None);
+        assert_eq!(non_empty(Some(String::new())), None);
+        assert_eq!(non_empty(Some("   \t ".to_owned())), None);
+        assert_eq!(
+            non_empty(Some("  Huarong Road  ".to_owned())),
+            Some("Huarong Road".to_owned())
+        );
     }
 }

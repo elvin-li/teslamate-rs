@@ -25,13 +25,13 @@ interface Props {
   selectedCarId: number;
   resolvedTheme?: 'light' | 'dark';
   styleTheme: string;
-  density: 'comfortable' | 'compact';
+  density: 'comfortable' | 'compact' | 'large';
   navLayout: 'sidebar' | 'classic';
   defaultGcj: boolean;
   lang: Lang;
   onChangeLang: (lang: Lang) => Promise<void>;
   onChangeStyleTheme: (style: string) => void;
-  onChangeDensity: (d: 'comfortable' | 'compact') => void;
+  onChangeDensity: (d: 'comfortable' | 'compact' | 'large') => void;
   onChangeNavLayout: (l: 'sidebar' | 'classic') => void;
   onChangeDefaultGcj: (gcj: boolean) => void;
   onSelectCarId: (carId: number) => void;
@@ -570,6 +570,14 @@ export function SettingsView({
                   >
                     {t(lang, 'set.density_compact')}
                   </button>
+                  <button
+                    type="button"
+                    aria-pressed={density === 'large'}
+                    class={`tm-segmented-btn ${density === 'large' ? 'is-active' : ''}`}
+                    onClick={() => onChangeDensity('large')}
+                  >
+                    {t(lang, 'set.density_large')}
+                  </button>
                 </div>
               </div>
             </div>
@@ -686,6 +694,54 @@ export function SettingsView({
               </div>
             </div>
           </div>
+
+          {bootstrap.mqtt_status && (
+            <div class="box">
+              <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-2" style={{ gap: '0.5rem' }}>
+                <h2 class="title is-5 mb-0">{t(lang, 'mqtt.title')}</h2>
+                <span
+                  class={`tag is-small ${
+                    !bootstrap.mqtt_status.enabled
+                      ? ''
+                      : bootstrap.mqtt_status.connected
+                      ? 'is-success is-light'
+                      : 'is-warning is-light'
+                  }`}
+                >
+                  <span
+                    class={`ws-dot mr-1 ${bootstrap.mqtt_status.connected ? 'is-online' : 'is-offline'}`}
+                    style={!bootstrap.mqtt_status.enabled ? { background: 'var(--tm-muted)' } : undefined}
+                  />
+                  {!bootstrap.mqtt_status.enabled
+                    ? t(lang, 'mqtt.disabled')
+                    : bootstrap.mqtt_status.connected
+                    ? t(lang, 'mqtt.connected')
+                    : t(lang, 'mqtt.disconnected')}
+                </span>
+              </div>
+              <div class="is-flex is-flex-wrap-wrap is-size-7 has-text-grey" style={{ gap: '1.25rem' }}>
+                <span>
+                  {t(lang, 'mqtt.broker')}: <strong class="is-tabular">{bootstrap.mqtt_status.host}:{bootstrap.mqtt_status.port}</strong>
+                </span>
+                <span>
+                  {bootstrap.mqtt_status.discovery_enabled ? t(lang, 'mqtt.ha_on') : t(lang, 'mqtt.ha_off')}
+                </span>
+                <span>
+                  {t(lang, 'mqtt.last_pub')}:{' '}
+                  <strong class="is-tabular">
+                    {bootstrap.mqtt_status.last_publish_unix
+                      ? new Date(bootstrap.mqtt_status.last_publish_unix * 1000).toLocaleString()
+                      : t(lang, 'mqtt.never')}
+                  </strong>
+                </span>
+              </div>
+              {bootstrap.mqtt_status.last_error && (
+                <p class="is-size-7 has-text-danger mt-2">
+                  {t(lang, 'mqtt.err')}: {bootstrap.mqtt_status.last_error}
+                </p>
+              )}
+            </div>
+          )}
         </div>
       )}
 

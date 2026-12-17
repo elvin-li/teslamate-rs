@@ -1,8 +1,21 @@
 import { useEffect, useState } from 'preact/hooks';
-import { api, Geofence } from '../lib/api';
+import { api, Geofence, TariffRuleInput } from '../lib/api';
 import { useLiveSummaries } from '../lib/liveStore';
 import { OsmMap } from '../components/GrafanaWidgets';
 import { Lang, t } from '../lib/i18n';
+
+function minToTime(m: number): string {
+  const clamped = ((Math.round(m) % 1440) + 1440) % 1440;
+  const h = String(Math.floor(clamped / 60)).padStart(2, '0');
+  const min = String(clamped % 60).padStart(2, '0');
+  return `${h}:${min}`;
+}
+
+function timeToMin(v: string): number {
+  const [h, m] = v.split(':').map((x) => Number(x));
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return 0;
+  return Math.max(0, Math.min(1439, h * 60 + m));
+}
 
 interface Props {
   geofences: Geofence[];
@@ -33,6 +46,62 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
   }));
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [touRules, setTouRules] = useState<TariffRuleInput[]>([]);
+  const [touBusy, setTouBusy] = useState(false);
+  const [touRecalc, setTouRecalc] = useState(true);
+
+  useEffect(() => {
+    if (editId == null) {
+      setTouRules([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getGeofenceTariffs(editId)
+      .then((res) => {
+        if (!cancelled) setTouRules(res.rules || []);
+      })
+      .catch(() => {
+        if (!cancelled) setTouRules([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editId]);
+
+  function applyPeakValleyPreset() {
+    setTouRules([
+      {
+        label: lang === 'zh' ? '谷电 (夜间)' : 'Off-Peak',
+        start_minute: 22 * 60,
+        end_minute: 8 * 60,
+        cost_per_kwh: 0.35,
+        days_mask: 127,
+      },
+      {
+        label: lang === 'zh' ? '峰电 (日间)' : 'Peak',
+        start_minute: 8 * 60,
+        end_minute: 22 * 60,
+        cost_per_kwh: 0.65,
+        days_mask: 127,
+      },
+    ]);
+  }
+
+  async function saveTouRules() {
+    if (editId == null) return;
+    setTouBusy(true);
+    setMsg(null);
+    try {
+      const res = await api.saveGeofenceTariffs(editId, touRules, touRecalc);
+      setTouRules(res.rules || []);
+      setMsg(t(lang, 'geo.tou_saved', { n: res.rules.length, r: res.recalculated }));
+    } catch (er: any) {
+      setMsg(er?.message || String(er));
+    } finally {
+      setTouBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!initialRoute) return;
@@ -275,6 +344,128 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
               )}
             </div>
           </form>
+
+          {editId != null && (
+            <div class="box mt-3">
+              <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-2" style={{ gap: '0.4rem' }}>
+                <h3 class="title is-6 mb-0">{t(lang, 'geo.tou_title')}</h3>
+                <div class="buttons mb-0">
+                  <button type="button" class="button is-small is-light" onClick={applyPeakValleyPreset}>
+                    {t(lang, 'geo.tou_preset_cn')}
+                  </button>
+                  <button
+                    type="button"
+                    class="button is-small is-light"
+                    onClick={() =>
+                      setTouRules([
+                        ...touRules,
+                        { label: '', start_minute: 0, end_minute: 480, cost_per_kwh: 0.5, days_mask: 127 },
+                      ])
+                    }
+                  >
+                    {t(lang, 'geo.tou_add')}
+                  </button>
+                </div>
+              </div>
+              <p class="is-size-7 has-text-grey mb-2">{t(lang, 'geo.tou_desc')}</p>
+
+              {touRules.length === 0 ? (
+                <p class="is-size-7 has-text-grey mb-2">{t(lang, 'geo.tou_empty')}</p>
+              ) : (
+                <div class="mb-2" style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                  {touRules.map((rule, idx) => (
+                    <div
+                      key={idx}
+                      class="is-flex is-flex-wrap-wrap is-align-items-center"
+                      style={{ gap: '0.35rem' }}
+                    >
+                      <input
+                        type="text"
+                        class="input is-small"
+                        style={{ flex: '1 1 5.5rem', minWidth: '5rem' }}
+                        placeholder={t(lang, 'geo.tou_label')}
+                        value={rule.label}
+                        onInput={(e) => {
+                          const next = [...touRules];
+                          next[idx] = { ...rule, label: (e.target as HTMLInputElement).value };
+                          setTouRules(next);
+                        }}
+                      />
+                      <input
+                        type="time"
+                        class="input is-small is-tabular"
+                        style={{ width: '6.2rem' }}
+                        title={t(lang, 'geo.tou_start')}
+                        value={minToTime(rule.start_minute)}
+                        onChange={(e) => {
+                          const next = [...touRules];
+                          next[idx] = { ...rule, start_minute: timeToMin((e.target as HTMLInputElement).value) };
+                          setTouRules(next);
+                        }}
+                      />
+                      <span class="is-size-7 has-text-grey">→</span>
+                      <input
+                        type="time"
+                        class="input is-small is-tabular"
+                        style={{ width: '6.2rem' }}
+                        title={t(lang, 'geo.tou_end')}
+                        value={minToTime(rule.end_minute)}
+                        onChange={(e) => {
+                          const next = [...touRules];
+                          next[idx] = { ...rule, end_minute: timeToMin((e.target as HTMLInputElement).value) };
+                          setTouRules(next);
+                        }}
+                      />
+                      <input
+                        type="number"
+                        step="0.001"
+                        min="0"
+                        class="input is-small is-tabular"
+                        style={{ width: '5.2rem' }}
+                        title={t(lang, 'geo.tou_rate')}
+                        value={rule.cost_per_kwh}
+                        onInput={(e) => {
+                          const next = [...touRules];
+                          next[idx] = {
+                            ...rule,
+                            cost_per_kwh: Math.max(0, Number((e.target as HTMLInputElement).value) || 0),
+                          };
+                          setTouRules(next);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class="button is-small is-danger is-light"
+                        onClick={() => setTouRules(touRules.filter((_, i) => i !== idx))}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mt-2" style={{ gap: '0.5rem' }}>
+                <label class="checkbox is-size-7">
+                  <input
+                    type="checkbox"
+                    class="mr-1"
+                    checked={touRecalc}
+                    onChange={(e) => setTouRecalc((e.target as HTMLInputElement).checked)}
+                  />
+                  {t(lang, 'geo.tou_recalc')}
+                </label>
+                <button
+                  type="button"
+                  disabled={touBusy}
+                  class={`button is-small is-link ${touBusy ? 'is-loading' : ''}`}
+                  onClick={saveTouRules}
+                >
+                  {t(lang, 'geo.tou_save')}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         <div class="column is-7">

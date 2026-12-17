@@ -1,17 +1,84 @@
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS, Transport};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::Serialize;
 use tm_core::VehicleSummary;
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::home_assistant::{build_device_discovery_message, legacy_discovery_topics};
 
 const OFFLINE_BUFFER_SIZE: usize = 1024;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MqttStatusSnapshot {
+    pub enabled: bool,
+    pub connected: bool,
+    pub host: String,
+    pub port: u16,
+    pub discovery_enabled: bool,
+    pub last_publish_unix: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+pub struct MqttStatus {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub discovery_enabled: bool,
+    pub connected: AtomicBool,
+    pub last_publish_unix: AtomicI64,
+    pub last_error: RwLock<Option<String>>,
+}
+
+impl MqttStatus {
+    pub fn disabled(host: String, port: u16, discovery_enabled: bool) -> Self {
+        Self {
+            enabled: false,
+            host,
+            port,
+            discovery_enabled,
+            connected: AtomicBool::new(false),
+            last_publish_unix: AtomicI64::new(0),
+            last_error: RwLock::new(None),
+        }
+    }
+
+    pub fn enabled(host: String, port: u16, discovery_enabled: bool) -> Self {
+        Self {
+            enabled: true,
+            host,
+            port,
+            discovery_enabled,
+            connected: AtomicBool::new(false),
+            last_publish_unix: AtomicI64::new(0),
+            last_error: RwLock::new(None),
+        }
+    }
+
+    pub fn mark_published(&self) {
+        self.last_publish_unix
+            .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+    }
+
+    pub async fn snapshot(&self) -> MqttStatusSnapshot {
+        let lp = self.last_publish_unix.load(Ordering::Relaxed);
+        MqttStatusSnapshot {
+            enabled: self.enabled,
+            connected: self.connected.load(Ordering::Relaxed),
+            host: self.host.clone(),
+            port: self.port,
+            discovery_enabled: self.discovery_enabled,
+            last_publish_unix: (lp > 0).then_some(lp),
+            last_error: self.last_error.read().await.clone(),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct MqttConfig {
@@ -390,6 +457,7 @@ pub fn spawn_mqtt_client(
     mut summary_rx: mpsc::Receiver<VehicleSummary>,
     cmd_tx: mpsc::Sender<MqttCommand>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    status: Arc<MqttStatus>,
 ) -> tokio::task::JoinHandle<()> {
     let client_id = format!("teslamate-rs-{}", std::process::id());
     let mut opts = MqttOptions::new(client_id, &cfg.host, cfg.port);
@@ -419,6 +487,7 @@ pub fn spawn_mqtt_client(
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
+                        status.connected.store(false, Ordering::Relaxed);
                         let _ = client.disconnect().await;
                         info!("MQTT client disconnected gracefully");
                         break;
@@ -429,6 +498,8 @@ pub fn spawn_mqtt_client(
                         Ok(Event::Incoming(Incoming::ConnAck(_))) => {
                             info!(host = %cfg.host, port = cfg.port, "MQTT connected");
                             connected = true;
+                            status.connected.store(true, Ordering::Relaxed);
+                            *status.last_error.write().await = None;
                             dirty.clear();
                             discovery_dirty.clear();
                             let _ = client.subscribe(&sub_topic, QoS::AtLeastOnce).await;
@@ -447,7 +518,9 @@ pub fn spawn_mqtt_client(
                                             retain: true,
                                             qos: 1,
                                         };
-                                        publish_or_queue(&client, &mut offline_buf, connected, msg);
+                                        if publish_or_queue(&client, &mut offline_buf, connected, msg) {
+                                            status.mark_published();
+                                        }
                                     }
                                 }
                             }
@@ -456,6 +529,7 @@ pub fn spawn_mqtt_client(
                                     offline_buf.push_front(msg);
                                     break;
                                 }
+                                status.mark_published();
                             }
                         }
                         Ok(Event::Incoming(Incoming::Publish(pub_msg))) => {
@@ -470,6 +544,8 @@ pub fn spawn_mqtt_client(
                                 warn!(error = %e, "MQTT connection error");
                             }
                             connected = false;
+                            status.connected.store(false, Ordering::Relaxed);
+                            *status.last_error.write().await = Some(e.to_string());
                             tokio::time::sleep(Duration::from_secs(5)).await;
                         }
                     }
@@ -484,7 +560,9 @@ pub fn spawn_mqtt_client(
                                     retain: true,
                                     qos: 1,
                                 };
-                                publish_or_queue(&client, &mut offline_buf, connected, msg);
+                                if publish_or_queue(&client, &mut offline_buf, connected, msg) {
+                                    status.mark_published();
+                                }
                             }
                         }
                         let (topic, payload) = build_device_discovery_message(&cfg, &summary);
@@ -495,7 +573,9 @@ pub fn spawn_mqtt_client(
                                 retain: true,
                                 qos: 1,
                             };
-                            publish_or_queue(&client, &mut offline_buf, connected, msg);
+                            if publish_or_queue(&client, &mut offline_buf, connected, msg) {
+                                status.mark_published();
+                            }
                         }
                         last_summaries.insert(summary.car_id, summary.clone());
                     }
@@ -507,7 +587,9 @@ pub fn spawn_mqtt_client(
                         &mut dirty,
                     );
                     for msg in msgs {
-                        publish_or_queue(&client, &mut offline_buf, connected, msg);
+                        if publish_or_queue(&client, &mut offline_buf, connected, msg) {
+                            status.mark_published();
+                        }
                     }
                 }
             }
@@ -520,16 +602,20 @@ fn publish_or_queue(
     offline_buf: &mut VecDeque<OutgoingMessage>,
     connected: bool,
     msg: OutgoingMessage,
-) {
+) -> bool {
     if connected {
         if client
             .try_publish(&msg.topic, QoS::AtLeastOnce, msg.retain, msg.payload.as_bytes())
             .is_err()
         {
             push_offline(offline_buf, msg);
+            false
+        } else {
+            true
         }
     } else {
         push_offline(offline_buf, msg);
+        false
     }
 }
 

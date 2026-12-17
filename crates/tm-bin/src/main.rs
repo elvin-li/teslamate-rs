@@ -60,6 +60,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     // Native Ecto schema_migrations runner (never creates _sqlx_migrations)
     run_migrations(&pool).await?;
     ensure_multi_account_schema(&pool).await?;
+    tm_db::tariffs::ensure_tou_tariff_schema(&pool).await?;
 
     let vault = cfg
         .encryption_key
@@ -107,6 +108,19 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(("km", "C", "bar"));
 
     let (mqtt_cmd_tx, mqtt_cmd_rx) = mpsc::channel(32);
+    let mqtt_status = Arc::new(if cfg.disable_mqtt {
+        tm_io::MqttStatus::disabled(
+            cfg.mqtt_host.clone(),
+            cfg.mqtt_port,
+            cfg.mqtt_home_assistant_discovery,
+        )
+    } else {
+        tm_io::MqttStatus::enabled(
+            cfg.mqtt_host.clone(),
+            cfg.mqtt_port,
+            cfg.mqtt_home_assistant_discovery,
+        )
+    });
     let (mqtt_tx, mqtt_handle) = if cfg.disable_mqtt {
         (None, None)
     } else {
@@ -123,6 +137,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
             rx,
             mqtt_cmd_tx,
             shutdown_rx.clone(),
+            Arc::clone(&mqtt_status),
         );
         (Some(tx), Some(h))
     };
@@ -144,6 +159,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         summaries: Arc::new(RwLock::new(HashMap::new())),
         ws_tx,
         mqtt_tx,
+        mqtt_status,
         car_cmds: Arc::new(RwLock::new(HashMap::new())),
         account_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         token_cache: Arc::new(RwLock::new(HashMap::new())),

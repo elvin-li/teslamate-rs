@@ -161,11 +161,12 @@ export function GeomapPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
             Number.isFinite(mVal) && mVal > 0
               ? Math.round(5 + Math.sqrt(mVal / maxMetric) * 11)
               : 6;
+          const isChargeStop = rawLbl.startsWith('⚡');
           builtPins.push({
             lat,
             lon,
             label: trimTrailingComma(rawLbl) || `${lat.toFixed(4)}, ${lon.toFixed(4)}`,
-            color: chartPalette[fi % chartPalette.length],
+            color: isChargeStop ? '#059669' : chartPalette[fi % chartPalette.length],
             radiusPx,
           });
         }

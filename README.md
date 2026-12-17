@@ -90,7 +90,7 @@ Alongside the **Classic Blue (`default`)** Light & Dark theme shown in the hero 
 
 ### 1. Built-In Web Cockpit & All 24 Official Dashboards
 - **No external Grafana required**: Parses and executes all **24 official TeslaMate Grafana JSON dashboards** plus a native **Monthly Report** directly against PostgreSQL using read-only transactions and columnar DataFrames, plus supports importing custom Grafana JSON dashboards under **Settings → Advanced**.
-- **Two Navigation Modes**: Switch anytime between the high-efficiency **Collapsible Sidebar** (all 24 dashboards one click away) and the **Classic Top Navbar** layout.
+- **Two Navigation Modes**: Switch anytime between the high-efficiency **Collapsible Sidebar** (all 25 dashboards one click away) and the **Classic Top Navbar** layout.
 - **Interactive Telemetry**: Live WebSocket (`ws/live`) vehicle card with centered 4-tire TPMS readout, range projection, synced **ECharts 6 + Leaflet Canvas** telemetry scrubber on Drive Details (`Period Aggregate` or `Single Drive`), and inline per-session cost/kWh editing on Charges.
 
 <details>

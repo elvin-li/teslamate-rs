@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+- **Time-of-Use (TOU) Geofence Tariffs (Issue #4454)**: Added non-intrusive `tm_geofence_tariffs` table (foreign-key `ON DELETE CASCADE`), overnight-capable segment billing (`crates/tm-db/src/tariffs.rs`), automatic cost application on charge completion in `actor.rs`, `GET/PUT /api/geofences/{id}/tariffs` with validation and historical recalculation, and an in-form TOU editor in `GeofencesView` (including a one-click 22:00–08:00 peak/off-peak preset).
+- **Live MQTT / Home Assistant Status (Issue #5639)**: Tracked broker connectivity, host/port, HA discovery flag, last publish timestamp, and last error in `tm-io::MqttStatus`, exposed `mqtt_status` via `/api/bootstrap`, and rendered live status indicators in `SettingsView` and the sidebar footer.
+- **25th Built-in Dashboard (`Tire Pressure`) & Trip Charging Stops**: Added upstream `tire-pressure.json` (PR #5867) with sidebar navigation icon and ZH/EN localization, and overlaid `⚡` charging-stop markers on the `Trip` geomap (Issue #4994).
+- **Upstream Core, SQL & Geocoder Fixes**: Replaced `first_value`/`last_value` window sort in `close_drive_aggregate.sql` with `MIN`/`MAX` odometer (PR #5637); honored `retry_after` on `StreamInactive` in `Suspended` (PR #6087); clamped `RecordOfflineCharge` `start_snapshot` timestamps `>= last_stream_ts_ms` (PR #6092); added `OFFSET 0` planner fences in `charges.json` & `battery-health.json` (PR #5928); computed `Ø Speed` from `drives` in `drive-details.json` (PR #5499); normalized blank Nominatim address strings to `NULL` in `geocoder.rs` plus a frontend leading-comma guard to eliminate `, City` artifacts.
+- **6 Harmonious Themes, Larger Typography & Database Info Layout**: Refined 6 cohesive Light/Dark palettes (`default`, `graphite`, `ocean` Sea Salt Mist, `forest` Matcha Mint, `sunset` Peach Macaron, plus new `lavender` Macaron Lavender), enlarged base `rem`/`--tm-fs-*` typography for `compact` and `comfortable` modes, added a 3rd `large` (Easy Reading) density mode, and re-laid out `database-info.json` (`jchmDbInfo`) with explicit titles, full-width `Indexes` & SQL statement tables, and ellipsis clipping with hover tooltips (`.gf-cell-clip`).
+- **macOS Local Runner**: Updated `deploy/run-macos.sh` to prefer Homebrew `postgresql@19` and `postgresql@18` binaries ahead of `postgresql@17`.
+
 ## 0.7.5
 
 - **GPX 1.1 & CSV Track/Record Exports**: Added `GET /api/drives/{id}/gpx` (WGS-84 track points with `<ele>`, UTC `<time>`, and `<tm:speed_kmh>`/`<tm:power_kw>`/`<tm:soc>` extensions) plus toolbar download buttons on Drive Details and native Drive views, and UTF-8 BOM RFC-4180 CSV exports (`GET /api/drives/export.csv` and `GET /api/charges/export.csv`) with toolbar buttons on Drives (`Y8upc6ZRk`) and Charges (`TSmNYvRRk`).

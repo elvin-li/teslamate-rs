@@ -14,19 +14,19 @@ export interface ThemePalette {
 
 export type ThemeColors = ThemePalette;
 
-const DEFAULT_PALETTE = ['#2563eb', '#0d9488', '#64748b', '#6366f1', '#d97706', '#94a3b8'];
+const DEFAULT_PALETTE = ['#1e4ed8', '#0f766e', '#475569', '#6366f1', '#b45309', '#94a3b8'];
 
 function readThemePalette(): ThemePalette {
   if (typeof document === 'undefined') {
     return {
       isDark: true,
-      text: '#e2e8f0',
-      muted: '#94a3b8',
-      grid: 'rgba(148, 163, 184, 0.14)',
-      accent: '#14b8a6',
-      bg: '#0e1219',
-      surface: '#181e28',
-      border: '#2e3848',
+      text: '#eef2f8',
+      muted: '#8b97ab',
+      grid: 'rgba(255, 255, 255, 0.05)',
+      accent: '#5b9bff',
+      bg: '#090b10',
+      surface: '#11141c',
+      border: 'rgba(255, 255, 255, 0.08)',
       palette: DEFAULT_PALETTE,
     };
   }
@@ -39,13 +39,13 @@ function readThemePalette(): ThemePalette {
     .filter((v) => v.length > 0);
   return {
     isDark,
-    text: pick('--tm-text', isDark ? '#e2e8f0' : '#0f172a'),
-    muted: pick('--tm-muted', isDark ? '#94a3b8' : '#64748b'),
-    grid: pick('--tm-border-subtle', pick('--tm-grid-line', isDark ? 'rgba(148,163,184,0.14)' : 'rgba(15,23,42,0.08)')),
-    accent: pick('--tm-accent', isDark ? '#14b8a6' : '#0d9488'),
-    bg: pick('--tm-bg', isDark ? '#0e1219' : '#f7f9fc'),
-    surface: pick('--tm-surface', isDark ? '#181e28' : '#ffffff'),
-    border: pick('--tm-border', isDark ? '#2e3848' : '#e2e8f0'),
+    text: pick('--tm-text', isDark ? '#eef2f8' : '#0f172a'),
+    muted: pick('--tm-muted', isDark ? '#8b97ab' : '#526071'),
+    grid: pick('--tm-border-subtle', pick('--tm-grid-line', isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(15, 23, 42, 0.055)')),
+    accent: pick('--tm-accent', isDark ? '#5b9bff' : '#1e4ed8'),
+    bg: pick('--tm-bg', isDark ? '#090b10' : '#f6f7f9'),
+    surface: pick('--tm-surface', isDark ? '#11141c' : '#ffffff'),
+    border: pick('--tm-border', isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(15, 23, 42, 0.09)'),
     palette: custom.length >= 4 ? custom : DEFAULT_PALETTE,
   };
 }

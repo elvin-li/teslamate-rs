@@ -428,6 +428,34 @@ export interface TeslaAccountSummary {
   cars: TeslaAccountCarLink[];
 }
 
+export interface MqttStatus {
+  enabled: boolean;
+  connected: boolean;
+  host: string;
+  port: number;
+  discovery_enabled: boolean;
+  last_publish_unix: number | null;
+  last_error: string | null;
+}
+
+export interface TariffRule {
+  id: number;
+  geofence_id: number;
+  label: string;
+  start_minute: number;
+  end_minute: number;
+  cost_per_kwh: number;
+  days_mask: number;
+}
+
+export interface TariffRuleInput {
+  label: string;
+  start_minute: number;
+  end_minute: number;
+  cost_per_kwh: number;
+  days_mask?: number;
+}
+
 export interface BootstrapData {
   settings: GlobalSettings;
   cars: CarInfo[];
@@ -435,6 +463,7 @@ export interface BootstrapData {
   summaries: Record<string, VehicleSummary>;
   token_status: TokenStatus;
   accounts?: TeslaAccountSummary[];
+  mqtt_status?: MqttStatus;
 }
 
 export function apiUrl(path: string): string {
@@ -556,6 +585,13 @@ export const api = {
     req<Geofence>(`/api/geofences/${id}`, { method: 'PUT', body: JSON.stringify(g) }),
   deleteGeofence: (id: number) =>
     req<{ ok: boolean }>(`/api/geofences/${id}`, { method: 'DELETE' }),
+  getGeofenceTariffs: (id: number) =>
+    req<{ rules: TariffRule[] }>(`/api/geofences/${id}/tariffs`),
+  saveGeofenceTariffs: (id: number, rules: TariffRuleInput[], recalculate = false) =>
+    req<{ rules: TariffRule[]; recalculated: number }>(`/api/geofences/${id}/tariffs`, {
+      method: 'PUT',
+      body: JSON.stringify({ rules, recalculate }),
+    }),
   updateSettings: (patch: Partial<GlobalSettings>) =>
     req<GlobalSettings>('/api/settings', { method: 'PATCH', body: JSON.stringify(patch) }),
 };

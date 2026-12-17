@@ -102,6 +102,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/incomplete", get(incomplete_records))
         .route("/api/geofences", post(post_geofence))
         .route("/api/geofences/{id}", put(put_geofence).delete(del_geofence))
+        .route(
+            "/api/geofences/{id}/tariffs",
+            get(geofence_tariffs_get).put(geofence_tariffs_put),
+        )
         .route("/api/settings", patch(patch_settings))
         .route("/api/accounts", get(accounts_list).post(accounts_create))
         .route("/api/accounts/{id}", patch(accounts_update).delete(accounts_delete))
@@ -423,6 +427,7 @@ async fn bootstrap(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Val
         .collect();
     let token_status = build_token_status(&state).await;
     let accounts = build_account_summaries(&state).await;
+    let mqtt_status = state.mqtt_status.snapshot().await;
 
     Ok(Json(serde_json::json!({
         "settings": settings,
@@ -431,6 +436,7 @@ async fn bootstrap(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Val
         "summaries": summaries,
         "token_status": token_status,
         "accounts": accounts,
+        "mqtt_status": mqtt_status,
     })))
 }
 
@@ -1579,6 +1585,71 @@ async fn del_geofence(
     Ok(Json(serde_json::json!({ "ok": ok })))
 }
 
+#[derive(Deserialize)]
+struct GeofenceTariffsPutBody {
+    rules: Vec<tm_db::tariffs::TariffRuleInput>,
+    #[serde(default)]
+    recalculate: bool,
+}
+
+async fn geofence_tariffs_get(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> ApiRes<serde_json::Value> {
+    let rules = tm_db::tariffs::list_geofence_tariffs(&state.pool, id)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "rules": rules })))
+}
+
+async fn geofence_tariffs_put(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+    Json(body): Json<GeofenceTariffsPutBody>,
+) -> ApiRes<serde_json::Value> {
+    for (idx, r) in body.rules.iter().enumerate() {
+        if !(0..1440).contains(&r.start_minute) || !(0..1440).contains(&r.end_minute) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("rule #{idx}: start_minute and end_minute must be in 0..1439"),
+            ));
+        }
+        if r.start_minute == r.end_minute {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("rule #{idx}: start_minute and end_minute must differ"),
+            ));
+        }
+        if !r.cost_per_kwh.is_finite() || r.cost_per_kwh < 0.0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("rule #{idx}: cost_per_kwh must be >= 0"),
+            ));
+        }
+        if r.days_mask <= 0 || r.days_mask > 127 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("rule #{idx}: days_mask must be in 1..127"),
+            ));
+        }
+    }
+    let saved = tm_db::tariffs::replace_geofence_tariffs(&state.pool, id, &body.rules)
+        .await
+        .map_err(db_err)?;
+    let recalculated = if body.recalculate {
+        let tz_offset = tm_db::tariffs::parse_tz_offset_secs(&state.config.tz);
+        tm_db::tariffs::recalculate_geofence_tou_costs(&state.pool, id, tz_offset)
+            .await
+            .map_err(db_err)?
+    } else {
+        0
+    };
+    Ok(Json(serde_json::json!({
+        "rules": saved,
+        "recalculated": recalculated,
+    })))
+}
+
 async fn patch_settings(
     State(state): State<Arc<AppState>>,
     Json(patch): Json<SettingsPatch>,
@@ -2282,6 +2353,7 @@ mod tests {
             summaries: Arc::new(RwLock::new(HashMap::new())),
             ws_tx,
             mqtt_tx: None,
+            mqtt_status: Arc::new(tm_io::MqttStatus::disabled("localhost".to_owned(), 1883, false)),
             car_cmds: Arc::new(RwLock::new(HashMap::new())),
             account_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             token_cache: Arc::new(RwLock::new(HashMap::new())),

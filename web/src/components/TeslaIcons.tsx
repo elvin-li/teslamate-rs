@@ -468,6 +468,7 @@ export type NavIconName =
   | 'charge-detail'
   | 'efficiency'
   | 'temp'
+  | 'tire'
   | 'calendar'
   | 'mileage'
   | 'map'
@@ -503,6 +504,7 @@ const NAV_ICON_PATHS: Record<NavIconName, string> = {
   'charge-detail': 'M13 3L7 13h5l-1 8 6-10h-5l1-8Z',
   efficiency: 'M12 3v3m6.4.6-2.1 2.1M21 12h-3M6 12H3m4.7-3.3L5.6 6.6M7 17h10l-1.5-4h-7L7 17Z',
   temp: 'M14 14.76V5a2 2 0 1 0-4 0v9.76a4 4 0 1 0 4 0Z',
+  tire: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 6a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm0-6v6m0 8v6M2 12h6m8 0h6',
   calendar: 'M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm11-2v4M8 2v4m-5 4h18',
   mileage: 'M4 16l4-8h8l4 8M12 6v2m-2 5h4',
   map: 'M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2V6Zm6-2v14m6-12v14',

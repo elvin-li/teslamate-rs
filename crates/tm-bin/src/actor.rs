@@ -76,6 +76,7 @@ pub struct AppState {
     pub summaries: Arc<RwLock<HashMap<i16, VehicleSummary>>>,
     pub ws_tx: broadcast::Sender<String>,
     pub mqtt_tx: Option<mpsc::Sender<VehicleSummary>>,
+    pub mqtt_status: Arc<tm_io::MqttStatus>,
     pub car_cmds: Arc<RwLock<HashMap<i16, mpsc::Sender<CarActorCmd>>>>,
     pub account_locks: Arc<tokio::sync::Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>>,
     pub token_cache: Arc<RwLock<HashMap<i32, CachedTokenPair>>>,
@@ -647,7 +648,7 @@ async fn run_vehicle_actor(
             } else if let Err(e) = complete_charging_process(&app.pool, cid).await {
                 warn!(car_id = car.id, charging_id = cid, error = %e, "failed to close stale charging process");
             } else {
-                let _ = recalculate_efficiency(&app.pool, car.id).await;
+                finalize_completed_charge(&app, car.id, cid).await;
             }
         }
     }
@@ -1250,7 +1251,7 @@ async fn run_vehicle_actor(
                         }
                         last_charge_ts_ms = None;
                         if complete_charging_process(&app.pool, charging_id).await.is_ok() {
-                            let _ = recalculate_efficiency(&app.pool, car.id).await;
+                            finalize_completed_charge(&app, car.id, charging_id).await;
                         }
                     }
                     Effect::RecordOfflineCharge {
@@ -1348,7 +1349,7 @@ async fn run_vehicle_actor(
                                         added_kwh = ?done.charge_energy_added,
                                         "recorded inferred offline charging process"
                                     );
-                                    let _ = recalculate_efficiency(&app.pool, car.id).await;
+                                    finalize_completed_charge(&app, car.id, cp.id).await;
                                 }
                             }
                         }
@@ -1917,6 +1918,16 @@ fn api_vehicle_to_snapshot(v: &ApiVehicle) -> VehicleDataSnapshot {
             scheduled_charging_start_time: cs.and_then(|c| c.scheduled_charging_start_time),
             time_to_full_charge: cs.and_then(|c| c.time_to_full_charge),
         },
+    }
+}
+
+async fn finalize_completed_charge(app: &AppState, car_id: i16, charging_id: i32) {
+    let tz_offset = tm_db::tariffs::parse_tz_offset_secs(&app.config.tz);
+    if let Err(e) = tm_db::tariffs::apply_tou_cost_for_charge(&app.pool, charging_id, tz_offset).await {
+        warn!(car_id, charging_id, error = %e, "apply_tou_cost_for_charge failed");
+    }
+    if let Err(e) = recalculate_efficiency(&app.pool, car_id).await {
+        warn!(car_id, error = %e, "recalculate_efficiency failed");
     }
 }
 

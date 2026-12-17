@@ -631,17 +631,17 @@
               },
               {
                 "id": "custom.minWidth",
-                "value": 160
+                "value": 140
               }
             ]
           }
         ]
       },
       "gridPos": {
-        "h": 16,
-        "w": 6,
+        "h": 14,
+        "w": 15,
         "x": 0,
-        "y": 5
+        "y": 8
       },
       "id": 33,
       "options": {
@@ -680,7 +680,8 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "title": "Table Sizes"
     },
     {
       "datasource": {
@@ -701,7 +702,7 @@
               "reducers": []
             },
             "inspect": false,
-            "minWidth": 160
+            "minWidth": 140
           },
           "mappings": [],
           "thresholds": {
@@ -731,17 +732,17 @@
               },
               {
                 "id": "custom.minWidth",
-                "value": 100
+                "value": 90
               }
             ]
           }
         ]
       },
       "gridPos": {
-        "h": 16,
-        "w": 4,
-        "x": 6,
-        "y": 5
+        "h": 14,
+        "w": 9,
+        "x": 15,
+        "y": 8
       },
       "id": 38,
       "options": {
@@ -780,7 +781,8 @@
           }
         }
       ],
-      "type": "table"
+      "type": "table",
+      "title": "Table Row Counts"
     },
     {
       "datasource": {
@@ -802,7 +804,7 @@
               "reducers": []
             },
             "inspect": false,
-            "minWidth": 110
+            "minWidth": 85
           },
           "mappings": [],
           "thresholds": {
@@ -832,7 +834,7 @@
               },
               {
                 "id": "custom.minWidth",
-                "value": 100
+                "value": 90
               }
             ]
           },
@@ -848,7 +850,7 @@
               },
               {
                 "id": "custom.minWidth",
-                "value": 160
+                "value": 130
               }
             ]
           },
@@ -864,7 +866,7 @@
               },
               {
                 "id": "custom.minWidth",
-                "value": 350
+                "value": 220
               }
             ]
           },
@@ -876,17 +878,17 @@
             "properties": [
               {
                 "id": "custom.minWidth",
-                "value": 130
+                "value": 95
               }
             ]
           }
         ]
       },
       "gridPos": {
-        "h": 19,
-        "w": 14,
-        "x": 10,
-        "y": 5
+        "h": 16,
+        "w": 24,
+        "x": 0,
+        "y": 22
       },
       "id": 41,
       "options": {
@@ -955,9 +957,9 @@
       },
       "gridPos": {
         "h": 3,
-        "w": 3,
+        "w": 8,
         "x": 0,
-        "y": 21
+        "y": 5
       },
       "id": 35,
       "options": {
@@ -1038,9 +1040,9 @@
       },
       "gridPos": {
         "h": 3,
-        "w": 3,
-        "x": 3,
-        "y": 21
+        "w": 8,
+        "x": 8,
+        "y": 5
       },
       "id": 52,
       "options": {
@@ -1119,9 +1121,9 @@
       },
       "gridPos": {
         "h": 3,
-        "w": 4,
-        "x": 6,
-        "y": 21
+        "w": 8,
+        "x": 16,
+        "y": 5
       },
       "id": 50,
       "options": {
@@ -1181,7 +1183,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 24
+        "y": 38
       },
       "id": 44,
       "panels": [],
@@ -1215,7 +1217,7 @@
         "h": 3,
         "w": 6,
         "x": 0,
-        "y": 25
+        "y": 39
       },
       "id": 48,
       "options": {
@@ -1294,7 +1296,7 @@
         "h": 3,
         "w": 6,
         "x": 6,
-        "y": 25
+        "y": 39
       },
       "id": 49,
       "options": {
@@ -1351,7 +1353,7 @@
         "h": 3,
         "w": 12,
         "x": 12,
-        "y": 25
+        "y": 39
       },
       "id": 47,
       "options": {
@@ -1460,10 +1462,10 @@
         ]
       },
       "gridPos": {
-        "h": 14,
-        "w": 12,
+        "h": 12,
+        "w": 24,
         "x": 0,
-        "y": 28
+        "y": 42
       },
       "id": 45,
       "options": {
@@ -1600,10 +1602,10 @@
         ]
       },
       "gridPos": {
-        "h": 14,
-        "w": 12,
-        "x": 12,
-        "y": 28
+        "h": 12,
+        "w": 24,
+        "x": 0,
+        "y": 54
       },
       "id": 46,
       "options": {

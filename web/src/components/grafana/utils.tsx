@@ -121,7 +121,7 @@ export function splitValueUnit(val: string): [string, string] | null {
 }
 
 export function trimTrailingComma(val: string): string {
-  return val.replace(/,\s*$/, '');
+  return val.replace(/^\s*,\s*/, '').replace(/,\s*$/, '');
 }
 
 export function stripTrailingColon(val: string): string {

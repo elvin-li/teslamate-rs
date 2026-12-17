@@ -8,6 +8,7 @@ pub mod maintenance;
 pub mod migrate;
 pub mod pool;
 pub mod queries;
+pub mod tariffs;
 pub mod types;
 
 pub use batcher::{NewPosition, PositionBatcher};

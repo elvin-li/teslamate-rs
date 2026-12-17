@@ -909,3 +909,58 @@ fn anti_wakeup_suspended_ignores_suppressed_negative_power_and_honors_retry_afte
     assert!(!e2.contains(&Effect::FetchVehicleData));
     assert!(e2.contains(&Effect::ScheduleFetch { after_ms: 35_000 }));
 }
+
+#[test]
+fn anti_wakeup_stream_inactive_in_suspended_honors_retry_after() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let mut state = VehicleState::new(10_000);
+    state.phase = VehiclePhase::Suspended;
+    state.retry_after_until_ms = Some(60_000);
+
+    let (s1, e1) = transition(state, InputEvent::StreamInactive, 20_000, &settings);
+    assert_eq!(s1.phase, VehiclePhase::Suspended);
+    assert!(!e1.contains(&Effect::PollVehicleSummary));
+    assert!(!e1.contains(&Effect::FetchVehicleData));
+    assert!(e1.contains(&Effect::ScheduleFetch { after_ms: 40_000 }));
+}
+
+#[test]
+fn offline_charge_start_snapshot_clamped_not_before_newest_drive_stream_ts() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let mut state = VehicleState::new(0);
+    state.phase = VehiclePhase::Driving;
+    state.active_drive_id = Some(99);
+    state.driving_offline_polls = 1;
+    state.driving_offline_since_ms = Some(100_000);
+    state.last_stream_ts_ms = Some(500_000);
+
+    let mut older_poll = make_driving_snapshot(10_000, 200.0, Some("P"));
+    older_poll.charge.timestamp_ms = Some(10_000);
+    state.last_driving_snapshot = Some(Box::new(older_poll));
+
+    let mut end_poll = make_driving_snapshot(450_000, 260.0, Some("P"));
+    end_poll.charge.timestamp_ms = Some(450_000);
+
+    let (_s, effects) = transition(
+        state,
+        InputEvent::VehicleData(Box::new(end_poll)),
+        450_000,
+        &settings,
+    );
+
+    let rec = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::RecordOfflineCharge { start_snapshot, .. } => Some(start_snapshot),
+            _ => None,
+        })
+        .expect("expected RecordOfflineCharge effect");
+    assert_eq!(rec.timestamp_ms, Some(500_000));
+    assert_eq!(rec.charge.timestamp_ms, Some(500_000));
+}

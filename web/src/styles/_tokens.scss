@@ -15,12 +15,12 @@
   --tm-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
     "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --tm-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  --tm-fs-xs: 11px;
-  --tm-fs-sm: 12px;
-  --tm-fs-base: 13px;
-  --tm-fs-md: 14px;
-  --tm-fs-lg: 16px;
-  --tm-fs-kpi: clamp(20px, 2.2vw, 26px);
+  --tm-fs-xs: 12px;
+  --tm-fs-sm: 13.5px;
+  --tm-fs-base: 15px;
+  --tm-fs-md: 16px;
+  --tm-fs-lg: 18px;
+  --tm-fs-kpi: clamp(23px, 2.35vw, 29px);
 
   /* Motion */
   --tm-ease: cubic-bezier(0.2, 0.8, 0.2, 1);

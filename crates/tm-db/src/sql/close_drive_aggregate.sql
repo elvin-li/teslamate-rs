@@ -60,16 +60,11 @@ FROM (
 ) AS d0
 LEFT JOIN (
   SELECT
-    first_value(p.odometer) OVER w AS start_km,
-    last_value(p.odometer) OVER w AS end_km,
-    last_value(p.odometer) OVER w - first_value(p.odometer) OVER w AS distance
+    MIN(p.odometer) AS start_km,
+    MAX(p.odometer) AS end_km,
+    MAX(p.odometer) - MIN(p.odometer) AS distance
   FROM scoped_positions p
   WHERE p.odometer IS NOT NULL
-  WINDOW w AS (
-    ORDER BY p.date ASC, p.id ASC
-    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-  )
-  LIMIT 1
 ) AS odo ON true
 LEFT JOIN (
   SELECT

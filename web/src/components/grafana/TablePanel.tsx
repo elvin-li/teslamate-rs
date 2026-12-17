@@ -282,6 +282,10 @@ export function TablePanel({
                           >
                             {text || t(lang, 'common.detail')}
                           </a>
+                        ) : text && text.length > 36 ? (
+                          <span class="gf-cell-clip" title={text}>
+                            {text}
+                          </span>
                         ) : (
                           text
                         )}

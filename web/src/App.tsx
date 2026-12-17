@@ -92,6 +92,7 @@ const LEGACY_STYLE_THEME_MAP: Record<string, string> = {
   ocean: 'ocean',
   forest: 'forest',
   sunset: 'sunset',
+  lavender: 'lavender',
   midnight: 'ocean',
   nord: 'graphite',
   crimson: 'graphite',
@@ -105,11 +106,12 @@ function normalizeStyleTheme(raw: string | null | undefined): string {
 }
 
 export const THEME_SWATCHES = [
-  { id: 'default', color: '#2563eb', accentDark: '#3b82f6', bgDark: '#0a0d12', surfaceDark: '#141922', bgLight: '#f7f8fa', surfaceLight: '#ffffff', labelKey: 'set.style_default' },
-  { id: 'graphite', color: '#3f3f46', accentDark: '#f4f4f5', bgDark: '#0b0b0c', surfaceDark: '#161618', bgLight: '#f5f5f6', surfaceLight: '#ffffff', labelKey: 'set.style_graphite' },
-  { id: 'ocean', color: '#0b6bcb', accentDark: '#4aa3ff', bgDark: '#07111d', surfaceDark: '#0e1a2a', bgLight: '#f3f6fa', surfaceLight: '#ffffff', labelKey: 'set.style_ocean' },
-  { id: 'forest', color: '#1f7a55', accentDark: '#4cc38a', bgDark: '#08110d', surfaceDark: '#101b16', bgLight: '#f4f7f5', surfaceLight: '#ffffff', labelKey: 'set.style_forest' },
-  { id: 'sunset', color: '#b4572a', accentDark: '#e8875a', bgDark: '#120e0b', surfaceDark: '#1b1612', bgLight: '#f8f6f3', surfaceLight: '#ffffff', labelKey: 'set.style_sunset' },
+  { id: 'default', color: '#1e4ed8', accentDark: '#5b9bff', bgDark: '#090b10', surfaceDark: '#11141c', bgLight: '#f6f7f9', surfaceLight: '#ffffff', labelKey: 'set.style_default' },
+  { id: 'graphite', color: '#1f1f23', accentDark: '#e5e5ea', bgDark: '#0a0a0c', surfaceDark: '#131316', bgLight: '#f5f5f4', surfaceLight: '#ffffff', labelKey: 'set.style_graphite' },
+  { id: 'ocean', color: '#0b6ea8', accentDark: '#56b4e9', bgDark: '#091017', surfaceDark: '#111a24', bgLight: '#f2f7fa', surfaceLight: '#ffffff', labelKey: 'set.style_ocean' },
+  { id: 'forest', color: '#16805c', accentDark: '#4fd1a5', bgDark: '#0a110e', surfaceDark: '#121c18', bgLight: '#f3f8f5', surfaceLight: '#ffffff', labelKey: 'set.style_forest' },
+  { id: 'sunset', color: '#c85a3b', accentDark: '#f09474', bgDark: '#120f10', surfaceDark: '#1b1617', bgLight: '#faf6f2', surfaceLight: '#ffffff', labelKey: 'set.style_sunset' },
+  { id: 'lavender', color: '#6344d4', accentDark: '#a78bfa', bgDark: '#0c0b12', surfaceDark: '#15131f', bgLight: '#f6f5fa', surfaceLight: '#ffffff', labelKey: 'set.style_lavender' },
 ] as const;
 
 interface SidebarDashSpec {
@@ -140,6 +142,7 @@ const CHARGING_GROUP: SidebarDashSpec[] = [
 const ANALYTICS_GROUP: SidebarDashSpec[] = [
   { uid: 'fu4SiQgWz', icon: 'efficiency' },
   { uid: 'teslamate-temperatures', icon: 'temp' },
+  { uid: 'teslamate-tire-pressure', icon: 'tire' },
   { uid: '1EZnXszMk', icon: 'calendar' },
   { uid: 'NjtMTFggz', icon: 'mileage' },
   { uid: 'RG_DxSmgk', icon: 'map' },
@@ -246,12 +249,10 @@ export function App() {
     }
     return normalized;
   });
-  const [density, setDensity] = useState<'comfortable' | 'compact'>(
-    () =>
-      typeof localStorage !== 'undefined' && localStorage.getItem('tm-density') === 'compact'
-        ? 'compact'
-        : 'comfortable'
-  );
+  const [density, setDensity] = useState<'comfortable' | 'compact' | 'large'>(() => {
+    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('tm-density') : null;
+    return saved === 'compact' || saved === 'large' ? saved : 'comfortable';
+  });
   const [defaultGcj, setDefaultGcj] = useState<boolean>(
     () => typeof localStorage !== 'undefined' && localStorage.getItem('tm-map-gcj') === '1'
   );
@@ -963,6 +964,25 @@ export function App() {
         </nav>
 
         <div class="tm-sidebar-footer">
+          {!sidebarCollapsed && boot.mqtt_status?.enabled && (
+            <button
+              type="button"
+              class="tm-mini-btn mb-2"
+              style={{ width: '100%', justifyContent: 'space-between' }}
+              title={`${boot.mqtt_status.host}:${boot.mqtt_status.port}${
+                boot.mqtt_status.last_error ? ` · ${boot.mqtt_status.last_error}` : ''
+              }`}
+              onClick={() => navigateSection('settings', '#/settings')}
+            >
+              <span class="is-flex is-align-items-center" style={{ gap: '0.4rem' }}>
+                <span class={`ws-dot ${boot.mqtt_status.connected ? 'is-online' : 'is-offline'}`} />
+                <span class="tm-footer-label">MQTT / HA</span>
+              </span>
+              <span class="is-size-7 has-text-grey">
+                {boot.mqtt_status.connected ? t(lang, 'mqtt.connected') : t(lang, 'mqtt.disconnected')}
+              </span>
+            </button>
+          )}
           <div class="tm-footer-actions">
             <button
               type="button"

@@ -13,7 +13,7 @@ pub use importer::{
     parse_teslafi_csv_reader,
 };
 pub use mqtt::{
-    DirtyTracker, MqttCommand, MqttConfig, OutgoingMessage, build_topic, parse_command_topic,
-    plain_float, spawn_mqtt_client, summary_to_messages,
+    DirtyTracker, MqttCommand, MqttConfig, MqttStatus, MqttStatusSnapshot, OutgoingMessage,
+    build_topic, parse_command_topic, plain_float, spawn_mqtt_client, summary_to_messages,
 };
 pub use srtm::{SrtmError, SrtmReader};
