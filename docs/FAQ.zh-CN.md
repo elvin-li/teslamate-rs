@@ -71,6 +71,18 @@
 
 </details>
 
+<details>
+<summary><strong>预编译安装包支持哪些系统架构？为什么 GitHub Packages (GHCR) 只显示 Linux？</strong></summary>
+
+- **GitHub Packages (`ghcr.io/elvin-li/teslamate-rs`)** 分发的是 **Docker / OCI 容器镜像（`linux/amd64`、`linux/arm64`）**——所有标准容器镜像均基于 Linux 构建，在 macOS（Docker Desktop / OrbStack）与 Windows（Docker Desktop / WSL2）下均可直接拉取运行，同时配套提供 Home Assistant 加载项镜像。
+- **GitHub Releases** 则提供覆盖 **6 大常见平台** 的原生免配置单文件二进制及 `.sha256` / `SHA256SUMS` 校验：
+  - **Linux 静态二进制（`musl`）**：`linux-amd64`、`linux-arm64`、`linux-armv7`
+  - **macOS**：`darwin-arm64`（Apple Silicon M 系列）、`darwin-amd64`（Intel）
+  - **Windows**：`windows-amd64.exe`
+- 在 macOS 上使用 `./scripts/install-binary.sh` 会自动清理 Gatekeeper 隔离属性；若通过浏览器手动下载，首次运行前需执行 `xattr -d com.apple.quarantine teslamate-rs-* && chmod +x teslamate-rs-*`。
+
+</details>
+
 ---
 
 ## 2. 防唤醒、睡眠与遥测高程
@@ -159,7 +171,7 @@ TeslaMate-RS 同时通过 **特斯拉实时流（已完整支持 Text 与 Binary
 在 `.env` 中设置 `AUTH_USERNAME`（默认 `admin`）与强密码 `AUTH_PASSWORD`（或安装时传 `--with-auth`）。开启后所有页面、API 与 WebSocket 均受 HTTP Basic Auth 保护，仅 **4 个健康探针豁免免密访问**：
 - `/health`、`/health/ready`、`/api/health`、`/api/health/ready`
 
-公网访问前请务必通过 Nginx、Caddy、Traefik、Cloudflare Tunnel 或 Tailscale 启用 HTTPS 加密！
+公网访问前请务必通过 Nginx、Caddy、Traefik、Cloudflare Tunnel 或 Tailscale 启用 HTTPS 加密！关于海外云主机一键自动 HTTPS、Cloudflare 隧道与 `cloud-init` 零接触部署，详见 [云服务器与公网部署指南](CLOUD_DEPLOY.zh-CN.md)。
 
 </details>
 

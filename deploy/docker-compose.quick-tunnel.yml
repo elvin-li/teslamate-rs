@@ -1,0 +1,13 @@
+# Optional overlay: Cloudflare Quick Tunnel (temporary https://*.trycloudflare.com URL without owning a domain)
+# Note: URL changes on every container restart; always set AUTH_PASSWORD in .env when using Quick Tunnel.
+# Usage: docker compose -f docker-compose.yml -f deploy/docker-compose.quick-tunnel.yml up -d
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: teslamate-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://teslamate-rs:${PORT:-4000}
+    depends_on:
+      teslamate-rs:
+        condition: service_healthy
+    mem_limit: 48m

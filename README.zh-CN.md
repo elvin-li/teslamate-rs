@@ -227,19 +227,25 @@
 
 运行依赖 PostgreSQL **15–19**（需启用 `cube` 与 `earthdistance` 扩展）。按需选择以下任意方式：
 
-### 方式 A：一键 Docker 安装脚本（Linux / VPS / NAS）
+### 方式 A：一键 Docker & 云服务器（VPS）安装脚本
 ```bash
-# 一键安装（自动识别宿主机 TZ 时区、生成随机密钥并拉起低内存 PG17 栈）：
+# 本地 / NAS 一键安装（自动识别时区、生成随机密钥并拉起低内存 PG17 栈）：
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh
 
-# 自定义端口、同时启用内置 Mosquitto 与网页 Basic Auth 密码保护：
+# 空白海外 VPS 一步到位（自动装 Docker、绑定域名 Caddy 自动 HTTPS、Basic Auth 密码与自动更新）：
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- \
-  --port 4000 --with-mqtt --with-auth
+  --install-docker --dir /opt/teslamate-rs --domain teslamate.example.com --email you@example.com --with-watchtower
 
-# 原地升级镜像并平滑重建容器（自动保留现有 .env 与数据卷）：
+# 零开放端口 Cloudflare 隧道（无域名也可加 --quick-tunnel 生成临时 HTTPS）：
+curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- \
+  --install-docker --cf-token "你的_CLOUDFLARE_TUNNEL_TOKEN"
+
+# 原地升级镜像与叠加配置（自动保留现有 .env 与数据卷）：
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- --upgrade
 ```
-同时支持 `--dir <目录>`、`--version <版本>`（`0.8.1` 或 `v0.8.1`）、`--tz <时区>`、`--external-db`（`--db-host`）、`--status`、`--logs`、`--uninstall`（`--purge`）与 `--no-start`。
+同时支持 `--dir <目录>`、`--port <端口>`、`--version <版本>`（`0.8.1` 或 `v0.8.1`）、`--tz <时区>`、`--bind <监听IP>`、`--with-mqtt`、`--external-db`（`--db-host`）、`--status`、`--logs`、`--uninstall`（`--purge`）与 `--no-start`。
+
+> 使用 Hetzner、DigitalOcean、Vultr、Lightsail、Oracle Cloud 等新购云主机？详见 [**云服务器与公网部署指南**](docs/CLOUD_DEPLOY.zh-CN.md) 及零接触模板 [deploy/cloud-init.yaml](deploy/cloud-init.yaml)。
 
 ### 方式 B：Home Assistant Add-on 加载项（内置 PG17 或连接外部库）
 1. 点击顶部 **Add Repository** 徽章，或在 HA **设置 → 加载项 → 加载项商店 → 仓库** 中添加 `https://github.com/elvin-li/teslamate-rs`。
@@ -259,16 +265,28 @@ docker compose up -d
 docker compose --profile mqtt up -d
 ```
 - 默认 [docker-compose.yml](docker-compose.yml) 启动调优版 `postgres:17-alpine`（`mem_limit: 192m`）与 `ghcr.io/elvin-li/teslamate-rs:latest`（`mem_limit: 64m`、`read_only: true`，并自动挂载 `./backups`、`./import` 与 `./srtm` 高程缓存目录）。
+- 可选云部署叠加模板（位于 `deploy/`）：[Caddy 自动 HTTPS](deploy/docker-compose.caddy.yml)（[`Caddyfile.example`](deploy/Caddyfile.example)）、[Cloudflare 固定隧道](deploy/docker-compose.cf-tunnel.yml)、[Cloudflare 临时打洞](deploy/docker-compose.quick-tunnel.yml) 与 [Watchtower 仅升级应用容器](deploy/docker-compose.watchtower.yml)（公网场景建议在 `.env` 中设 `HTTP_BIND_ADDR=127.0.0.1`）。
 - 连接宿主机/NAS 已有数据库请使用：
   ```bash
   docker compose -f deploy/docker-compose.external-db.yml up -d
   ```
 
-### 方式 D：静态二进制一键部署（`systemd`）& 数据库初始化脚本
-可从 [最新 Release 页面](https://github.com/elvin-li/teslamate-rs/releases/latest) 自动下载对应架构静态二进制（`linux-amd64` / `linux-arm64`），校验 SHA-256 并配置 `systemd` 托管：
+### 方式 D：预编译单文件二进制（`Linux` / `macOS` / `Windows`）& 数据库初始化脚本
+可从 [GitHub Releases](https://github.com/elvin-li/teslamate-rs/releases/latest) 一键下载并校验 SHA-256 安装包，支持 **Linux（`amd64` / `arm64` / `armv7`）** 与 **macOS（Apple Silicon `arm64` / Intel `amd64`）**（Windows `windows-amd64.exe` 可直接在 Release 页面下载）：
 ```bash
+# Linux（含自动创建系统用户、环境模板与 systemd 托管）：
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install-binary.sh | sh -s -- --with-systemd
+
+# macOS（Apple Silicon / Intel）：
+curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install-binary.sh | sh -s -- --bin-dir /opt/homebrew/bin
 ```
+
+| 分发渠道 / 平台 | 架构标识 | 包格式 | 说明 |
+| --- | --- | --- | --- |
+| **GHCR 容器镜像 (Packages)** | `linux/amd64`、`linux/arm64` | 多架构 OCI 镜像 | 适用于 Linux、macOS（Docker Desktop / OrbStack）、Windows WSL2；同时提供 HA 加载项镜像 |
+| **Linux 原生静态二进制** | `linux-amd64`、`linux-arm64`、`linux-armv7` | 免依赖单文件 + `.sha256` | 零动态库依赖（VPS、NAS、树莓派全系；`armv7` 自 `v0.8.1+` 起提供） |
+| **macOS 原生二进制** | `darwin-arm64`、`darwin-amd64` | 单文件 + `.sha256` | 原生支持 Apple Silicon 与 Intel（`v0.8.1+`；若浏览器手动下载，需执行 `xattr -d com.apple.quarantine` 移除隔离标记） |
+| **Windows 原生二进制** | `windows-amd64.exe` | 单文件 `.exe` + `.sha256` | 64 位 Windows（`v0.8.1+`；可配合本地 PostgreSQL 15–19 或 Docker 数据库运行） |
 
 如需在 Linux / 树莓派 / Armbian / macOS 上快速初始化低内存 PostgreSQL：
 ```bash
@@ -305,9 +323,10 @@ Docker Compose 与 HA 加载项内置版默认选用 **`PostgreSQL 17`**，兼�
 
 | 脚本 | 作用 |
 | --- | --- |
-| [`scripts/install.sh`](scripts/install.sh) | Docker 一键安装、原地升级（`--upgrade`）、外部库模式（`--external-db`）、`--with-mqtt`、`--with-auth`、`--status`、`--logs`、`--uninstall` |
-| [`scripts/install-binary.sh`](scripts/install-binary.sh) | 一键下载静态 Linux 二进制 + SHA-256 校验，可选自动创建系统用户、环境模板与 `systemd` 服务 |
+| [`scripts/install.sh`](scripts/install.sh) | Docker & 云主机一键安装（`--install-docker`、`--domain`、`--cf-token`、`--quick-tunnel`、`--with-watchtower`、`--upgrade`、`--external-db`、`--with-mqtt`、`--with-auth`、`--status`、`--logs`、`--uninstall`） |
+| [`scripts/install-binary.sh`](scripts/install-binary.sh) | 一键下载 **Linux 与 macOS**（`amd64`/`arm64`/`armv7`）预编译二进制 + SHA-256 校验，可选自动配置 `systemd` 服务 |
 | [`scripts/setup-postgres.sh`](scripts/setup-postgres.sh) | 安装 PostgreSQL 15–19 + `contrib`、低内存调优（共享实例可加 `--no-tune`）、建库生成 `.env` 及 `--revoke-superuser` |
+| [`scripts/backup.sh`](scripts/backup.sh) | 通用数据库热备份脚本（`pg_dump` 导出 + `gzip -t` 校验 + `--keep` 保留份数轮替，兼容 Docker 与原生 PG） |
 | [`scripts/doctor.sh`](scripts/doctor.sh) | 全程只读自检工具（检查 `.env`、`/health/ready`、`/api/bootstrap`、MQTT、PG 扩展与迁移数、`pg_dump` 版本及目录可写性） |
 | [`scripts/sync_upstream_check.sh`](scripts/sync_upstream_check.sh) | 对比上游 [teslamate-org/teslamate](https://github.com/teslamate-org/teslamate) 的迁移脚本、阈值与看板变更 |
 

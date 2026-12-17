@@ -227,19 +227,25 @@ Because TeslaMate-RS shares the exact official Ecto schema (`public.schema_migra
 
 PostgreSQL **15–19** with `contrib` extensions **`cube`** and **`earthdistance`** is required. Pick the option that fits your setup:
 
-### Option A: One-Line Docker Installer (Linux / VPS / NAS)
+### Option A: One-Line Docker & Cloud VPS Installer (`Linux` / `VPS` / `NAS`)
 ```bash
-# Quick install (auto-detects host TZ, generates random secrets, starts low-RAM PG17 stack):
+# Quick local/LAN install (auto-detects TZ, generates random secrets, starts low-RAM PG17 stack):
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh
 
-# Custom port, built-in Mosquitto MQTT broker, and Basic Auth protection:
+# Blank cloud VPS (installs Docker Engine, Caddy auto-HTTPS for your domain, Basic Auth & Watchtower):
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- \
-  --port 4000 --with-mqtt --with-auth
+  --install-docker --dir /opt/teslamate-rs --domain teslamate.example.com --email you@example.com --with-watchtower
 
-# Upgrade an existing install in place (preserves .env and volumes):
+# Zero-open-port Cloudflare Tunnel (or add --quick-tunnel for instant zero-domain preview):
+curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- \
+  --install-docker --cf-token "YOUR_CLOUDFLARE_TUNNEL_TOKEN"
+
+# Upgrade an existing install in place (preserves .env, overlays, and volumes):
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- --upgrade
 ```
-Also supports `--dir <path>`, `--version <tag>` (`0.8.1` or `v0.8.1`), `--tz <zone>`, `--external-db` (`--db-host`), `--status`, `--logs`, `--uninstall` (`--purge`), and `--no-start`.
+Also supports `--dir <path>`, `--port <port>`, `--version <tag>` (`0.8.1` or `v0.8.1`), `--tz <zone>`, `--bind <addr>`, `--with-mqtt`, `--external-db` (`--db-host`), `--status`, `--logs`, `--uninstall` (`--purge`), and `--no-start`.
+
+> Launching a fresh VM on Hetzner, DigitalOcean, Vultr, Lightsail, or Oracle Cloud? See the **[Cloud & VPS Deployment Guide](docs/CLOUD_DEPLOY.md)** and zero-touch [deploy/cloud-init.yaml](deploy/cloud-init.yaml).
 
 ### Option B: Home Assistant Add-on (`embedded` Low-RAM PG17 or `external` DB)
 1. Click the **Add Repository** badge at the top or add `https://github.com/elvin-li/teslamate-rs` in **Settings → Add-ons → Add-on Store → Repositories**.
@@ -259,16 +265,28 @@ docker compose up -d
 docker compose --profile mqtt up -d
 ```
 - Default [docker-compose.yml](docker-compose.yml) deploys tuned `postgres:17-alpine` (`mem_limit: 192m`, `shared_buffers=32MB`, `jit=off`) + `ghcr.io/elvin-li/teslamate-rs:latest` (`mem_limit: 64m`, `read_only: true`, `./backups`, `./import`, and `./srtm` mounted with built-in `/health/ready` check).
+- Composable cloud overlays under `deploy/`: [Caddy auto-HTTPS](deploy/docker-compose.caddy.yml) ([`Caddyfile.example`](deploy/Caddyfile.example)), [Cloudflare Tunnel](deploy/docker-compose.cf-tunnel.yml), [Cloudflare Quick Tunnel](deploy/docker-compose.quick-tunnel.yml), and [Watchtower app auto-update](deploy/docker-compose.watchtower.yml) (set `HTTP_BIND_ADDR=127.0.0.1` in `.env`).
 - Connecting to an existing PostgreSQL server or official TeslaMate DB? Run:
   ```bash
   docker compose -f deploy/docker-compose.external-db.yml up -d
   ```
 
-### Option D: Static Linux Binary (`systemd`) & PostgreSQL Setup Script
-Install or upgrade the verified static Linux binary (`linux-amd64` / `linux-arm64`, SHA-256 checked against [latest GitHub Release](https://github.com/elvin-li/teslamate-rs/releases/latest)) with one command:
+### Option D: Prebuilt Binaries (`Linux` / `macOS` / `Windows`) & PostgreSQL Setup Script
+Install or upgrade the verified native binary on **Linux (`amd64` / `arm64` / `armv7`)** or **macOS (`arm64` Apple Silicon / `amd64` Intel)** (SHA-256 checked against [GitHub Releases](https://github.com/elvin-li/teslamate-rs/releases/latest); standalone `.exe` for Windows is also attached on Releases):
 ```bash
+# Linux (with systemd unit & /etc/teslamate/teslamate.env):
 curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install-binary.sh | sh -s -- --with-systemd
+
+# macOS (Apple Silicon / Intel):
+curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install-binary.sh | sh -s -- --bin-dir /opt/homebrew/bin
 ```
+
+| Distribution Channel | Target / Arch | Format | Notes |
+| --- | --- | --- | --- |
+| **GHCR Docker Package** | `linux/amd64`, `linux/arm64` | Multi-arch OCI container | Works on Linux, macOS (Docker Desktop / OrbStack), Windows WSL2; Home Assistant Add-on (`amd64`, `aarch64`) |
+| **Linux Native (static musl)** | `linux-amd64`, `linux-arm64`, `linux-armv7` | Standalone binary + `.sha256` | Zero libc dependency (VPS, NAS, Raspberry Pi 2/3/4/5/Zero 2 W; `armv7` added in `v0.8.1+`) |
+| **macOS Native** | `darwin-arm64`, `darwin-amd64` | Standalone binary + `.sha256` | Apple Silicon & Intel (`v0.8.1+`; clear quarantine via `xattr -d com.apple.quarantine teslamate-rs-*` if browser-downloaded) |
+| **Windows Native** | `windows-amd64.exe` | Standalone `.exe` + `.sha256` | 64-bit Windows (`v0.8.1+`; connect to native PostgreSQL 15–19 or Docker) |
 
 Need a tuned PostgreSQL instance on Linux, Raspberry Pi, Armbian, or macOS? Use the automated setup script:
 ```bash
@@ -305,9 +323,10 @@ Bundled Docker Compose and the Home Assistant Add-on default to **`PostgreSQL 17
 
 | Script | Purpose |
 | --- | --- |
-| [`scripts/install.sh`](scripts/install.sh) | One-line Docker stack installer, `--upgrade`, `--external-db`, `--with-mqtt`, `--with-auth`, `--status`, `--logs`, `--uninstall` |
-| [`scripts/install-binary.sh`](scripts/install-binary.sh) | Downloads static Linux binary + `.sha256` verification + optional `systemd` service setup & in-place restart |
+| [`scripts/install.sh`](scripts/install.sh) | One-line Docker & Cloud VPS installer (`--install-docker`, `--domain`, `--cf-token`, `--quick-tunnel`, `--with-watchtower`, `--upgrade`, `--external-db`, `--with-mqtt`, `--with-auth`, `--status`, `--logs`, `--uninstall`) |
+| [`scripts/install-binary.sh`](scripts/install-binary.sh) | Downloads verified prebuilt binary for **Linux & macOS** (`amd64`/`arm64`/`armv7`) + optional `systemd` setup & restart |
 | [`scripts/setup-postgres.sh`](scripts/setup-postgres.sh) | Installs PostgreSQL 15–19 + `contrib`, tunes low-RAM hosts (`--no-tune` for shared DBs), creates DB & `.env`, `--revoke-superuser` |
+| [`scripts/backup.sh`](scripts/backup.sh) | Portable hot-backup (`pg_dump` + `gzip -t` verify + `--keep` retention pruning for Docker or native PG) |
 | [`scripts/doctor.sh`](scripts/doctor.sh) | Read-only diagnostic checker (`.env`, `/health/ready`, `/api/bootstrap`, MQTT, PG extensions & migrations, `pg_dump` version, writable dirs) |
 | [`scripts/sync_upstream_check.sh`](scripts/sync_upstream_check.sh) | Compares migrations, thresholds, and dashboards against upstream [teslamate-org/teslamate](https://github.com/teslamate-org/teslamate) |
 

@@ -44,22 +44,40 @@ pub fn resolve_pg_dump_bin(override_bin: Option<&str>) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    let exe_name = if cfg!(windows) { "pg_dump.exe" } else { "pg_dump" };
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_env) {
-            let cand = dir.join("pg_dump");
+            let cand = dir.join(exe_name);
             if cand.is_file() {
                 return Some(cand);
             }
         }
     }
-    for fixed in [
+    #[cfg(windows)]
+    let fixed: &[&str] = &[
+        r"C:\Program Files\PostgreSQL\19\bin\pg_dump.exe",
+        r"C:\Program Files\PostgreSQL\18\bin\pg_dump.exe",
+        r"C:\Program Files\PostgreSQL\17\bin\pg_dump.exe",
+        r"C:\Program Files\PostgreSQL\16\bin\pg_dump.exe",
+        r"C:\Program Files\PostgreSQL\15\bin\pg_dump.exe",
+    ];
+    #[cfg(not(windows))]
+    let fixed: &[&str] = &[
+        "/opt/homebrew/opt/postgresql@19/bin/pg_dump",
+        "/opt/homebrew/opt/postgresql@18/bin/pg_dump",
         "/opt/homebrew/opt/postgresql@17/bin/pg_dump",
         "/opt/homebrew/opt/postgresql@16/bin/pg_dump",
+        "/opt/homebrew/opt/postgresql@15/bin/pg_dump",
+        "/usr/local/opt/postgresql@19/bin/pg_dump",
+        "/usr/local/opt/postgresql@18/bin/pg_dump",
+        "/usr/local/opt/postgresql@17/bin/pg_dump",
+        "/usr/local/opt/postgresql@16/bin/pg_dump",
         "/opt/homebrew/bin/pg_dump",
         "/usr/local/bin/pg_dump",
         "/usr/bin/pg_dump",
-    ] {
-        let p = PathBuf::from(fixed);
+    ];
+    for candidate in fixed {
+        let p = PathBuf::from(candidate);
         if p.is_file() {
             return Some(p);
         }

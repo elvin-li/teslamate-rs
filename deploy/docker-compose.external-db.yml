@@ -41,7 +41,9 @@ services:
       - ../import:/import
       - ../srtm:/srtm
     ports:
-      - "${PORT:-4000}:${PORT:-4000}"
+      - "${HTTP_BIND_ADDR:-0.0.0.0}:${PORT:-4000}:${PORT:-4000}"
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- \"http://127.0.0.1:$${PORT:-4000}/health/ready\" >/dev/null 2>&1 || exit 1"]
       interval: 30s

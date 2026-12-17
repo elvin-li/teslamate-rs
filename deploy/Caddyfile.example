@@ -1,0 +1,17 @@
+# Copy to Caddyfile next to docker-compose.yml (or generate via: scripts/install.sh --domain teslamate.example.com)
+# Caddy automatically issues and renews Let's Encrypt TLS certificates and forwards /ws/live WebSockets.
+# Optional: uncomment to set an ACME account email for expiry notices:
+# {
+#     email you@example.com
+# }
+
+teslamate.example.com {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+    reverse_proxy teslamate-rs:4000
+}

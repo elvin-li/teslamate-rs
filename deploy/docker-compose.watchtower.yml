@@ -1,0 +1,15 @@
+# Optional overlay: automatic container updates for teslamate-rs ONLY (daily at 04:30)
+# Uses nickfedor/watchtower (actively maintained fork of the archived containrrr/watchtower).
+# --label-enable ensures PostgreSQL (database) is NEVER silently auto-upgraded.
+# Usage: docker compose -f docker-compose.yml -f deploy/docker-compose.watchtower.yml up -d
+services:
+  watchtower:
+    image: nickfedor/watchtower:latest
+    container_name: teslamate-watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: --label-enable --cleanup --schedule "0 30 4 * * *"
+    environment:
+      TZ: ${TZ:-UTC}
+    mem_limit: 32m

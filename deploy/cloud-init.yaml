@@ -1,0 +1,21 @@
+#cloud-config
+# Zero-touch Ubuntu/Debian VPS bootstrap for TeslaMate-RS (Hetzner, DigitalOcean, Vultr, AWS Lightsail, Linode, Oracle Cloud)
+#
+# Before launching your VM:
+#   1. Point DNS A/AAAA record for teslamate.example.com to your VPS IP (or remove --domain/--email and use --cf-token / --quick-tunnel).
+#   2. Replace teslamate.example.com, you@example.com, replace_with_strong_password, and UTC below.
+#   3. On Oracle Cloud (OCI), also allow TCP 80 and 443 in your VCN Security List / NSG.
+
+package_update: true
+packages:
+  - curl
+  - ca-certificates
+  - ufw
+
+runcmd:
+  - ufw allow 22/tcp
+  - ufw allow 80/tcp
+  - ufw allow 443/tcp
+  - ufw allow 443/udp
+  - ufw --force enable
+  - curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh -s -- --install-docker --dir /opt/teslamate-rs --domain teslamate.example.com --email you@example.com --tz UTC --auth-password replace_with_strong_password

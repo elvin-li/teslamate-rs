@@ -5,6 +5,17 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      build_native:
+        description: "Also compile all native release binaries (macOS, Windows, Linux ARMv7) without tagging"
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: "Optional existing release tag (e.g. v0.8.1) to attach/overwrite binaries on when build_native is true"
+        required: false
+        type: string
+        default: ""
 
 env:
   REGISTRY: ghcr.io
@@ -166,9 +177,117 @@ jobs:
             ghcr.io/${{ steps.meta.outputs.owner }}/teslamate-rs-${{ matrix.arch }}:latest
             ghcr.io/${{ steps.meta.outputs.owner }}/teslamate-rs-${{ matrix.arch }}:${{ steps.meta.outputs.addon_ver }}
 
+  build-web-dist:
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.build_native == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build frontend bundle
+        run: cd web && npm ci --no-audit --no-fund && npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  build-native-binaries:
+    needs: [build-web-dist]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.build_native == true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: darwin-arm64
+            target: aarch64-apple-darwin
+            runner: macos-15
+            ext: ""
+            cross: false
+          - artifact: darwin-amd64
+            target: x86_64-apple-darwin
+            runner: macos-15
+            ext: ""
+            cross: false
+          - artifact: windows-amd64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            ext: ".exe"
+            cross: false
+          - artifact: linux-armv7
+            target: armv7-unknown-linux-musleabihf
+            runner: ubuntu-latest
+            ext: ""
+            cross: true
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Set up cross toolchain (${{ matrix.target }})
+        if: matrix.cross == true
+        uses: taiki-e/setup-cross-toolchain-action@v1
+        with:
+          target: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.artifact }}
+          shared-key: native-${{ matrix.artifact }}
+
+      - name: Build release binary (${{ matrix.artifact }})
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin teslamate-rs
+
+      - name: Stage binary and SHA-256 (${{ matrix.artifact }})
+        shell: bash
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [[ -z "$TAG" ]]; then
+            if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+              TAG="${{ github.ref_name }}"
+            else
+              TAG="dev"
+            fi
+          fi
+          OUT="teslamate-rs-${TAG}-${{ matrix.artifact }}${{ matrix.ext }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/teslamate-rs${{ matrix.ext }}" "dist/${OUT}"
+          if [[ -z "${{ matrix.ext }}" ]]; then
+            chmod +x "dist/${OUT}"
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${OUT}" > "${OUT}.sha256")
+          else
+            (cd dist && shasum -a 256 "${OUT}" > "${OUT}.sha256")
+          fi
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.artifact }}
+          path: dist/
+          if-no-files-found: error
+
   release-binaries:
-    needs: [merge-app-manifest]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [merge-app-manifest, build-native-binaries]
+    if: startsWith(github.ref, 'refs/tags/v') || (inputs.build_native == true && inputs.release_tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -183,10 +302,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract static binaries & compute SHA-256 checksums
+      - name: Extract Linux static binaries & compute SHA-256 checksums
         run: |
           OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          TAG="${{ github.ref_name }}"
+          TAG="${{ inputs.release_tag || github.ref_name }}"
           ADDON_VER=$(grep '^version:' teslamate-rs/config.yaml | head -n1 | sed -E 's/version:\s*"?([^"]+)"?/\1/' | tr -d ' ')
           IMAGE="ghcr.io/${OWNER}/teslamate-rs:${ADDON_VER}"
 
@@ -202,11 +321,24 @@ jobs:
             chmod +x "dist/${OUT}"
             (cd dist && sha256sum "${OUT}" > "${OUT}.sha256")
           done
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate combined SHA256SUMS
+        run: |
+          cat dist/*.sha256 | sort -k2 > dist/SHA256SUMS
           ls -lh dist/
 
       - name: Attach binaries to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          overwrite_files: true
           files: |
             dist/teslamate-rs-*
+            dist/SHA256SUMS
           generate_release_notes: false

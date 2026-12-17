@@ -12,12 +12,22 @@ WITH_MQTT=0
 EXTERNAL_DB=0
 DB_HOST="host.docker.internal"
 WITH_AUTH=0
+NO_AUTH=0
 AUTH_USER="admin"
 AUTH_PASS=""
+AUTH_PASS_EXPLICIT=0
+INSTALL_DOCKER=0
+DOMAIN=""
+EMAIL=""
+CF_TOKEN=""
+QUICK_TUNNEL=0
+WITH_WATCHTOWER=0
+BIND_ARG=""
 ACTION="install"
 PURGE=0
 NO_START=0
 TMP_COMPOSE=""
+DOCKER_SUDO=""
 
 cleanup() {
   rm -f "${TMP_COMPOSE:-}"
@@ -26,26 +36,34 @@ trap cleanup EXIT INT TERM
 
 usage() {
   cat <<'EOF'
-TeslaMate-RS Docker installer & manager
+TeslaMate-RS Docker & Cloud VPS installer / manager
 
 Usage:
   install.sh [options]
 
-Install / Upgrade options:
+Install / Cloud / Reverse Proxy options:
   --dir <path>             Target directory (default: ./teslamate-rs)
   --port <port>            HTTP listen port (default: 4000)
   --version <tag>          Container image tag (default: latest, e.g. 0.8.1 or v0.8.1)
   --tz <timezone>          Container TZ (default: auto-detect host TZ, fallback UTC)
+  --install-docker         Install Docker Engine + Compose plugin on blank Linux VPS if missing
+  --domain <fqdn>          Enable Caddy automatic Let's Encrypt HTTPS for this domain (binds HTTP to 127.0.0.1)
+  --email <email>          Optional ACME email for Caddy Let's Encrypt notifications (with --domain)
+  --cf-token <token>       Enable Cloudflare Zero Trust fixed-domain tunnel (no open ports required)
+  --quick-tunnel           Enable temporary Cloudflare Quick Tunnel (https://*.trycloudflare.com)
+  --with-watchtower        Enable daily 04:30 auto-updates for teslamate-rs container only (never DB)
+  --bind <addr>            Host HTTP bind IP override (default: 127.0.0.1 with HTTPS/Tunnel, else 0.0.0.0)
   --with-mqtt              Enable built-in Mosquitto broker (--profile mqtt) & DISABLE_MQTT=false
   --external-db            Use deploy/docker-compose.external-db.yml (no local PostgreSQL)
   --db-host <host>         External PostgreSQL host for --external-db (default: host.docker.internal)
-  --with-auth              Enable HTTP Basic Auth in new .env (auto-generates password if omitted)
+  --with-auth              Enable HTTP Basic Auth in .env (auto-generates password if omitted)
   --auth-user <user>       Basic Auth username (default: admin)
   --auth-password <pass>   Basic Auth password (implies --with-auth)
+  --no-auth                Skip automatic Basic Auth when using --domain / --cf-token / --quick-tunnel
   --no-start               Download files and generate .env without starting containers
 
 Management actions:
-  --upgrade, --update      Refresh compose file, pull image, and recreate containers (preserves .env)
+  --upgrade, --update      Refresh compose & active overlays, pull images, recreate containers (preserves .env)
   --status                 Show container status and /health/ready check
   --logs                   Show recent teslamate-rs container logs
   --uninstall              Stop and remove containers (keeps .env, backups, import, srtm, DB volume)
@@ -77,6 +95,38 @@ while [ "$#" -gt 0 ]; do
       TZ_ARG="$2"
       shift 2
       ;;
+    --install-docker)
+      INSTALL_DOCKER=1
+      shift
+      ;;
+    --domain)
+      [ "$#" -ge 2 ] || { echo "Missing value for --domain" >&2; exit 1; }
+      DOMAIN="$2"
+      shift 2
+      ;;
+    --email)
+      [ "$#" -ge 2 ] || { echo "Missing value for --email" >&2; exit 1; }
+      EMAIL="$2"
+      shift 2
+      ;;
+    --cf-token)
+      [ "$#" -ge 2 ] || { echo "Missing value for --cf-token" >&2; exit 1; }
+      CF_TOKEN="$2"
+      shift 2
+      ;;
+    --quick-tunnel)
+      QUICK_TUNNEL=1
+      shift
+      ;;
+    --with-watchtower)
+      WITH_WATCHTOWER=1
+      shift
+      ;;
+    --bind)
+      [ "$#" -ge 2 ] || { echo "Missing value for --bind" >&2; exit 1; }
+      BIND_ARG="$2"
+      shift 2
+      ;;
     --with-mqtt)
       WITH_MQTT=1
       shift
@@ -94,6 +144,10 @@ while [ "$#" -gt 0 ]; do
       WITH_AUTH=1
       shift
       ;;
+    --no-auth)
+      NO_AUTH=1
+      shift
+      ;;
     --auth-user)
       [ "$#" -ge 2 ] || { echo "Missing value for --auth-user" >&2; exit 1; }
       AUTH_USER="$2"
@@ -102,6 +156,7 @@ while [ "$#" -gt 0 ]; do
     --auth-password)
       [ "$#" -ge 2 ] || { echo "Missing value for --auth-password" >&2; exit 1; }
       AUTH_PASS="$2"
+      AUTH_PASS_EXPLICIT=1
       WITH_AUTH=1
       shift 2
       ;;
@@ -141,6 +196,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# Validate CLI options before touching Docker or filesystem
 case "$PORT" in
   ''|*[!0-9]*)
     echo "Invalid port: $PORT (must be 1..65535)" >&2
@@ -157,20 +213,119 @@ if [ "$PURGE" -eq 1 ] && [ "$ACTION" != "uninstall" ]; then
   exit 1
 fi
 
-if ! command -v docker >/dev/null 2>&1; then
-  echo "Error: docker is not installed or not in PATH." >&2
+INGRESS_COUNT=0
+[ -n "$DOMAIN" ] && INGRESS_COUNT=$((INGRESS_COUNT + 1))
+[ -n "$CF_TOKEN" ] && INGRESS_COUNT=$((INGRESS_COUNT + 1))
+[ "$QUICK_TUNNEL" -eq 1 ] && INGRESS_COUNT=$((INGRESS_COUNT + 1))
+if [ "$INGRESS_COUNT" -gt 1 ]; then
+  echo "Error: --domain, --cf-token, and --quick-tunnel are mutually exclusive; choose one ingress mode." >&2
   exit 1
 fi
 
-if ! docker compose version >/dev/null 2>&1; then
-  echo "Error: 'docker compose' plugin is required." >&2
-  exit 1
+if [ -n "$DOMAIN" ]; then
+  DOMAIN="${DOMAIN#https://}"
+  DOMAIN="${DOMAIN#http://}"
+  DOMAIN="${DOMAIN%/}"
+  case "$DOMAIN" in
+    ''|*[[:space:]]*|*/*|*\{*|*\}*|*\;*|*\"*|*\'*)
+      echo "Invalid --domain: '$DOMAIN' (expected a bare hostname such as teslamate.example.com)" >&2
+      exit 1
+      ;;
+  esac
 fi
 
-if ! docker info >/dev/null 2>&1; then
-  echo "Error: Docker daemon is not running or current user lacks permission to access Docker socket." >&2
-  exit 1
+if [ -n "$EMAIL" ]; then
+  case "$EMAIL" in
+    *[[:space:]]*|*\{*|*\}*|*\;*|*\"*|*\'*)
+      echo "Invalid --email: '$EMAIL'" >&2
+      exit 1
+      ;;
+  esac
 fi
+
+fetch_url() {
+  url="$1"
+  dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$dest"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$dest" "$url"
+  else
+    echo "Error: curl or wget is required to download configuration." >&2
+    exit 1
+  fi
+}
+
+fetch_stdout() {
+  url="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO- "$url"
+  else
+    echo "Error: curl or wget is required." >&2
+    exit 1
+  fi
+}
+
+ensure_docker() {
+  SUDO=""
+  if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+  fi
+
+  if ! command -v docker >/dev/null 2>&1; then
+    if [ "$INSTALL_DOCKER" -eq 1 ]; then
+      if [ "$(uname -s)" != "Linux" ]; then
+        echo "Error: --install-docker is only supported on Linux (install Docker Desktop or OrbStack on $(uname -s))." >&2
+        exit 1
+      fi
+      if [ "$(id -u)" -ne 0 ] && [ -z "$SUDO" ]; then
+        echo "Error: root or sudo is required to install Docker Engine." >&2
+        exit 1
+      fi
+      echo "Installing Docker Engine + Compose plugin via https://get.docker.com ..."
+      if [ -n "$SUDO" ]; then
+        fetch_stdout "https://get.docker.com" | $SUDO sh
+      else
+        fetch_stdout "https://get.docker.com" | sh
+      fi
+      if command -v systemctl >/dev/null 2>&1; then
+        $SUDO systemctl enable --now docker >/dev/null 2>&1 || true
+      fi
+      if [ "$(id -u)" -ne 0 ] && command -v usermod >/dev/null 2>&1; then
+        CUR_USER=$(id -un)
+        $SUDO usermod -aG docker "$CUR_USER" >/dev/null 2>&1 || true
+      fi
+      DOCKER_SUDO="$SUDO"
+    else
+      echo "Error: docker is not installed. Re-run with --install-docker (Linux) or install Docker first." >&2
+      exit 1
+    fi
+  fi
+
+  if ! $DOCKER_SUDO docker compose version >/dev/null 2>&1; then
+    echo "Error: 'docker compose' plugin is required." >&2
+    exit 1
+  fi
+
+  if ! $DOCKER_SUDO docker info >/dev/null 2>&1; then
+    if [ -z "$DOCKER_SUDO" ] && [ "$(id -u)" -ne 0 ] && [ -n "$SUDO" ]; then
+      if $SUDO docker info >/dev/null 2>&1; then
+        DOCKER_SUDO="$SUDO"
+        return 0
+      fi
+    fi
+    echo "Error: Docker daemon is not running or current user lacks permission to access Docker socket." >&2
+    exit 1
+  fi
+}
+
+ensure_docker
+
+dc() {
+  (cd "$INSTALL_DIR" && $DOCKER_SUDO docker compose "$@")
+}
 
 # Safely read a single key from .env without executing shell code
 read_env_var() {
@@ -197,6 +352,40 @@ read_env_var() {
       }
     }
   ' "$file"
+}
+
+# Safely set or replace KEY=VALUE in .env without shell expansion or sed-delimiter pitfalls
+upsert_env_var() {
+  file="$1"
+  key="$2"
+  val="$3"
+  tmp_env="${file}.tmp.$$"
+  TM_UPSERT_VAL="$val" awk -v k="$key" '
+    BEGIN { found = 0; v = ENVIRON["TM_UPSERT_VAL"] }
+    {
+      line = $0
+      raw = line
+      sub(/^[[:space:]]*export[[:space:]]+/, "", raw)
+      idx = index(raw, "=")
+      if (raw !~ /^[[:space:]]*#/ && idx > 0) {
+        name = substr(raw, 1, idx - 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+        if (name == k) {
+          if (!found) {
+            print k "=" v
+            found = 1
+          }
+          next
+        }
+      }
+      print line
+    }
+    END {
+      if (!found) print k "=" v
+    }
+  ' "$file" > "$tmp_env"
+  chmod 600 "$tmp_env"
+  mv -f "$tmp_env" "$file"
 }
 
 detect_tz() {
@@ -232,19 +421,6 @@ detect_tz() {
     esac
   fi
   printf 'UTC\n'
-}
-
-fetch_url() {
-  url="$1"
-  dest="$2"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$dest"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$url"
-  else
-    echo "Error: curl or wget is required to download configuration." >&2
-    exit 1
-  fi
 }
 
 gen_secret() {
@@ -284,7 +460,6 @@ port_in_use() {
 ENV_FILE="${INSTALL_DIR}/.env"
 COMPOSE_FILE="${INSTALL_DIR}/docker-compose.yml"
 
-# Determine MQTT profile setting for management actions & upgrades
 resolve_profile_args() {
   if [ "$WITH_MQTT" -eq 1 ]; then
     printf '%s' "--profile mqtt"
@@ -299,7 +474,7 @@ resolve_profile_args() {
     fi
   fi
   if [ -f "$COMPOSE_FILE" ]; then
-    if (cd "$INSTALL_DIR" && docker compose ps --status running --services 2>/dev/null | grep -qx "mosquitto"); then
+    if dc ps --status running --services 2>/dev/null | grep -qx "mosquitto"; then
       printf '%s' "--profile mqtt"
       return
     fi
@@ -323,7 +498,7 @@ effective_port() {
 if [ "$ACTION" = "status" ]; then
   [ -f "$COMPOSE_FILE" ] || { echo "No docker-compose.yml found in ${INSTALL_DIR}" >&2; exit 1; }
   CHECK_PORT=$(effective_port)
-  (cd "$INSTALL_DIR" && docker compose --profile mqtt ps)
+  dc --profile mqtt ps
   echo ""
   if http_probe_ok "http://127.0.0.1:${CHECK_PORT}/health/ready"; then
     echo "Health check: READY (http://127.0.0.1:${CHECK_PORT}/health/ready)"
@@ -336,7 +511,7 @@ fi
 
 if [ "$ACTION" = "logs" ]; then
   [ -f "$COMPOSE_FILE" ] || { echo "No docker-compose.yml found in ${INSTALL_DIR}" >&2; exit 1; }
-  (cd "$INSTALL_DIR" && docker compose logs --tail=100 teslamate-rs)
+  dc logs --tail=100 teslamate-rs
   exit 0
 fi
 
@@ -344,10 +519,10 @@ if [ "$ACTION" = "uninstall" ]; then
   [ -f "$COMPOSE_FILE" ] || { echo "No docker-compose.yml found in ${INSTALL_DIR}" >&2; exit 1; }
   if [ "$PURGE" -eq 1 ]; then
     echo "Stopping containers and removing Docker volumes (--purge)..."
-    (cd "$INSTALL_DIR" && docker compose --profile mqtt down -v --remove-orphans)
+    dc --profile mqtt down -v --remove-orphans
   else
     echo "Stopping and removing containers (preserving Docker volumes, .env, and data directories)..."
-    (cd "$INSTALL_DIR" && docker compose --profile mqtt down --remove-orphans)
+    dc --profile mqtt down --remove-orphans
   fi
   echo "Done. Preserved host files under ${INSTALL_DIR} (.env, backups/, import/, srtm/)."
   exit 0
@@ -397,11 +572,90 @@ else
   mv -f "${COMPOSE_FILE}.new" "$COMPOSE_FILE"
 fi
 
+# Resolve active overlays (CLI flags override, otherwise preserve existing setup on re-run/--upgrade)
+WANT_CADDY=0
+WANT_CF=0
+WANT_QUICK=0
+WANT_WT=0
+
+[ -n "$DOMAIN" ] && WANT_CADDY=1
+[ -n "$CF_TOKEN" ] && WANT_CF=1
+[ "$QUICK_TUNNEL" -eq 1 ] && WANT_QUICK=1
+[ "$WITH_WATCHTOWER" -eq 1 ] && WANT_WT=1
+
+if [ -f "$ENV_FILE" ]; then
+  OLD_COMPOSE=$(read_env_var "$ENV_FILE" "COMPOSE_FILE")
+  if [ "$INGRESS_COUNT" -eq 0 ]; then
+    case ":${OLD_COMPOSE}:" in
+      *:docker-compose.caddy.yml:*) WANT_CADDY=1 ;;
+      *:docker-compose.cf-tunnel.yml:*) WANT_CF=1 ;;
+      *:docker-compose.quick-tunnel.yml:*) WANT_QUICK=1 ;;
+      *)
+        if [ -f "${INSTALL_DIR}/docker-compose.caddy.yml" ]; then
+          WANT_CADDY=1
+        elif [ -f "${INSTALL_DIR}/docker-compose.cf-tunnel.yml" ]; then
+          WANT_CF=1
+        elif [ -f "${INSTALL_DIR}/docker-compose.quick-tunnel.yml" ]; then
+          WANT_QUICK=1
+        fi
+        ;;
+    esac
+  fi
+  if [ "$WANT_WT" -eq 0 ]; then
+    case ":${OLD_COMPOSE}:" in
+      *:docker-compose.watchtower.yml:*) WANT_WT=1 ;;
+      *) [ -f "${INSTALL_DIR}/docker-compose.watchtower.yml" ] && WANT_WT=1 ;;
+    esac
+  fi
+fi
+
+download_overlay() {
+  ov_name="$1"
+  TMP_COMPOSE="${INSTALL_DIR}/${ov_name}.tmp.$$"
+  fetch_url "${RAW_BASE}/deploy/${ov_name}" "$TMP_COMPOSE"
+  mv -f "$TMP_COMPOSE" "${INSTALL_DIR}/${ov_name}"
+  TMP_COMPOSE=""
+}
+
+COMPOSE_LIST="docker-compose.yml"
+if [ "$WANT_CADDY" -eq 1 ]; then
+  download_overlay "docker-compose.caddy.yml"
+  COMPOSE_LIST="${COMPOSE_LIST}:docker-compose.caddy.yml"
+elif [ "$WANT_CF" -eq 1 ]; then
+  download_overlay "docker-compose.cf-tunnel.yml"
+  COMPOSE_LIST="${COMPOSE_LIST}:docker-compose.cf-tunnel.yml"
+elif [ "$WANT_QUICK" -eq 1 ]; then
+  download_overlay "docker-compose.quick-tunnel.yml"
+  COMPOSE_LIST="${COMPOSE_LIST}:docker-compose.quick-tunnel.yml"
+fi
+
+if [ "$WANT_WT" -eq 1 ]; then
+  download_overlay "docker-compose.watchtower.yml"
+  COMPOSE_LIST="${COMPOSE_LIST}:docker-compose.watchtower.yml"
+fi
+
+PUBLIC_INGRESS=0
+if [ "$WANT_CADDY" -eq 1 ] || [ "$WANT_CF" -eq 1 ] || [ "$WANT_QUICK" -eq 1 ]; then
+  PUBLIC_INGRESS=1
+fi
+
 AUTH_GENERATED=""
 EXT_NEEDS_CONFIG=0
 
 if [ -f "$ENV_FILE" ]; then
   echo "Existing ${ENV_FILE} found; preserving credentials and configuration."
+  if [ "$PUBLIC_INGRESS" -eq 1 ] && [ "$NO_AUTH" -eq 0 ] && [ "$AUTH_PASS_EXPLICIT" -eq 0 ]; then
+    cur_auth=$(read_env_var "$ENV_FILE" "AUTH_PASSWORD")
+    if [ -z "$cur_auth" ]; then
+      AUTH_PASS=$(gen_secret)
+      AUTH_GENERATED="$AUTH_PASS"
+      upsert_env_var "$ENV_FILE" "AUTH_USERNAME" "$AUTH_USER"
+      upsert_env_var "$ENV_FILE" "AUTH_PASSWORD" "$AUTH_PASS"
+    fi
+  elif [ "$AUTH_PASS_EXPLICIT" -eq 1 ]; then
+    upsert_env_var "$ENV_FILE" "AUTH_USERNAME" "$AUTH_USER"
+    upsert_env_var "$ENV_FILE" "AUTH_PASSWORD" "$AUTH_PASS"
+  fi
 else
   TZ_VAL=$(detect_tz)
   if [ "$WITH_MQTT" -eq 1 ]; then
@@ -410,9 +664,17 @@ else
     DISABLE_MQTT_VAL="true"
   fi
 
-  if [ "$WITH_AUTH" -eq 1 ] && [ -z "$AUTH_PASS" ]; then
+  if { [ "$WITH_AUTH" -eq 1 ] || [ "$PUBLIC_INGRESS" -eq 1 ]; } && [ "$NO_AUTH" -eq 0 ] && [ -z "$AUTH_PASS" ]; then
     AUTH_PASS=$(gen_secret)
     AUTH_GENERATED="$AUTH_PASS"
+  fi
+
+  if [ -n "$BIND_ARG" ]; then
+    BIND_VAL="$BIND_ARG"
+  elif [ "$PUBLIC_INGRESS" -eq 1 ]; then
+    BIND_VAL="127.0.0.1"
+  else
+    BIND_VAL="0.0.0.0"
   fi
 
   if [ "$EXTERNAL_DB" -eq 1 ]; then
@@ -461,6 +723,7 @@ BACKUP_RETENTION_COUNT=14
 
 TZ=${TZ_VAL}
 PORT=${PORT}
+HTTP_BIND_ADDR=${BIND_VAL}
 
 AUTH_USERNAME=${AUTH_USER}
 AUTH_PASSWORD=${AUTH_PASS}
@@ -470,6 +733,56 @@ EOF
     echo "Generated template ${ENV_FILE} for external PostgreSQL (mode 600)."
   else
     echo "Generated ${ENV_FILE} with random ENCRYPTION_KEY and DATABASE_PASS (mode 600)."
+  fi
+fi
+
+# Apply explicit cloud/overlay updates cleanly to .env
+if [ "$COMPOSE_LIST" != "docker-compose.yml" ]; then
+  upsert_env_var "$ENV_FILE" "COMPOSE_FILE" "$COMPOSE_LIST"
+fi
+if [ -n "$BIND_ARG" ]; then
+  upsert_env_var "$ENV_FILE" "HTTP_BIND_ADDR" "$BIND_ARG"
+elif [ "$PUBLIC_INGRESS" -eq 1 ]; then
+  cur_bind=$(read_env_var "$ENV_FILE" "HTTP_BIND_ADDR")
+  if [ -z "$cur_bind" ] || [ "$cur_bind" = "0.0.0.0" ]; then
+    upsert_env_var "$ENV_FILE" "HTTP_BIND_ADDR" "127.0.0.1"
+  fi
+fi
+[ -n "$DOMAIN" ] && upsert_env_var "$ENV_FILE" "TESLAMATE_DOMAIN" "$DOMAIN"
+[ -n "$CF_TOKEN" ] && upsert_env_var "$ENV_FILE" "CF_TUNNEL_TOKEN" "$CF_TOKEN"
+[ "$PORT_SET" -eq 1 ] && upsert_env_var "$ENV_FILE" "PORT" "$PORT"
+
+CHECK_PORT=$(effective_port)
+
+if [ "$WANT_CADDY" -eq 1 ]; then
+  CADDY_FILE="${INSTALL_DIR}/Caddyfile"
+  if [ -n "$DOMAIN" ]; then
+    if [ -f "$CADDY_FILE" ]; then
+      CADDY_BAK="${CADDY_FILE}.bak.$(date +%Y%m%d%H%M%S)"
+      cp "$CADDY_FILE" "$CADDY_BAK"
+      echo "Backed up existing Caddyfile to ${CADDY_BAK}"
+    fi
+    {
+      if [ -n "$EMAIL" ]; then
+        printf '{\n    email %s\n}\n\n' "$EMAIL"
+      fi
+      cat <<EOF
+${DOMAIN} {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+    reverse_proxy teslamate-rs:${CHECK_PORT}
+}
+EOF
+    } > "$CADDY_FILE"
+    echo "Wrote ${CADDY_FILE} for https://${DOMAIN}/"
+  elif [ ! -f "$CADDY_FILE" ]; then
+    echo "Error: Caddy overlay enabled but ${CADDY_FILE} is missing; pass --domain <fqdn>." >&2
+    exit 1
   fi
 fi
 
@@ -489,15 +802,21 @@ if [ "$NO_START" -eq 1 ]; then
   exit 0
 fi
 
-CHECK_PORT=$(effective_port)
-if [ "$ACTION" = "install" ] && port_in_use "$CHECK_PORT"; then
+if [ "$ACTION" = "install" ] && [ "$PUBLIC_INGRESS" -eq 0 ] && port_in_use "$CHECK_PORT"; then
   echo "Warning: TCP port ${CHECK_PORT} appears to be in use on the host. If startup fails, pass --port <free-port>." >&2
 fi
 
 PROFILE_ARGS=$(resolve_profile_args)
-echo "Pulling image and starting TeslaMate-RS..."
-# shellcheck disable=SC2086
-(cd "$INSTALL_DIR" && docker compose $PROFILE_ARGS pull && docker compose $PROFILE_ARGS up -d --no-build --remove-orphans)
+echo "Pulling images and starting TeslaMate-RS..."
+if [ -n "$PROFILE_ARGS" ]; then
+  # shellcheck disable=SC2086
+  dc $PROFILE_ARGS pull
+  # shellcheck disable=SC2086
+  dc $PROFILE_ARGS up -d --no-build --remove-orphans
+else
+  dc pull
+  dc up -d --no-build --remove-orphans
+fi
 
 echo "Waiting for http://127.0.0.1:${CHECK_PORT}/health/ready ..."
 READY=0
@@ -511,17 +830,50 @@ while [ "$i" -lt 30 ]; do
   sleep 2
 done
 
+QUICK_URL=""
+if [ "$WANT_QUICK" -eq 1 ]; then
+  q=0
+  while [ "$q" -lt 8 ]; do
+    QUICK_URL=$(dc logs --no-color cloudflared 2>/dev/null | grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' | tail -n 1 || true)
+    if [ -n "$QUICK_URL" ]; then
+      break
+    fi
+    q=$((q + 1))
+    sleep 2
+  done
+fi
+
 echo ""
 if [ "$READY" -eq 1 ]; then
-  echo "TeslaMate-RS is ready at http://localhost:${CHECK_PORT}/"
+  echo "TeslaMate-RS is ready!"
 else
   echo "Containers started, still warming up. Check logs with:"
   echo "  cd ${INSTALL_DIR} && docker compose logs -f teslamate-rs"
 fi
 
+EFF_DOMAIN="${DOMAIN:-$(read_env_var "$ENV_FILE" "TESLAMATE_DOMAIN")}"
+if [ "$WANT_CADDY" -eq 1 ] && [ -n "$EFF_DOMAIN" ]; then
+  echo "  Public URL  : https://${EFF_DOMAIN}/ (Caddy auto-HTTPS)"
+  echo "  Local probe : http://127.0.0.1:${CHECK_PORT}/health/ready"
+  if [ "$(uname -s)" = "Linux" ]; then
+    echo "  Firewall    : Ensure TCP 80, 443 (and UDP 443) are open (e.g. sudo ufw allow 22,80,443/tcp && sudo ufw allow 443/udp && sudo ufw enable)"
+  fi
+elif [ "$WANT_CF" -eq 1 ]; then
+  echo "  Cloudflare  : Point your Zero Trust Public Hostname to http://teslamate-rs:${CHECK_PORT}"
+  echo "  Local probe : http://127.0.0.1:${CHECK_PORT}/health/ready"
+elif [ "$WANT_QUICK" -eq 1 ]; then
+  if [ -n "$QUICK_URL" ]; then
+    echo "  Quick Tunnel: ${QUICK_URL}/ (temporary URL — changes on container restart)"
+  else
+    echo "  Quick Tunnel: Still initializing; check URL with: cd ${INSTALL_DIR} && docker compose logs cloudflared | grep trycloudflare.com"
+  fi
+else
+  echo "  Local URL   : http://localhost:${CHECK_PORT}/"
+fi
+
 if [ -n "$AUTH_GENERATED" ]; then
-  echo "Basic Auth enabled (user: ${AUTH_USER}) with generated password: ${AUTH_GENERATED}"
-  echo "Store this password now — it will not be printed again."
+  echo "  Basic Auth  : user=${AUTH_USER} password=${AUTH_GENERATED}"
+  echo "  (Store this Basic Auth password now — it will not be printed again.)"
 fi
 
 echo "Secrets stored in ${ENV_FILE} — back up ENCRYPTION_KEY safely!"

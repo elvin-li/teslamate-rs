@@ -1,0 +1,232 @@
+#!/usr/bin/env sh
+set -eu
+
+# Portable PostgreSQL hot-backup & retention script for TeslaMate-RS
+# Supports Docker Compose and native PostgreSQL (Linux / macOS).
+# Safe to run from cron, systemd timers, or macOS launchd.
+
+TARGET_DIR="."
+OUT_DIR=""
+KEEP_COUNT="14"
+ENV_FILE=""
+INCLUDE_ENV=0
+TMP_FILE=""
+
+cleanup() {
+  if [ -n "${TMP_FILE:-}" ] && [ -f "${TMP_FILE:-}" ]; then
+    rm -f "$TMP_FILE"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+usage() {
+  cat <<'EOF'
+TeslaMate-RS hot-backup & retention script
+
+Usage:
+  backup.sh [options]
+
+Options:
+  --dir <path>      Deployment directory containing .env / docker-compose.yml (default: .)
+  --out <path>      Backup output directory (default: <dir>/backups)
+  --keep <count>    Number of recent teslamate-*.sql.gz backups to keep; 0 keeps all (default: 14)
+  --env-file <path> Explicit .env file path (default: <dir>/.env or /etc/teslamate/teslamate.env)
+  --include-env     Also copy .env as .env.backup (mode 600) — omitted by default for cloud-sync safety
+  -h, --help        Show this help message
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dir)
+      [ "$#" -ge 2 ] || { echo "Missing value for --dir" >&2; exit 1; }
+      TARGET_DIR="$2"
+      shift 2
+      ;;
+    --out)
+      [ "$#" -ge 2 ] || { echo "Missing value for --out" >&2; exit 1; }
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    --keep)
+      [ "$#" -ge 2 ] || { echo "Missing value for --keep" >&2; exit 1; }
+      KEEP_COUNT="$2"
+      shift 2
+      ;;
+    --env-file)
+      [ "$#" -ge 2 ] || { echo "Missing value for --env-file" >&2; exit 1; }
+      ENV_FILE="$2"
+      shift 2
+      ;;
+    --include-env)
+      INCLUDE_ENV=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+case "$KEEP_COUNT" in
+  ''|*[!0-9]*)
+    echo "Invalid --keep value: '${KEEP_COUNT}' (expected non-negative integer)" >&2
+    exit 1
+    ;;
+esac
+
+if [ -z "$OUT_DIR" ]; then
+  OUT_DIR="${TARGET_DIR}/backups"
+fi
+
+if [ -z "$ENV_FILE" ]; then
+  if [ -f "${TARGET_DIR}/.env" ]; then
+    ENV_FILE="${TARGET_DIR}/.env"
+  elif [ -f "/etc/teslamate/teslamate.env" ]; then
+    ENV_FILE="/etc/teslamate/teslamate.env"
+  fi
+fi
+
+ENV_DATABASE_URL=""
+ENV_DATABASE_USER=""
+ENV_DATABASE_PASS=""
+ENV_DATABASE_HOST=""
+ENV_DATABASE_PORT=""
+ENV_DATABASE_NAME=""
+ENV_POSTGRES_USER=""
+ENV_POSTGRES_PASSWORD=""
+ENV_POSTGRES_DB=""
+ENV_PG_DUMP_BIN=""
+
+strip_outer_quotes() {
+  v="$1"
+  case "$v" in
+    \"*\")
+      v="${v#\"}"
+      v="${v%\"}"
+      ;;
+    \'*\')
+      v="${v#\'}"
+      v="${v%\'}"
+      ;;
+  esac
+  printf '%s' "$v"
+}
+
+parse_env_file() {
+  f="$1"
+  while IFS= read -r raw || [ -n "$raw" ]; do
+    line=$(printf '%s' "$raw" | tr -d '\r')
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      ''|'#'*) continue ;;
+      export\ *|export\	*)
+        line="${line#export}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        ;;
+    esac
+    case "$line" in
+      *=*)
+        k="${line%%=*}"
+        v="${line#*=}"
+        k="${k%"${k##*[![:space:]]}"}"
+        v=$(strip_outer_quotes "$v")
+        case "$k" in
+          DATABASE_URL) ENV_DATABASE_URL="$v" ;;
+          DATABASE_USER) ENV_DATABASE_USER="$v" ;;
+          DATABASE_PASS) ENV_DATABASE_PASS="$v" ;;
+          DATABASE_HOST) ENV_DATABASE_HOST="$v" ;;
+          DATABASE_PORT) ENV_DATABASE_PORT="$v" ;;
+          DATABASE_NAME) ENV_DATABASE_NAME="$v" ;;
+          POSTGRES_USER) ENV_POSTGRES_USER="$v" ;;
+          POSTGRES_PASSWORD) ENV_POSTGRES_PASSWORD="$v" ;;
+          POSTGRES_DB) ENV_POSTGRES_DB="$v" ;;
+          PG_DUMP_BIN) ENV_PG_DUMP_BIN="$v" ;;
+        esac
+        ;;
+    esac
+  done < "$f"
+}
+
+if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
+  [ -r "$ENV_FILE" ] || { echo "Error: cannot read env file ${ENV_FILE}" >&2; exit 1; }
+  parse_env_file "$ENV_FILE"
+fi
+
+DB_USER="${ENV_DATABASE_USER:-${ENV_POSTGRES_USER:-teslamate}}"
+DB_PASS="${ENV_DATABASE_PASS:-${ENV_POSTGRES_PASSWORD:-}}"
+DB_NAME="${ENV_DATABASE_NAME:-${ENV_POSTGRES_DB:-teslamate}}"
+DB_HOST="${ENV_DATABASE_HOST:-127.0.0.1}"
+DB_PORT="${ENV_DATABASE_PORT:-5432}"
+
+find_pg_dump() {
+  if [ -n "$ENV_PG_DUMP_BIN" ] && [ -x "$ENV_PG_DUMP_BIN" ]; then
+    printf '%s\n' "$ENV_PG_DUMP_BIN"
+    return
+  fi
+  if command -v pg_dump >/dev/null 2>&1; then
+    command -v pg_dump
+    return
+  fi
+  for v in 19 18 17 16 15; do
+    for base in "/opt/homebrew/opt/postgresql@${v}/bin" "/usr/local/opt/postgresql@${v}/bin"; do
+      if [ -x "${base}/pg_dump" ]; then
+        printf '%s\n' "${base}/pg_dump"
+        return
+      fi
+    done
+  done
+}
+
+mkdir -p "$OUT_DIR"
+STAMP=$(date +%Y%m%d-%H%M%S)
+TMP_FILE="${OUT_DIR}/.teslamate-${STAMP}.sql.gz.tmp"
+OUT_FILE="${OUT_DIR}/teslamate-${STAMP}.sql.gz"
+
+COMPOSE_FILE="${TARGET_DIR}/docker-compose.yml"
+USE_DOCKER=0
+if [ -f "$COMPOSE_FILE" ] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  if (cd "$TARGET_DIR" && docker compose ps --status running --services 2>/dev/null | grep -qx "database"); then
+    USE_DOCKER=1
+  fi
+fi
+
+umask 077
+if [ "$USE_DOCKER" -eq 1 ]; then
+  echo "Dumping PostgreSQL from running Docker 'database' container..."
+  (cd "$TARGET_DIR" && docker compose exec -T database pg_dump -U "$DB_USER" "$DB_NAME") | gzip -9 > "$TMP_FILE"
+else
+  PG_DUMP_EXE=$(find_pg_dump || true)
+  [ -n "$PG_DUMP_EXE" ] || { echo "Error: pg_dump not found (and no running Docker 'database' container)." >&2; exit 1; }
+  echo "Dumping PostgreSQL via ${PG_DUMP_EXE}..."
+  if [ -n "$ENV_DATABASE_URL" ]; then
+    "$PG_DUMP_EXE" "$ENV_DATABASE_URL" | gzip -9 > "$TMP_FILE"
+  else
+    PGPASSWORD="$DB_PASS" "$PG_DUMP_EXE" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" "$DB_NAME" | gzip -9 > "$TMP_FILE"
+  fi
+fi
+
+gzip -t "$TMP_FILE"
+chmod 600 "$TMP_FILE"
+mv -f "$TMP_FILE" "$OUT_FILE"
+TMP_FILE=""
+
+if [ "$INCLUDE_ENV" -eq 1 ] && [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
+  cp "$ENV_FILE" "${OUT_DIR}/.env.backup"
+  chmod 600 "${OUT_DIR}/.env.backup"
+fi
+
+if [ "$KEEP_COUNT" -gt 0 ]; then
+  ls -1t "${OUT_DIR}"/teslamate-*.sql.gz 2>/dev/null | tail -n +"$((KEEP_COUNT + 1))" | while IFS= read -r old_f; do
+    [ -n "$old_f" ] && rm -f "$old_f"
+  done
+fi
+
+SIZE_DESC=$(ls -lh "$OUT_FILE" | awk '{print $5}')
+echo "Backup verified: ${OUT_FILE} (${SIZE_DESC}, keep=${KEEP_COUNT})"

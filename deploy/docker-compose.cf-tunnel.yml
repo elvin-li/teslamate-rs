@@ -1,0 +1,14 @@
+# Optional overlay: Cloudflare Zero Trust fixed-domain tunnel (no inbound ports required on VPS/NAS/home host)
+# In Cloudflare Zero Trust -> Networks -> Tunnels -> Public Hostname, point your domain to:
+#   http://teslamate-rs:4000
+# Usage: docker compose -f docker-compose.yml -f deploy/docker-compose.cf-tunnel.yml up -d
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: teslamate-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --token ${CF_TUNNEL_TOKEN:?Set CF_TUNNEL_TOKEN in .env}
+    depends_on:
+      teslamate-rs:
+        condition: service_healthy
+    mem_limit: 48m

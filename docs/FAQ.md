@@ -71,6 +71,18 @@ While the all-in-one Docker stack and Home Assistant Add-on default to `PostgreS
 
 </details>
 
+<details>
+<summary><strong>Which platforms have prebuilt packages? Why does GitHub Packages (GHCR) only list Linux?</strong></summary>
+
+- **GitHub Packages (`ghcr.io/elvin-li/teslamate-rs`)** publishes **Linux multi-arch OCI container images (`linux/amd64`, `linux/arm64`)** — Docker images are Linux-based by design and run natively on Linux hosts, macOS (Docker Desktop / OrbStack), and Windows (Docker Desktop / WSL2), alongside Home Assistant Add-on images (`amd64` and `aarch64`).
+- **GitHub Releases** publishes standalone prebuilt native binaries (+ `.sha256` & combined `SHA256SUMS`) for **all 6 common platforms**:
+  - **Linux (static musl)**: `linux-amd64`, `linux-arm64`, `linux-armv7`
+  - **macOS**: `darwin-arm64` (Apple Silicon), `darwin-amd64` (Intel)
+  - **Windows**: `windows-amd64.exe`
+- On macOS, `./scripts/install-binary.sh` automatically clears the Gatekeeper quarantine flag. If you download the macOS binary manually in a browser, run `xattr -d com.apple.quarantine teslamate-rs-* && chmod +x teslamate-rs-*` before executing.
+
+</details>
+
 ---
 
 ## 2. Battery, Sleep & Telemetry
@@ -159,7 +171,7 @@ Built-in Leaflet 1.9 uses standard `WGS-84` OpenStreetMap tiles (no API key need
 Set `AUTH_USERNAME` (default `admin`) and a strong `AUTH_PASSWORD` in `.env` (or install with `install.sh --with-auth`). All UI routes, APIs, and WebSockets require HTTP Basic Auth when `AUTH_PASSWORD` is non-empty, while **health probes remain exempt**:
 - `/health`, `/health/ready`, `/api/health`, `/api/health/ready`
 
-If you expose TeslaMate-RS publicly, **always** terminate TLS/HTTPS in front of it (via Nginx, Caddy, Traefik, Cloudflare Tunnel, or Tailscale).
+If you expose TeslaMate-RS publicly, **always** terminate TLS/HTTPS in front of it (via Nginx, Caddy, Traefik, Cloudflare Tunnel, or Tailscale). For one-command VPS setup (`--domain`, `--cf-token`, `--quick-tunnel`, `cloud-init`), see the [Cloud & VPS Deployment Guide](CLOUD_DEPLOY.md).
 
 </details>
 

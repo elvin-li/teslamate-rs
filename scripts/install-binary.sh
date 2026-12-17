@@ -19,7 +19,7 @@ trap cleanup EXIT INT TERM
 
 usage() {
   cat <<'EOF'
-TeslaMate-RS prebuilt static Linux binary installer & updater
+TeslaMate-RS prebuilt binary installer & updater (Linux & macOS)
 
 Usage:
   install-binary.sh [options]
@@ -27,7 +27,7 @@ Usage:
 Options:
   --version <tag>     Release tag to install (default: latest, e.g. v0.8.1 or 0.8.1)
   --bin-dir <path>    Binary install directory (default: /usr/local/bin)
-  --with-systemd      Create 'teslamate' system user, data dirs, env template, and systemd unit
+  --with-systemd      Linux only: create 'teslamate' system user, data dirs, env template, and systemd unit
   --env-file <path>   Environment file path for --with-systemd (default: /etc/teslamate/teslamate.env)
   --data-dir <path>   Data directory for backups/import/srtm (default: /var/lib/teslamate)
   -h, --help          Show this help message
@@ -73,24 +73,41 @@ while [ "$#" -gt 0 ]; do
 done
 
 OS_KIND=$(uname -s)
-if [ "$OS_KIND" != "Linux" ]; then
-  echo "Prebuilt static binaries are published for Linux (amd64 / arm64) only (detected: ${OS_KIND})." >&2
-  if [ "$OS_KIND" = "Darwin" ]; then
-    echo "On macOS, build from source and run with Homebrew PostgreSQL:" >&2
-    echo "  cd web && npm ci && npm run build && cd .. && cargo build --release --bin teslamate-rs && ./deploy/run-macos.sh" >&2
-  fi
-  exit 1
-fi
+case "$OS_KIND" in
+  Linux)
+    OS_TAG="linux"
+    ;;
+  Darwin)
+    OS_TAG="darwin"
+    ;;
+  *)
+    echo "Prebuilt binary auto-installer supports Linux and macOS (detected: ${OS_KIND})." >&2
+    echo "On Windows, download teslamate-rs-<tag>-windows-amd64.exe from https://github.com/${REPO}/releases/latest" >&2
+    exit 1
+    ;;
+esac
 
 RAW_ARCH=$(uname -m)
 case "$RAW_ARCH" in
   x86_64|amd64) ARCH="amd64" ;;
   aarch64|arm64) ARCH="arm64" ;;
+  armv7l|armv7|armhf)
+    if [ "$OS_TAG" != "linux" ]; then
+      echo "Unsupported CPU architecture for ${OS_KIND}: ${RAW_ARCH}" >&2
+      exit 1
+    fi
+    ARCH="armv7"
+    ;;
   *)
-    echo "Unsupported CPU architecture: ${RAW_ARCH} (expected x86_64/amd64 or aarch64/arm64)." >&2
+    echo "Unsupported CPU architecture: ${RAW_ARCH} (expected amd64, arm64, or armv7)." >&2
     exit 1
     ;;
 esac
+
+if [ "$OS_TAG" = "darwin" ] && [ "$WITH_SYSTEMD" -eq 1 ]; then
+  echo "Error: --with-systemd is only supported on Linux (on macOS use deploy/com.teslamate.rs.plist or ./deploy/run-macos.sh)." >&2
+  exit 1
+fi
 
 fetch_url() {
   url="$1"
@@ -148,13 +165,17 @@ if [ "$(id -u)" -ne 0 ]; then
   fi
 fi
 
-ASSET="teslamate-rs-${TAG}-linux-${ARCH}"
+ASSET="teslamate-rs-${TAG}-${OS_TAG}-${ARCH}"
 BASE_DL="https://github.com/${REPO}/releases/download/${TAG}"
 TMP_DIR=$(mktemp -d)
 
 echo "Downloading ${ASSET} (${TAG})..."
-fetch_url "${BASE_DL}/${ASSET}" "${TMP_DIR}/${ASSET}"
-fetch_url "${BASE_DL}/${ASSET}.sha256" "${TMP_DIR}/${ASSET}.sha256"
+if ! fetch_url "${BASE_DL}/${ASSET}" "${TMP_DIR}/${ASSET}" || ! fetch_url "${BASE_DL}/${ASSET}.sha256" "${TMP_DIR}/${ASSET}.sha256"; then
+  if [ "$OS_TAG" = "darwin" ] || [ "$ARCH" = "armv7" ]; then
+    echo "Note: prebuilt ${OS_TAG}-${ARCH} binaries are published starting in v0.8.1+ (check https://github.com/${REPO}/releases or build from source)." >&2
+  fi
+  exit 1
+fi
 
 echo "Verifying SHA-256 checksum..."
 if command -v sha256sum >/dev/null 2>&1; then
@@ -169,6 +190,10 @@ fi
 $SUDO install -d "$BIN_DIR"
 $SUDO install -m 0755 "${TMP_DIR}/${ASSET}" "${BIN_DIR}/teslamate-rs.new"
 $SUDO mv -f "${BIN_DIR}/teslamate-rs.new" "${BIN_DIR}/teslamate-rs"
+
+if [ "$OS_TAG" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
+  $SUDO xattr -d com.apple.quarantine "${BIN_DIR}/teslamate-rs" 2>/dev/null || true
+fi
 
 INSTALLED_VER=$("${BIN_DIR}/teslamate-rs" --version 2>/dev/null || echo "${TAG}")
 echo "Installed ${INSTALLED_VER} to ${BIN_DIR}/teslamate-rs"

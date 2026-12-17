@@ -1,0 +1,24 @@
+# Optional overlay: automatic Let's Encrypt HTTPS reverse proxy via Caddy (handles /ws/live WebSockets)
+# Usage: docker compose -f docker-compose.yml -f deploy/docker-compose.caddy.yml up -d
+# Or set COMPOSE_FILE=docker-compose.yml:docker-compose.caddy.yml in .env (done automatically by install.sh --domain).
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: teslamate-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      teslamate-rs:
+        condition: service_healthy
+    mem_limit: 32m
+
+volumes:
+  caddy-data: {}
+  caddy-config: {}
