@@ -40,6 +40,14 @@ struct WsEnvelope {
 
 /// Validates streaming frame fields against Tesla's expected layout (upstream `valid?/1`),
 /// dropping garbled frames where values land in the wrong CSV columns.
+fn decode_ws_envelope(msg: Message) -> Option<WsEnvelope> {
+    match msg {
+        Message::Text(txt) => serde_json::from_str::<WsEnvelope>(&txt).ok(),
+        Message::Binary(bin) => serde_json::from_slice::<WsEnvelope>(&bin).ok(),
+        _ => None,
+    }
+}
+
 pub fn is_valid_frame(frame: &StreamFrame) -> bool {
     let valid_shift = frame
         .shift_state
@@ -214,8 +222,8 @@ pub async fn run_stream_session(
             Ok(Message::Ping(payload)) => {
                 let _ = write.send(Message::Pong(payload)).await;
             }
-            Ok(Message::Text(txt)) => {
-                let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt) else {
+            Ok(msg @ (Message::Text(_) | Message::Binary(_))) => {
+                let Some(env) = decode_ws_envelope(msg) else {
                     continue;
                 };
                 match env.msg_type.as_str() {
@@ -257,6 +265,9 @@ pub async fn run_stream_session(
                             if tx.send(StreamEvent::Connected).await.is_err() {
                                 break StreamSessionEnd::Closed;
                             }
+                        }
+                        if !had_data {
+                            info!(tag = %vehicle_tag, "tesla stream receiving telemetry");
                         }
                         had_data = true;
                         disconnects = 0;
@@ -435,5 +446,20 @@ mod tests {
         bad_shift.est_lat = Some(31.2);
         bad_shift.est_lng = Some(181.0);
         assert!(!is_valid_frame(&bad_shift));
+    }
+
+    #[test]
+    fn decode_ws_envelope_accepts_text_and_binary_frames() {
+        let raw = r#"{"msg_type":"data:update","tag":"1126","value":"1700000000123,10"}"#;
+        let text_env = decode_ws_envelope(Message::Text(raw.into())).unwrap();
+        assert_eq!(text_env.msg_type, "data:update");
+        assert_eq!(text_env.tag.as_deref(), Some("1126"));
+
+        let bin_env = decode_ws_envelope(Message::Binary(raw.as_bytes().to_vec().into())).unwrap();
+        assert_eq!(bin_env.msg_type, "data:update");
+        assert_eq!(bin_env.value.as_ref().and_then(|v| v.as_str()), Some("1700000000123,10"));
+
+        assert!(decode_ws_envelope(Message::Ping(Vec::new().into())).is_none());
+        assert!(decode_ws_envelope(Message::Binary(b"not json".to_vec().into())).is_none());
     }
 }

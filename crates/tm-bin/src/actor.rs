@@ -72,6 +72,7 @@ pub struct AppState {
     pub owner_api: OwnerApiClient,
     pub geocoder: Arc<OsmGeocoder>,
     pub srtm: SrtmReader,
+    pub terrain_notify: Arc<tokio::sync::Notify>,
     pub geofences: Arc<RwLock<Vec<GeofenceRow>>>,
     pub summaries: Arc<RwLock<HashMap<i16, VehicleSummary>>>,
     pub ws_tx: broadcast::Sender<String>,
@@ -617,6 +618,7 @@ async fn run_vehicle_actor(
                     }
                     Ok(CloseDriveOutcome::Closed(d)) => {
                         info!(car_id = car.id, drive_id = did, "closed stale open drive on startup");
+                        app.terrain_notify.notify_one();
                         if let (Some(sp), Some(ep)) = (d.start_position_id, d.end_position_id) {
                             let pool = app.pool.clone();
                             let geo = Arc::clone(&app.geocoder);
@@ -751,6 +753,7 @@ async fn run_vehicle_actor(
                     match close_drive(&app.pool, did).await {
                         Ok(CloseDriveOutcome::Closed(d)) => {
                             info!(car_id = car.id, drive_id = did, distance_km = ?d.distance, "closed drive");
+                            app.terrain_notify.notify_one();
                             pending_close_drives.pop_front();
                             if let (Some(sp), Some(ep)) = (d.start_position_id, d.end_position_id) {
                                 let pool = app.pool.clone();
@@ -1114,7 +1117,7 @@ async fn run_vehicle_actor(
                     }
                     Effect::StartDrive { ts_ms, initial_frame } => {
                         let dt = ts_ms_to_naive(ts_ms);
-                        let use_srtm = !(settings.use_streaming_api && machine_state.stream_connected);
+                        let use_srtm = should_use_srtm(settings.use_streaming_api, &machine_state);
                         match start_drive(&app.pool, car.id, dt).await {
                             Ok(did) => {
                                 info!(
@@ -1145,9 +1148,8 @@ async fn run_vehicle_actor(
                         }
                     }
                     Effect::RecordPosition { drive_id } => {
-                        let use_srtm = !(drive_id.is_some()
-                            && settings.use_streaming_api
-                            && machine_state.stream_connected);
+                        let use_srtm = drive_id.is_none()
+                            || should_use_srtm(settings.use_streaming_api, &machine_state);
                         if let Some(pos) =
                             build_position(car.id, drive_id, &last_data, &app.srtm, use_srtm)
                         {
@@ -1174,6 +1176,7 @@ async fn run_vehicle_actor(
                             match close_drive(&app.pool, drive_id).await {
                                 Ok(CloseDriveOutcome::Closed(d)) => {
                                     info!(car_id = car.id, drive_id, distance_km = ?d.distance, "closed drive");
+                                    app.terrain_notify.notify_one();
                                     if let (Some(sp), Some(ep)) = (d.start_position_id, d.end_position_id) {
                                         let pool = app.pool.clone();
                                         let geo = Arc::clone(&app.geocoder);
@@ -1199,7 +1202,7 @@ async fn run_vehicle_actor(
                     Effect::StartCharging { ts_ms } => {
                         last_charge_ts_ms = None;
                         let _ = batcher.flush().await;
-                        let use_srtm = !(settings.use_streaming_api && machine_state.stream_connected);
+                        let use_srtm = should_use_srtm(settings.use_streaming_api, &machine_state);
                         if let Some(pos) =
                             build_position(car.id, None, &last_data, &app.srtm, use_srtm)
                             && let Ok(pos_id) = batcher.insert_immediate(pos.clone()).await
@@ -1638,6 +1641,16 @@ fn build_position_at(
     })
 }
 
+fn should_use_srtm(use_streaming_api: bool, state: &VehicleState) -> bool {
+    if !use_streaming_api || !state.stream_connected {
+        return true;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    !state
+        .last_stream_ts_ms
+        .is_some_and(|ts| now_ms.saturating_sub(ts) < 60_000)
+}
+
 fn build_position(
     car_id: i16,
     drive_id: Option<i32>,
@@ -1959,5 +1972,22 @@ mod tests {
         let (wlat, wlon) = resolve_drive_coords(&ds);
         assert!((wlat.unwrap() - 24.4805).abs() < 1e-5);
         assert!((wlon.unwrap() - 118.1833).abs() < 1e-5);
+    }
+
+    #[test]
+    fn should_use_srtm_falls_back_when_stream_silent() {
+        let mut st = VehicleState::new(0);
+        assert!(should_use_srtm(false, &st));
+        assert!(should_use_srtm(true, &st));
+
+        st.stream_connected = true;
+        assert!(should_use_srtm(true, &st));
+
+        let now_ms = Utc::now().timestamp_millis();
+        st.last_stream_ts_ms = Some(now_ms - 120_000);
+        assert!(should_use_srtm(true, &st));
+
+        st.last_stream_ts_ms = Some(now_ms - 5_000);
+        assert!(!should_use_srtm(true, &st));
     }
 }

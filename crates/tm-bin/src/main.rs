@@ -80,6 +80,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     let owner_api = OwnerApiClient::new(http.clone(), None);
     let geocoder = Arc::new(OsmGeocoder::new(http.clone()));
     let srtm = SrtmReader::new(cfg.srtm_cache_dir.clone());
+    let terrain_notify = Arc::new(tokio::sync::Notify::new());
     let geofences = Arc::new(RwLock::new(
         list_geofences(&pool).await.unwrap_or_default(),
     ));
@@ -155,6 +156,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         owner_api,
         geocoder,
         srtm: srtm.clone(),
+        terrain_notify: Arc::clone(&terrain_notify),
         geofences,
         summaries: Arc::new(RwLock::new(HashMap::new())),
         ws_tx,
@@ -179,8 +181,10 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         let t_http = http.clone();
         let t_srtm = srtm.clone();
         let t_shut = shutdown_rx.clone();
+        let t_notify = Arc::clone(&terrain_notify);
+        let t_grafana = Arc::clone(&state.grafana);
         Some(tokio::spawn(run_terrain_worker(
-            t_pool, t_http, t_srtm, t_shut,
+            t_pool, t_http, t_srtm, t_shut, t_notify, t_grafana,
         )))
     } else {
         None
@@ -330,6 +334,8 @@ async fn run_terrain_worker(
     http: reqwest::Client,
     srtm: SrtmReader,
     mut shutdown_rx: watch::Receiver<bool>,
+    terrain_notify: Arc<tokio::sync::Notify>,
+    grafana: Arc<GrafanaStore>,
 ) {
     tokio::select! {
         _ = shutdown_rx.changed() => {
@@ -337,14 +343,16 @@ async fn run_terrain_worker(
                 return;
             }
         }
-        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
     }
 
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
-        run_terrain_pass(&pool, &http, &srtm, &shutdown_rx).await;
+        if run_terrain_pass(&pool, &http, &srtm, &shutdown_rx).await {
+            grafana.cache.clear().await;
+        }
 
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -352,7 +360,8 @@ async fn run_terrain_worker(
                     break;
                 }
             }
-            _ = tokio::time::sleep(Duration::from_secs(6 * 3600)) => {}
+            _ = terrain_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
         }
     }
 }
@@ -362,12 +371,13 @@ async fn run_terrain_pass(
     http: &reqwest::Client,
     srtm: &SrtmReader,
     shutdown_rx: &watch::Receiver<bool>,
-) {
+) -> bool {
+    let mut updated_any = false;
     let drives = match get_terrain_elevation_drives(pool, None).await {
         Ok(d) => d,
         Err(e) => {
             debug!(error = %e, "terrain backfill drive query failed");
-            return;
+            return false;
         }
     };
 
@@ -389,7 +399,7 @@ async fn run_terrain_pass(
 
         for pos in &positions {
             if *shutdown_rx.borrow() {
-                return;
+                return updated_any;
             }
             match srtm
                 .get_or_download_elevation(http, pos.latitude, pos.longitude)
@@ -415,18 +425,33 @@ async fn run_terrain_pass(
             TerrainStatus::Incomplete
         };
 
-        if (!elevations.is_empty()
+        if !elevations.is_empty()
             || drive.queued
-            || (status == TerrainStatus::Failed && drive.end_date.is_some()))
-            && let Err(e) = add_terrain_elevation(pool, drive.id, &elevations, status, None).await
+            || (status == TerrainStatus::Failed && drive.end_date.is_some())
         {
-            debug!(drive_id = drive.id, error = %e, "failed to store terrain elevations");
+            match add_terrain_elevation(pool, drive.id, &elevations, status, None).await {
+                Ok(()) => {
+                    if !elevations.is_empty() {
+                        updated_any = true;
+                        info!(
+                            drive_id = drive.id,
+                            points = elevations.len(),
+                            ?status,
+                            "backfilled drive terrain elevation"
+                        );
+                    }
+                }
+                Err(e) => {
+                    debug!(drive_id = drive.id, error = %e, "failed to store terrain elevations");
+                }
+            }
         }
 
         if hit_unavailable {
             break;
         }
     }
+    updated_any
 }
 
 async fn wait_for_shutdown_signal() {

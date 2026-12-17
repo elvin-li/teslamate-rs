@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.1
+
+- **Decode Binary Tesla Streaming WebSocket Frames (`tm-crypto-api`)**: Added `decode_ws_envelope` so `Message::Binary` telemetry frames from Tesla's Streaming API are decoded identically to `Message::Text` frames instead of being silently dropped.
+- **SRTM Silence Fallback & Instant Terrain Backfill**: Added `should_use_srtm` in `actor.rs` to look up cached local SRTM `.hgt` elevations inline when streaming has been silent (`>60s` without frames), reduced startup terrain backfill delay (`30s` → `5s`) and fallback poll interval (`6h` → `1h`), woke `run_terrain_worker` immediately on drive close (`terrain_notify`), and cleared `grafana.cache` whenever backfill stores new elevations.
+- **Bilingual Documentation & Screenshot Refresh**: Overhauled English-first `README.md`, synced `README.zh-CN.md`, updated `DOCS.md` and `install.sh`, and refreshed 12 WebP screenshots showcasing all 6 Light/Dark themes, `Tire Pressure`, `Battery Health`, `Database Information`, Theme/Density settings, and mobile responsiveness.
+
 ## 0.8.0
 
 - **Time-of-Use (TOU) Geofence Tariffs (Issue #4454)**: Added non-intrusive `tm_geofence_tariffs` table (foreign-key `ON DELETE CASCADE`), overnight-capable segment billing (`crates/tm-db/src/tariffs.rs`), automatic cost application on charge completion in `actor.rs`, `GET/PUT /api/geofences/{id}/tariffs` with validation and historical recalculation, and an in-form TOU editor in `GeofencesView` (including a one-click 22:00–08:00 peak/off-peak preset).

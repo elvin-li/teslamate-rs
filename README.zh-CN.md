@@ -4,13 +4,16 @@
 
 # TeslaMate-RS
 
-**基于原生 PostgreSQL 的极限效率单二进制 [TeslaMate](https://github.com/teslamate-org/teslamate) Rust 重构版** —— 彻底淘汰 Elixir BEAM 虚拟机、Phoenix LiveView 与外部 Grafana 容器，同时保持与官方库结构（`public.schema_migrations`）及加密令牌（`private.tokens` / `AES.GCM.V1`）的 **100% 双向兼容**。
+**基于原生 PostgreSQL 的极限效率单二进制 [TeslaMate](https://github.com/teslamate-org/teslamate) Rust 重构版** —— 彻底淘汰 Elixir BEAM 虚拟机、Phoenix LiveView 与外部 Grafana 容器（空闲仅 **`4.1 MB` 内存**、单二进制 **`~7.8–10 MB`**），同时保持与官方库结构（`public.schema_migrations`）及加密令牌（`private.tokens` / `AES.GCM.V1`）的 **100% 双向兼容**。
 
 [English](README.md) | **简体中文**
 
+[核心优势](#核心优势) · [界面与主题](#界面展示与主题矩阵) · [功能特性](#核心功能一览) · [30秒无损迁移](#30-秒无损平滑迁移随时回滚) · [安装部署](#部署方式选择) · [接口与环境变量](#常用-http-api-接口) · [常见问题](#常见问题) · [架构说明](#系统架构与-workspace-模块)
+
 [![CI](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml)
 [![Release Containers & HA Add-on](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml)
-[![Version](https://img.shields.io/badge/version-v0.7.4-blue)](https://github.com/elvin-li/teslamate-rs/releases/tag/v0.7.4)
+[![Release](https://img.shields.io/github/v/release/elvin-li/teslamate-rs?color=blue)](https://github.com/elvin-li/teslamate-rs/releases/latest)
+[![Stars](https://img.shields.io/github/stars/elvin-li/teslamate-rs?style=flat)](https://github.com/elvin-li/teslamate-rs/stargazers)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-orange)](LICENSE)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-000000?logo=rust)](Cargo.toml)
 
@@ -20,65 +23,94 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark-ocean.webp" />
-  <img src="docs/screenshots/overview-light.webp" alt="TeslaMate-RS 车辆总览界面" width="100%" />
+  <img src="docs/screenshots/overview-zh-lavender.webp" alt="TeslaMate-RS 车辆总览界面" width="100%" />
 </picture>
 
 </div>
 
 ---
 
-## 官方原版 vs. TeslaMate-RS 核心指标对比
+## 核心优势
 
-基于真实生产级 PostgreSQL 17 数据库实测（`positions` 表 **`1,118 万+`** 行，1 年跨度 **`440 万+`** 行）：
+- **极低资源，随处可跑（空闲 `4.1 MB` 内存）**：淘汰 BEAM + Grafana 约 `550–650 MB` 常驻开销，在树莓派 Zero 2 W、`512 MB` 小内存云主机、HA Green 或家用 NAS 上都能轻松与 `PostgreSQL 15–19` 同机共存。
+- **内置 25 套官方看板，告别 Grafana**：原生内置全部 **25 套官方 TeslaMate 仪表盘**（含 **四轮胎压走势**）与 **月度出行报告**，支持 **GPX 1.1 / CSV 导出** 与 **围栏峰谷分时电价**。
+- **30 秒无损迁移，免重新登录**：直连现有官方数据库并沿用原 `ENCRYPTION_KEY`，原有 `109` 条 Ecto 迁移与 `AES.GCM.V1` 令牌即刻生效，且可随时切换回官方容器。
+- **零吸血防唤醒 + 实时流高程全覆盖**：纯函数状态机严守防唤醒约束，完整解码 **Text 与 Binary** 特斯拉实时流 WebSocket 帧，支持本地 SRTM `.hgt` `8 字节`零堆内存直读与行程结束即时回填。
 
-| 对比维度 | 官方原版 (Elixir + Grafana) | TeslaMate-RS (`v0.7.4`) |
+---
+
+## 官方原版 vs. TeslaMate-RS（`v0.8.1`）
+
+基于真实生产级 PostgreSQL 数据库实测（`positions` 表 **`1,118 万+`** 行，1 年跨度 **`440 万+`** 行）：
+
+| 对比维度 | 官方原版 (Elixir + Grafana) | TeslaMate-RS（`v0.8.1`） |
 | --- | --- | --- |
-| **二进制与技术栈** | Elixir BEAM + Phoenix + 独立 Grafana 容器 | **`7.6 MB`** 单一 Rust 可执行文件（纯 `rustls` 零 OpenSSL，2 线程受限 Tokio 运行时，`512 KiB` 栈） |
-| **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 + ECharts 6 + Leaflet 1.9** SPA（**`~420 KB`**，`430,254 bytes`，ECharts 纯按需异步加载） |
-| **内存占用** | 多容器常驻 `~550–650 MB` RSS | `vmmap` 实测空闲仅 **`4.1 MB`** / 连续跑 5 个 1 年重报表后 **`11.0 MB`** |
+| **二进制与技术栈** | Elixir BEAM + Phoenix + 独立 Grafana 容器 | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** 静态 Linux 单文件（纯 `rustls` 零 OpenSSL，2 线程 Tokio 运行时，`512 KiB` 栈） |
+| **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9**（**`420.2 KB`**，ECharts 纯按需异步加载） |
+| **内存占用** | 多容器常驻 `~550–650 MB` RSS | `vmmap` 实测空闲仅 **`4.1 MB`** / 重负载 1 年多表查询后 **`11.0 MB`** |
 | **车辆休眠 DB 连接** | BEAM / Grafana 长连接池常驻 | **归零连接池**（`min_connections = 0`、`idle_timeout = 60s`，车辆休眠后 PG 活跃连接自动归 **`0`**） |
 | **磁盘写事务次数** | 逐帧写入 `positions` | `PositionBatcher` **`UNNEST` 微批原子写入**（满 15 帧 / 5 秒 / 状态切换 / `SIGTERM` 强制落盘，减少 **`85%+`** 写事务） |
-| **1 年跨度分析耗时** | Grafana 逐面板串行 SQL（1y `行程详情` `12,358 ms`） | 内置 `BEGIN TRANSACTION READ ONLY` + gzip 缓存引擎（1y `行程详情` **`124 ms`**、`行程统计` **`135 ms`**、`满电续航估算` **`136 ms`**、`电量分布` **`286 ms`**，缓存命中 **`1.1 ms`**） |
-| **数据库与密钥共生** | 官方 Ecto 迁移与 `Cloak.Ciphers.AES.GCM` | **100% 双向兼容**：直接读写 `public.schema_migrations`（共 `109` 条迁移，绝不新建 `_sqlx_migrations`），原 `ENCRYPTION_KEY` 直接解密 `private.tokens`，**免重新登录** |
-| **本地化与界面体验** | 仅英文界面、割裂双端口 | 单端口一体化驾驶舱，支持 **简体中文 / English**、**5 套浅色/深色精选主题**、移动端 `390×844` 零横向溢出 |
+| **1 年跨度分析耗时** | Grafana 逐面板串行 SQL（1y `行程详情` `12,358 ms`） | 内置只读事务 + `ETag`/gzip 缓存引擎（1y `行程详情` **`124 ms`**、`行程统计` **`135 ms`**、`满电续航估算` **`136 ms`**，缓存命中 **`1.1 ms`**） |
+| **PostgreSQL 与结构** | PG 15–17（`public.schema_migrations` + `AES.GCM.V1`） | 支持 **PG 15–19**（直接执行 `109` 条 Ecto 迁移，不建 `_sqlx_migrations`，仅增 `3` 张 `tm_*` 辅助表，原库零改动、免重登） |
+| **界面、主题与电价** | 仅英文界面、单一固定围栏电价 | **简体中文 / English**、**6 套明暗双色主题**、**3 档字号密度**（标准 / 紧凑 / 大字护眼）、**峰谷分时电价**、**MQTT/HA 实时状态**、**GPX/CSV 导出** |
 
 ---
 
 ## 界面展示与主题矩阵
 
-除顶部预览展示的 **经典默认（Classic Blue）** 明/暗双色外，还内置 **4 套重新设计的明/暗双色主题**（旧版主题 ID 会自动平滑迁移）：
+除顶部预览展示的 **香芋奶紫 · 浅色中文** 与 **海盐冰蓝 · 深色** 外，内置 **6 套精选浅色/深色主题（共 12 种组合）** 与 **3 档字体密度**：
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <strong>极简石墨 · 深色（简体中文）</strong><br /><br />
-      <img src="docs/screenshots/overview-dark-graphite.webp" alt="极简石墨 深色中文总览" width="100%" />
+      <strong>经典默认（Classic Blue）· 浅色</strong><br /><br />
+      <img src="docs/screenshots/overview-light.webp" alt="经典默认 浅色总览" width="100%" />
     </td>
     <td align="center" width="50%">
-      <strong>深海钴蓝 · 深色（English）</strong><br /><br />
-      <img src="docs/screenshots/overview-dark-ocean.webp" alt="深海钴蓝 深色英文总览" width="100%" />
+      <strong>海盐冰蓝（Sea Salt Mist）· 深色</strong><br /><br />
+      <img src="docs/screenshots/overview-dark-ocean.webp" alt="海盐冰蓝 深色总览" width="100%" />
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <strong>森林松绿 · 深色（English）</strong><br /><br />
-      <img src="docs/screenshots/overview-dark-forest.webp" alt="森林松绿 深色英文总览" width="100%" />
+      <strong>极简钛灰（Brushed Titanium）· 深色</strong><br /><br />
+      <img src="docs/screenshots/overview-dark-graphite.webp" alt="极简钛灰 深色总览" width="100%" />
     </td>
     <td align="center" width="50%">
-      <strong>落日暖陶 · 浅色（简体中文）</strong><br /><br />
-      <img src="docs/screenshots/overview-light-sunset.webp" alt="落日暖陶 浅色中文总览" width="100%" />
+      <strong>抹茶薄荷（Matcha Mint）· 深色</strong><br /><br />
+      <img src="docs/screenshots/overview-dark-forest.webp" alt="抹茶薄荷 深色总览" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <strong>蜜桃奶杏（Peach Macaron）· 浅色</strong><br /><br />
+      <img src="docs/screenshots/overview-light-sunset.webp" alt="蜜桃奶杏 浅色总览" width="100%" />
+    </td>
+    <td align="center" width="50%">
+      <strong>四轮胎压走势（第 25 套官方看板）</strong><br /><br />
+      <img src="docs/screenshots/tire-pressure.webp" alt="四轮胎压走势" width="100%" />
     </td>
   </tr>
 </table>
 
 <table>
   <tr>
-    <td align="center" width="72%">
-      <strong>电池健康与衰减分析（180 ms 服务端全库估算）</strong><br /><br />
+    <td align="center" width="50%">
+      <strong>电池健康与衰减估算</strong><br /><br />
       <img src="docs/screenshots/battery-health.webp" alt="电池健康仪表盘" width="100%" />
     </td>
+    <td align="center" width="50%">
+      <strong>数据库状态信息（表体积、行数与索引监控）</strong><br /><br />
+      <img src="docs/screenshots/database-info.webp" alt="数据库状态信息" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="72%">
+      <strong>6 套主题配色与 3 档字号密度配置</strong><br /><br />
+      <img src="docs/screenshots/settings-themes.webp" alt="主题配色与字号密度设置" width="100%" />
+    </td>
     <td align="center" width="28%">
-      <strong>移动端座舱（390×844 · 零溢出）</strong><br /><br />
+      <strong>移动端座舱（390×844）</strong><br /><br />
       <img src="docs/screenshots/mobile-overview.webp" alt="移动端车辆总览" width="100%" />
     </td>
   </tr>
@@ -88,13 +120,13 @@
 
 ## 核心功能一览
 
-### 1. 内置 24 套官方 Grafana 仪表盘与一体化驾驶舱
-- **彻底告别 Grafana 容器**：在 Rust 后端直接解析并执行全部 **24 套官方 Grafana JSON 仪表盘** 以及内置 **月度出行报告**，同时支持在 **设置 → 高级** 导入自定义 Grafana JSON 模板。
-- **双导航布局切换**：支持高效的 **可折叠左侧边栏**（24 套看板一键直达）与 **经典顶部栏** 模式自由切换。
-- **车机级交互体验**：WebSocket（`ws/live`）毫秒级实时推送状态、居中四轮胎压监测、ECharts 6 + Leaflet Canvas 联动轨迹回放（支持 **单次行程** 与 **时段合并合计** 双模式）、充电明细页支持原地修改单次电费与单价。
+### 1. 内置 25 套官方 Grafana 仪表盘与一体化驾驶舱
+- **彻底告别 Grafana 容器**：后端直接执行全部 **25 套官方 Grafana JSON 仪表盘**（含新增 **四轮胎压走势**）以及原生 **月度出行报告**，支持在 **设置 → 高级** 导入自定义 Grafana JSON。
+- **双导航与三档字号密度**：支持 **可折叠左侧边栏** 与 **经典顶部栏**，并提供 **标准舒适**、**紧凑高效**、**大字护眼** 三档字号与间距切换。
+- **车机级交互与长途充电停靠点**：WebSocket（`ws/live`）实时推送、居中四轮胎压、ECharts 6 + Leaflet Canvas 联动行程回放（**单次行程** / **时段合并合计**）、**长途旅行合集**地图自动标出 `⚡` 中途充电站，充电记录支持原地改价。
 
 <details>
-<summary><strong>点击展开全部 24 套内置官方仪表盘 + 月度报告列表</strong></summary>
+<summary><strong>点击展开全部 25 套内置官方仪表盘 + 月度报告列表</strong></summary>
 
 | 分组 | 仪表盘文件名（`dashboards_builtin/`） | UID |
 | --- | --- | --- |
@@ -102,7 +134,7 @@
 | **实时与行程** | 车辆总览（`overview.json`） | `kOuP_Fggz` |
 | | 行程记录（`drives.json`） | `Y8upc6ZRk` |
 | | 行程统计（`drive-stats.json`） | `_7WkNSyWk` |
-| | 长途旅行合集（`trip.json`） | `FkUpJpQZk` |
+| | 长途旅行合集（`trip.json`，叠加 `⚡` 充电停靠标记） | `FkUpJpQZk` |
 | | 全事件时间轴（`timeline.json`） | `SUBgwtigz` |
 | | 车辆状态统计（`states.json`） | `xo4BNRkZz` |
 | | 行程详情（`internal/drive-details.json`） | `zm7wN6Zgz` |
@@ -115,9 +147,10 @@
 | | 充电详情（`internal/charge-details.json`） | `BHhxFeZRz` |
 | **效率与足迹** | 温度与能效分析（`efficiency.json`） | `fu4SiQgWz` |
 | | 温度分布统计（`temperatures.json`） | `teslamate-temperatures` |
+| | 四轮胎压走势（`tire-pressure.json`） | `teslamate-tire-pressure` |
 | | 停放地点（`locations.json`） | `ZzhF-aRWz` |
 | | 到访地点统计（`visited.json`） | `RG_DxSmgk` |
-| **车队与系统** | 里程里程表（`mileage.json`） | `NjtMTFggz` |
+| **车队与系统** | 里程表（`mileage.json`） | `NjtMTFggz` |
 | | 全局统计（`statistics.json`） | `1EZnXszMk` |
 | | 固件更新历史（`updates.json`） | `IiC07mgWz` |
 | | 税务里程报表（`reports/dutch-tax.json`） | `lBIoQIggk` |
@@ -125,102 +158,130 @@
 
 </details>
 
-### 2. 零吸血防唤醒与断电无损续接
-- **纯函数防唤醒状态机（`tm-core`）**：在 `TryingToSleep`（尝试休眠）、`Asleep` 和 `Offline` 状态下严禁调用会唤醒车辆网关的 `vehicle_data` 接口，精确识别哨兵模式、空调预热、车门未锁、OTA 更新等豁免状态。
-- **平滑接管与零内存海拔**：进程重启或崩溃恢复时自动接管未关闭的 `drives` / `charging_processes`，`SIGINT` / `SIGTERM` 退出前强制 Flush 内存缓冲点位；SRTM `.hgt` 海拔直读器仅按 **8 字节 `read_exact_at`** 偏移读取，常驻堆内存严格为 **0 字节**。
+### 2. 地理围栏峰谷分时电价（TOU Tariffs）
+- 在 **地理围栏** 编辑界面直接配置多段峰谷电价（支持如 `22:00–08:00` 跨夜谷电），非侵入式存储于 `tm_geofence_tariffs`（`ON DELETE CASCADE`）。
+- 充电结束自动按本地时区采样时间分段计费，支持 **一键填充国内峰谷预设** 与 **保存并重算该围栏历史充电费用**（`PUT /api/geofences/{id}/tariffs`）。
 
-### 3. 本地备份、FastCDC 加密增量云备份与历史记录合并
-集成于 **设置 → 高级 · 数据与云备份**：
-- **内容分块增量云备份**：基于 FastCDC 滚动哈希分块（`SHA-256` 去重 + gzip + 可选 `ENCRYPTION_KEY` AES-256-GCM 端到端加密），每次仅上传变更数据块，支持 **Google Cloud Storage**、**Google Drive**、**S3 兼容存储** 与 **WebDAV**。
-- **本地 `pg_dump` 快照管理**：支持按需手动备份、Gzip CRC 完整性校验与保留份数自动清理（定时自动备份默认**关闭**，`BACKUP_SCHEDULE_HOURS=0`）。
-- **碎片行程/充电合并与孤儿清理**：支持将相邻分段行程或分段充电一键合并并按官方公式重算能耗/效率，清理极短无效碎片，或执行跨车辆档案合并。
+### 3. 零吸血防唤醒、二进制流解析与即时海拔回填
+- **纯函数防唤醒状态机（`tm-core`）**：在 `TryingToSleep`、`Asleep`、`Offline` 期间严禁调用唤醒接口（包括 `Suspended` 状态下的 `StreamInactive` 严格遵守 `retry_after` 退避），精准识别哨兵、预热、未锁车与 OTA 状态。
+- **Text + Binary 实时流 & SRTM 自动兜底**：同时解析特斯拉流接口的 `Text` 与 `Binary` WebSocket 帧（`tm-crypto-api`）；流静默超过 60 秒时自动启用本地 `.hgt` `8 字节`偏移直读（零堆内存占用）；行程结束立即唤醒后台地形回填任务并自动清理看板缓存。
+- **平滑停机保障**：重启续接进行中行程/充电，`SIGINT` / `SIGTERM` 强制落盘缓存坐标并优雅关闭 WebSocket。
 
-### 4. Home Assistant 生态深度支持与多账号管理
-- **100% MQTT 契约兼容**：支持全部 `teslamate/cars/{id}/...` 主题、字段级别脏检查发布（杜绝无效广播风暴）、`command/logging` 指令控制与 HA MQTT 自动发现。
-- **多账号 + 免密钥地图 + 写实车型外观**：支持同时管理多个 Tesla 账号凭证，零密钥 OpenStreetMap（`WGS-84`）底图 + 一键高德纠偏（`GCJ-02`）切换，自动匹配 Model Y 焕新版（Juniper）/ Model Y L / Model 3 焕新版 / Model S / X / Cybertruck 外观与车身配色。
+### 4. GPX/CSV 导出、健康探针与 Basic Auth 访问保护
+- **数据导出**：支持单次行程 **GPX 1.1** 轨迹导出（含海拔 `<ele>`、UTC 时间、速度/功率/SOC 扩展字段），以及行程与充电记录 UTF-8 BOM **CSV 导出**（Excel 打开不乱码）。
+- **运维与安全**：提供 `/health` 与检查数据库连通性的 `/health/ready` 探针、看板 `ETag` / `304` 协商缓存、`/api/*` 自动 Gzip 压缩，以及可选 HTTP Basic Auth（`AUTH_USERNAME` / `AUTH_PASSWORD`，健康探针豁免）。
 
----
+### 5. 增量加密云备份与历史拼接清理
+所有数据工具集成在 **设置 → 高级 · 数据与云备份**：
+- **FastCDC 内容切片加密云备份**：滚动哈希切片（`SHA-256` 去重 + Gzip + `ENCRYPTION_KEY` 端到端 `AES-256-GCM` 加密），仅上传变化块至 **Google Cloud Storage**、**Google Drive**、**S3 兼容存储** 或 **WebDAV**。
+- **本地 PostgreSQL 备份**：按需 `pg_dump` 压缩快照、Gzip 完整性校验与保留份数裁剪（自动定时默认关闭 `BACKUP_SCHEDULE_HOURS=0`）。
+- **历史拼接与残片清理**：合并被网络中断拆分的行程或充电记录并重算电耗曲线，清理微小碎片或合并跨 `car_id` 档案。
 
-## 30 秒老库无损接管（随时无损回退官方版）
-
-由于表结构、迁移版本表（`public.schema_migrations`）与密文算法（`AES.GCM.V1`）100% 沿用官方规范，老用户切换**无需重新登录 Tesla 账号，也无需导出导入数据**：
-
-1. **停止**官方的 `teslamate` 与 `grafana` 容器（保持原有的 `database` 容器或本机 PostgreSQL 运行）。
-2. **使用原有环境变量启动 `teslamate-rs`**：保持原有的 `DATABASE_*` 参数和 `ENCRYPTION_KEY` 不变（可使用 [deploy/docker-compose.external-db.yml](deploy/docker-compose.external-db.yml)、HA Add-on `external` 模式或原生二进制）。
-3. **浏览器打开 `4000` 端口**：所有历史行程、充电账单、地理围栏立即加载可用，并直接续接实时采集。
-4. **随时切回官方版**：只需停止 `teslamate-rs` 并重新拉起官方容器即可，全程不产生 `_sqlx_migrations` 等私有污染表。
+### 6. MQTT / Home Assistant 实时状态与多账号联动
+- **MQTT 与实时状态徽章**：完整兼容 `teslamate/cars/{id}/...` 主题与 Home Assistant 自动发现，`FxHashMap` 脏检查省流省电；侧边栏底部与设置页实时展示 MQTT/HA 连接状态、Broker、最近上报时间与报错信息。
+- **多账号与国区/海外自适应**：多特斯拉 OAuth 账号独立管理与容灾路由（`tm_accounts` + `private.tokens`），支持免密钥 OpenStreetMap（`WGS-84`）及国内高德纠偏（`GCJ-02`）开关，内置 Model Y 焕新版 Juniper / Y L / Model 3 Highland / S / X / Cybertruck 等写实车型立绘。
 
 ---
 
-## 四种部署方式
+## 30 秒无损平滑迁移（随时回滚）
 
-运行环境需 PostgreSQL 15–17 及 `contrib` 扩展 **`cube`** 与 **`earthdistance`**：
+由于 TeslaMate-RS 共享官方 Ecto 库结构（`public.schema_migrations`）与 `Cloak.Ciphers.AES.GCM` 密钥体系（仅额外增加 `tm_accounts`、`tm_car_accounts`、`tm_geofence_tariffs` 三张隔离辅助表，绝不修改任何官方表），现有用户迁移 **无需重新登录或转换数据库**：
 
-### 方式 A：Home Assistant Add-on（支持内置低内存 PG17 或外接数据库）
-1. 点击顶部 **Add Repository** 徽章，或在 HA **设置 → 加载项 → 加载项商店 → 仓库** 中添加：`https://github.com/elvin-li/teslamate-rs`。
-2. 安装 **TeslaMate-RS** 并按需选择 `database_mode`：
-   - **`embedded`**（默认免折腾）：容器内自动拉起极简调优的 PostgreSQL 17（`shared_buffers=32MB`、`max_connections=20`、`jit=off`），数据持久化在 `/data/pgdata`（随 HA 快照自动备份），未填密钥时自动生成 `/data/.encryption_key`。
-   - **`external`**（零额外数据库开销）：跳过启动内置 PostgreSQL，直接连接 `core-postgres`、NAS 或已有 TeslaMate 数据库（填入原 `encryption_key` 即可免登录接管）。
+1. **停止** 官方 `teslamate` 与 `grafana` 容器（保持现有 PostgreSQL 运行）。
+2. **启动 `teslamate-rs`**：使用相同的 `DATABASE_*` 参数与完全一致的 `ENCRYPTION_KEY`（可用 [deploy/docker-compose.external-db.yml](deploy/docker-compose.external-db.yml)、Home Assistant Add-on `external` 模式或原生二进制）。
+3. **打开 `4000` 端口**：历史行程、充电记录、地理围栏与 OAuth 令牌即刻完整呈现并继续无损采集。
+4. **随时无损回滚**：停掉 `teslamate-rs`、重新启动官方容器即可瞬间切回。
 
-完整配置说明见 [teslamate-rs/DOCS.md](teslamate-rs/DOCS.md)。
+---
 
-### 方式 B：极简 Docker Compose（多架构 `amd64` / `arm64`）
+## 部署方式选择
+
+运行依赖 PostgreSQL **15–19**（需启用 `cube` 与 `earthdistance` 扩展）。按需选择以下任意方式：
+
+### 方式 A：一键 Docker 安装脚本（Linux / VPS / NAS）
+```bash
+curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/install.sh | sh
+```
+支持 `--dir <目录>`、`--port <端口>`、`--version <版本>` 与 `--no-start`（自动生成安全随机 `.env` 密钥并启动容器）。
+
+### 方式 B：Home Assistant Add-on 加载项（内置 PG17 或连接外部库）
+1. 点击顶部 **Add Repository** 徽章，或在 HA **设置 → 加载项 → 加载项商店 → 仓库** 中添加 `https://github.com/elvin-li/teslamate-rs`。
+2. 安装 **TeslaMate-RS** 并选择数据库模式：
+   - **`database_mode: embedded`**（默认）：容器内自带极省内存的 PostgreSQL 17（`shared_buffers=32MB`、`max_connections=20`、`jit=off`），数据存入 `/data/pgdata` 随 HA 快照备份。
+   - **`database_mode: external`**：完全不启动内置数据库（**0 MB** 额外 DB 内存），直接连接 `core-postgres`、NAS 或现有 `PG 15–19`（填入原 `encryption_key`）。
+
+详见 [teslamate-rs/DOCS.md](teslamate-rs/DOCS.md)。
+
+### 方式 C：Docker Compose（多架构 `amd64` / `arm64`）
 ```bash
 cp .env.example .env
-# 编辑 .env 中的 ENCRYPTION_KEY 与 POSTGRES_PASSWORD / DATABASE_PASS
+# 编辑 ENCRYPTION_KEY、POSTGRES_PASSWORD / DATABASE_PASS 与 TZ（如 Asia/Shanghai）
 docker compose up -d
 
-# 如需附带轻量 Mosquitto MQTT Broker：
+# 如需同时拉起内置 Mosquitto MQTT 服务：
 docker compose --profile mqtt up -d
 ```
-- 默认 [docker-compose.yml](docker-compose.yml) 启动低内存调优的 `postgres:17-alpine`（`mem_limit: 192m`、`shared_buffers=32MB`、`jit=off`）与 `ghcr.io/elvin-li/teslamate-rs:latest`（`mem_limit: 64m`、`read_only: true`）。
-- 对接既有宿主机 / NAS PostgreSQL，使用外部数据库编排文件：
+- 默认 [docker-compose.yml](docker-compose.yml) 启动调优版 `postgres:17-alpine`（`mem_limit: 192m`）与 `ghcr.io/elvin-li/teslamate-rs:latest`（`mem_limit: 64m`、`read_only: true`）。
+- 连接宿主机/NAS 已有数据库请使用：
   ```bash
   docker compose -f deploy/docker-compose.external-db.yml up -d
   ```
 
-### 方式 C：一键 PostgreSQL 安装与低内存调优脚本（Linux / 树莓派 / Armbian / macOS）
-一键完成 `postgresql` + `postgresql-contrib` 安装、低内存档位调优（`ultra-lean` 适合 `<= 2 GB` 内存；`balanced` 适合 `> 2 GB`）、建库授权、启用 `cube`/`earthdistance` 与 `.env` 生成：
+### 方式 D：预编译静态二进制 & 一键部署 PostgreSQL 脚本
+可直接在 [最新 Release 页面](https://github.com/elvin-li/teslamate-rs/releases/latest) 下载开箱即用的 `linux-amd64` / `linux-arm64` 静态二进制文件及 `.sha256` 校验。
 
+如需在 Linux / 树莓派 / Armbian / macOS 上快速初始化低内存 PostgreSQL：
 ```bash
 chmod +x scripts/setup-postgres.sh
 ./scripts/setup-postgres.sh
 
-# 树莓派 / Armbian 无人值守极简模式：
+# 树莓派 / Armbian 非交互式超低内存档：
 ./scripts/setup-postgres.sh --profile ultra-lean --non-interactive
 
-# 已有 PostgreSQL（跳过软件安装，仅建库授权与低内存调优）：
+# 已有 PostgreSQL（跳过软件安装，仅建库与调优）：
 ./scripts/setup-postgres.sh --skip-install --non-interactive
 ```
+配套配置与 SQL 模板见 [deploy/postgres-lowmem.conf](deploy/postgres-lowmem.conf)、[deploy/init-teslamate-db.sql](deploy/init-teslamate-db.sql) 与 [.env.example](.env.example)。
 
-独立调优与 SQL 参考模板见：[deploy/postgres-lowmem.conf](deploy/postgres-lowmem.conf)、[deploy/init-teslamate-db.sql](deploy/init-teslamate-db.sql)、[.env.example](.env.example)。
+> **关于 `SUPERUSER` 说明**：官方迁移 `20240929084639_recreate_geo_extensions.sql` 会重建 `cube` 与非受信任扩展 `earthdistance`。首次迁移完成后可根据需要收回权限：`sudo -u postgres psql -c "ALTER ROLE teslamate NOSUPERUSER;"`。
 
-> **关于初始 `SUPERUSER` 权限的说明**：官方迁移文件 `20240929084639_recreate_geo_extensions.sql` 会执行 `DROP EXTENSION IF EXISTS cube CASCADE; CREATE EXTENSION earthdistance`，而 PostgreSQL 17 默认禁止非超级用户重建 `earthdistance`。首次迁移完成后如需收紧权限，可执行 `sudo -u postgres psql -c "ALTER ROLE teslamate NOSUPERUSER;"`。
-
-### 方式 D：源码原生编译（macOS `launchd` / Linux `systemd`）
+### 方式 E：源码原生编译（macOS `launchd` / Linux `systemd`）
 ```bash
 cd web && npm ci && npm run build && cd ..
 cargo build --release --bin teslamate-rs
 
-# macOS Apple Silicon 后台守护启动包装脚本：
+# macOS Apple Silicon 一键启动（自动优先匹配 Homebrew PG 19 / 18 / 17）：
 ./deploy/run-macos.sh
 ```
-服务模板见 [deploy/com.teslamate.rs.plist](deploy/com.teslamate.rs.plist)（macOS）与 [deploy/teslamate-rs.service](deploy/teslamate-rs.service)（Linux `systemd`，含 `MemoryMax=64M` 护栏）。
+后台托管模板见 [deploy/com.teslamate.rs.plist](deploy/com.teslamate.rs.plist)（macOS）和 [deploy/teslamate-rs.service](deploy/teslamate-rs.service)（Linux `systemd`，限制 `MemoryMax=64M`）。
 
 ---
 
-## 环境变量速查表
+## 常用 HTTP API 接口
 
-完整配置定义位于 [`crates/tm-bin/src/config.rs`](crates/tm-bin/src/config.rs)，100% 沿用官方命名：
+| 接口 | 用途 |
+| --- | --- |
+| `GET /health` · `GET /health/ready` | 存活与数据库就绪检查探针（始终免 Basic Auth） |
+| `GET /api/bootstrap` · `GET /ws/live` | 前端初始化数据（含 `mqtt_status`、多账号摘要）与实时 WebSocket 推送 |
+| `GET /api/grafana/dashboards`（`/{uid}`） | 仪表盘列表与定义，支持单调 `ETag` / `304 Not Modified` |
+| `GET/PUT /api/geofences/{id}/tariffs` | 读写地理围栏分时电价规则并触发历史充电费用重算 |
+| `GET /api/drives/{id}/gpx` | 导出单次行程 WGS-84 GPX 1.1 轨迹（含海拔、UTC 时间、速度/功率/SOC） |
+| `GET /api/drives/export.csv` · `/api/charges/export.csv` | 导出行程或充电记录为 UTF-8 BOM RFC-4180 CSV |
 
-| 类别 | 变量名 | 默认值 | 说明 |
+---
+
+## 环境变量说明
+
+所有环境变量由 [`crates/tm-bin/src/config.rs`](crates/tm-bin/src/config.rs) 解析，完全兼容官方 TeslaMate 命名：
+
+| 分类 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| **数据库** | `DATABASE_URL` | *未设置* | 完整 Postgres 连接串（设置后覆盖下方分拆项） |
+| **数据库** | `DATABASE_URL` | *未设置* | 完整 Postgres URL（优先于拆分字段） |
 | | `DATABASE_USER` | `postgres` | PostgreSQL 用户名 |
 | | `DATABASE_PASS` | `postgres` | PostgreSQL 密码 |
-| | `DATABASE_HOST` | `localhost` | PostgreSQL 主机名 |
+| | `DATABASE_HOST` | `localhost` | PostgreSQL 主机地址 |
 | | `DATABASE_PORT` | `5432` | PostgreSQL 端口 |
-| | `DATABASE_NAME` | `teslamate` | PostgreSQL 数据库名 |
+| | `DATABASE_NAME` | `teslamate` | 数据库名 |
 | | `DATABASE_SOCKET_DIR` | *未设置* | Unix Domain Socket 目录（可选） |
 | | `DATABASE_POOL_SIZE` | `3` | 最大连接数（空闲 60 秒后仍自动缩容至 `0`） |
 | | `DATABASE_TIMEOUT` | `60000` | SQL 查询超时时间（毫秒） |
@@ -229,7 +290,9 @@ cargo build --release --bin teslamate-rs
 | **加密与服务** | `ENCRYPTION_KEY` | *未设置* | `AES.GCM.V1` 令牌与云备份端到端加密密钥（迁移老库时须与原版一致） |
 | | `PORT` | `4000` | HTTP / WebSocket 监听端口 |
 | | `HTTP_BINDING_ADDRESS` | `0.0.0.0` | HTTP 服务监听地址 |
-| | `TZ` | `UTC` | 运行时区（容器/HA 推荐 `Asia/Shanghai`） |
+| | `AUTH_USERNAME` | `admin` | HTTP Basic Auth 用户名（配置了 `AUTH_PASSWORD` 后生效） |
+| | `AUTH_PASSWORD` | *未设置* | 可选网页访问密码（`/health` 与 `/health/ready` 探针豁免） |
+| | `TZ` | `UTC` | 运行时区（如 `UTC`、`America/New_York`、`Europe/Berlin`、`Asia/Shanghai`） |
 | **采集与数据** | `IMPORT_DIR` | *未设置* | TeslaFi / CSV 历史导入目录 |
 | | `SRTM_CACHE_DIR` | *未设置* | 本地 `.hgt` 高程缓存目录 |
 | | `DEFAULT_GEOFENCE` | *未设置* | 未命中地理围栏时的默认位置名称 |
@@ -253,6 +316,19 @@ cargo build --release --bin teslamate-rs
 
 ---
 
+## 常见问题
+
+- **会误唤醒休眠中的车辆吗？**
+  不会。`tm-core` 状态机在 `TryingToSleep`、`Asleep`、`Offline` 下仅做不会唤醒车机的状态检查，睡眠或离线时主动断开 Streaming，并在收到限流/静默事件时严格遵守 `retry_after`。
+- **从官方 TeslaMate 切过来之后还能切回去吗？**
+  可以。`teslamate-rs` 直接运行官方 109 条 Ecto 迁移且不修改任何官方表结构（仅使用 3 张 `tm_*` 前缀辅助表），停止后即可随时切回官方容器。
+- **同时支持国际版和中国区特斯拉账号吗？**
+  支持。程序会根据令牌自动路由国际区与国区 Owner API / Streaming 地址，并支持多账号并行管理与故障转移。
+- **地图显示需要申请第三方地图 Key 吗？**
+  不需要。内置 Leaflet 1.9 地图默认使用免密钥 `WGS-84` OpenStreetMap 底图，在设置页也可一键切换高德纠偏（`GCJ-02`）坐标。
+
+---
+
 ## 系统架构与 Workspace 模块
 
 ```mermaid
@@ -261,7 +337,7 @@ flowchart LR
   API --> Core["tm-core<br/>(纯函数防唤醒状态机)"]
   Core --> DB["tm-db<br/>(零空闲连接池 / 批写入 / 分析引擎)"]
   Core --> IO["tm-io<br/>(MQTT / SRTM 8B直读 / 地理围栏)"]
-  DB --> PG["PostgreSQL 15-17<br/>(完全兼容官方 Ecto 库结构)"]
+  DB --> PG["PostgreSQL 15-19<br/>(完全兼容官方 Ecto 库结构)"]
   IO --> Broker["MQTT Broker / Home Assistant"]
   Bin["tm-bin<br/>(2线程 Tokio / Axum / Brotli 前端 / 云备份)"] --> Core
   Bin --> DB
@@ -270,14 +346,14 @@ flowchart LR
 
 | Crate | 核心职责 | 主要源码模块 |
 | --- | --- | --- |
-| [`crates/tm-db`](crates/tm-db) | 官方 Ecto 迁移执行器（`migrations_ecto/` 共 `109` 条 SQL）、`min_connections=0` 连接池、`UNNEST` 微批写入、`close_drive`、Grafana SQL 引擎与列式分析查询 | `migrate.rs`、`pool.rs`、`batcher.rs`、`grafana_engine.rs`、`maintenance.rs` |
-| [`crates/tm-crypto-api`](crates/tm-crypto-api) | `Cloak.Ciphers.AES.GCM`（`AES.GCM.V1`）加解密、多账号 OAuth Token 自动刷新、Owner API 与 Streaming WS | `vault.rs`、`oauth.rs`、`owner_api.rs`、`streaming.rs` |
+| [`crates/tm-db`](crates/tm-db) | 官方 Ecto 迁移执行器（`migrations_ecto/` 共 `109` 条 SQL）、`min_connections=0` 连接池、`UNNEST` 微批写入、`close_drive`、分时电价、Grafana SQL 引擎与列式分析查询 | `migrate.rs`、`pool.rs`、`batcher.rs`、`grafana_engine.rs`、`tariffs.rs`、`maintenance.rs` |
+| [`crates/tm-crypto-api`](crates/tm-crypto-api) | `Cloak.Ciphers.AES.GCM`（`AES.GCM.V1`）加解密、多账号 OAuth Token 自动刷新、Owner API 与 Streaming WS（Text + Binary JSON 帧解码） | `vault.rs`、`oauth.rs`、`owner_api.rs`、`streaming.rs` |
 | [`crates/tm-core`](crates/tm-core) | 零 I/O 纯函数防唤醒车辆状态机、单位换算与实时遥测摘要 | `machine.rs`、`summary.rs`、`units.rs`、`types.rs` |
-| [`crates/tm-io`](crates/tm-io) | `rumqttc` 脏检查 MQTT 发布器、HA 自动发现、零堆内存 8 字节 SRTM 高程直读、OSM 逆地理缓存与地理围栏 | `mqtt.rs`、`home_assistant.rs`、`srtm.rs`、`geocoder.rs`、`geofence.rs`、`importer.rs` |
-| [`crates/tm-bin`](crates/tm-bin) | 受限 2-Worker Tokio 入口、Axum REST/WS 服务、Brotli-11 静态资源路由、本地 `pg_dump` 与 FastCDC 增量云备份 | `main.rs`、`web.rs`、`assets.rs`、`grafana_store.rs`、`backup.rs`、`cloud_backup.rs`、`config.rs` |
+| [`crates/tm-io`](crates/tm-io) | `rumqttc` 脏检查 MQTT 发布器 + 实时连接状态监控、HA 自动发现、零堆内存 8 字节 SRTM 高程直读、OSM 逆地理缓存与地理围栏 | `mqtt.rs`、`home_assistant.rs`、`srtm.rs`、`geocoder.rs`、`geofence.rs`、`importer.rs` |
+| [`crates/tm-bin`](crates/tm-bin) | 受限 2-Worker Tokio 入口、Axum REST/WS/GPX/CSV 服务、Basic Auth、Brotli-11 静态资源路由、本地 `pg_dump` 与 FastCDC 增量云备份 | `main.rs`, `web.rs`, `assets.rs`, `grafana_store.rs`, `backup.rs`, `cloud_backup.rs`, `config.rs` |
 
 ### 跟进上游官方演进
-根目录 [UPSTREAM_COMMIT](UPSTREAM_COMMIT) 记录了当前对齐的官方基准版本（`v4.5.0` 以及官方 Rust 参考 PR `pr-5881-sqlx` / `pr-5955-mqtt`）。可通过 `./scripts/sync_upstream_check.sh` 配合 [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) 自动比对上游新增数据库迁移、车辆状态阈值、MQTT Topic 与仪表盘 SQL 差异。
+根目录 [UPSTREAM_COMMIT](UPSTREAM_COMMIT) 记录了当前对齐的官方基准版本（`v4.5.0`，并跟进融合了上游 `#6092`、`#5867`、`#5637` 等修复与功能）。可通过 `./scripts/sync_upstream_check.sh` 配合 [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) 比对上游迁移、阈值、MQTT 主题与仪表盘 SQL 变更。
 
 ---
 

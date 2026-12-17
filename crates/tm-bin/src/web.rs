@@ -2349,6 +2349,7 @@ mod tests {
             owner_api,
             geocoder,
             srtm,
+            terrain_notify: Arc::new(tokio::sync::Notify::new()),
             geofences: Arc::new(RwLock::new(Vec::new())),
             summaries: Arc::new(RwLock::new(HashMap::new())),
             ws_tx,

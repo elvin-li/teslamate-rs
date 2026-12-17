@@ -17,7 +17,7 @@ Usage:
 Options:
   --dir <path>      Target directory (default: ./teslamate-rs)
   --port <port>     HTTP listen port (default: 4000)
-  --version <tag>   Container image tag (default: latest, e.g. 0.7.4)
+  --version <tag>   Container image tag (default: latest, e.g. 0.8.1)
   --no-start        Download files and generate .env without starting containers
   -h, --help        Show this help message
 EOF
