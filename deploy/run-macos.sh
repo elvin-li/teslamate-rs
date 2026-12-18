@@ -43,6 +43,8 @@ export MQTT_HOST="${MQTT_HOST:-127.0.0.1}"
 export MQTT_PORT="${MQTT_PORT:-1883}"
 export PORT="${PORT:-4001}"
 export HTTP_BINDING_ADDRESS="${HTTP_BINDING_ADDRESS:-127.0.0.1}"
+# Set HTTP_UNIX_SOCKET (e.g. /path/to/teslamate-rs.sock) to bind a Unix domain socket instead of TCP PORT.
+export HTTP_UNIX_SOCKET="${HTTP_UNIX_SOCKET:-}"
 
 export IMPORT_DIR="${IMPORT_DIR:-$PARENT_DIR/import}"
 export BACKUP_DIR="${BACKUP_DIR:-$PARENT_DIR/backups}"

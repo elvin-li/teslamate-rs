@@ -228,29 +228,77 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let addr = cfg.http_socket_addr().map_err(std::io::Error::other)?;
-    if cfg.auth_password.as_deref().unwrap_or("").is_empty() && !addr.ip().is_loopback() {
-        warn!(
-            %addr,
-            "HTTP Basic Auth is disabled while listening on a non-loopback address; set AUTH_PASSWORD or keep behind a VPN/reverse proxy"
-        );
-    }
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    info!(
-        %addr,
-        brotli_kb = format_args!("{:.1}", assets::TOTAL_BROTLI_BYTES as f64 / 1024.0),
-        "teslamate-rs listening"
-    );
-
     let router = web::build_router(Arc::clone(&state));
     let shutdown_tx_sig = shutdown_tx.clone();
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            wait_for_shutdown_signal().await;
-            info!("shutdown signal received; flushing position batches and draining connections");
-            let _ = shutdown_tx_sig.send(true);
-        })
-        .await?;
+    let shutdown_fut = async move {
+        wait_for_shutdown_signal().await;
+        info!("shutdown signal received; flushing position batches and draining connections");
+        let _ = shutdown_tx_sig.send(true);
+    };
+
+    if let Some(sock_path) = cfg.http_unix_socket() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+            if let Some(parent) = sock_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
+                if !meta.file_type().is_socket() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "HTTP_UNIX_SOCKET path exists and is not a socket: {}",
+                            sock_path.display()
+                        ),
+                    )
+                    .into());
+                }
+                std::fs::remove_file(sock_path)?;
+            }
+            let listener = tokio::net::UnixListener::bind(sock_path)?;
+            std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))?;
+            info!(
+                socket = %sock_path.display(),
+                brotli_kb = format_args!("{:.1}", assets::TOTAL_BROTLI_BYTES as f64 / 1024.0),
+                "teslamate-rs listening"
+            );
+            let serve_res = axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown_fut)
+                .await;
+            let _ = std::fs::remove_file(sock_path);
+            serve_res?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (sock_path, router, shutdown_fut);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "HTTP_UNIX_SOCKET is only supported on Unix platforms",
+            )
+            .into());
+        }
+    } else {
+        let addr = cfg.http_socket_addr().map_err(std::io::Error::other)?;
+        if cfg.auth_password.as_deref().unwrap_or("").is_empty() && !addr.ip().is_loopback() {
+            warn!(
+                %addr,
+                "HTTP Basic Auth is disabled while listening on a non-loopback address; set AUTH_PASSWORD or keep behind a VPN/reverse proxy"
+            );
+        }
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        info!(
+            %addr,
+            brotli_kb = format_args!("{:.1}", assets::TOTAL_BROTLI_BYTES as f64 / 1024.0),
+            "teslamate-rs listening"
+        );
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown_fut)
+            .await?;
+    }
 
     // Ensure all dynamically spawned vehicle actors finish flushing PositionBatcher to PostgreSQL
     state.shutdown_all_actors().await;

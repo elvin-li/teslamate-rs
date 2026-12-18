@@ -101,6 +101,9 @@ pub struct AppConfig {
     #[arg(long, env = "HTTP_BINDING_ADDRESS", default_value = "0.0.0.0")]
     pub http_binding_address: String,
 
+    #[arg(long, env = "HTTP_UNIX_SOCKET", value_parser = parse_allow_empty_path)]
+    pub http_unix_socket: Option<PathBuf>,
+
     #[arg(long, env = "TESLA_WSS_USE_VIN", default_value_t = false)]
     pub tesla_wss_use_vin: bool,
 
@@ -150,6 +153,7 @@ impl AppConfig {
         clean_opt_path(&mut self.srtm_cache_dir);
         clean_opt_path(&mut self.backup_dir);
         clean_opt_path(&mut self.grafana_dashboards_dir);
+        clean_opt_path(&mut self.http_unix_socket);
         if self.auth_username.trim().is_empty() {
             self.auth_username = "admin".to_owned();
         }
@@ -228,6 +232,12 @@ impl AppConfig {
             .parse()
             .map_err(|_| format!("invalid HTTP_BINDING_ADDRESS '{raw}'"))?;
         Ok(SocketAddr::new(ip, self.port))
+    }
+
+    pub fn http_unix_socket(&self) -> Option<&std::path::Path> {
+        self.http_unix_socket
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
     }
 }
 
@@ -318,6 +328,8 @@ mod tests {
             "   ",
             "--backup-dir",
             "",
+            "--http-unix-socket",
+            "",
             "--auth-username",
             " ",
         ])
@@ -326,7 +338,20 @@ mod tests {
         assert!(empty_paths.database_ssl_ca_cert_file.is_none());
         assert!(empty_paths.import_dir.is_none());
         assert!(empty_paths.backup_dir.is_none());
+        assert!(empty_paths.http_unix_socket().is_none());
         assert_eq!(empty_paths.auth_username, "admin");
+
+        let sock_cfg = AppConfig::try_parse_from([
+            "teslamate-rs",
+            "--http-unix-socket",
+            "/tmp/test.sock",
+        ])
+        .unwrap()
+        .normalized();
+        assert_eq!(
+            sock_cfg.http_unix_socket(),
+            Some(std::path::Path::new("/tmp/test.sock"))
+        );
     }
 
     #[test]
