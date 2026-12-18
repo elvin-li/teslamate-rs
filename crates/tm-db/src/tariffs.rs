@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, Timelike, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Serialize};
@@ -58,11 +58,10 @@ pub async fn ensure_tou_tariff_schema(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
-/// Resolves a timezone string into a UTC offset in seconds (defaults to host local offset).
-pub fn parse_tz_offset_secs(tz: &str) -> i32 {
+fn try_parse_fixed_tz_offset(tz: &str) -> Option<i32> {
     let t = tz.trim();
     if t.eq_ignore_ascii_case("UTC") || t.eq_ignore_ascii_case("Etc/UTC") {
-        return 0;
+        return Some(0);
     }
     if t == "Asia/Shanghai"
         || t == "Asia/Hong_Kong"
@@ -70,10 +69,10 @@ pub fn parse_tz_offset_secs(tz: &str) -> i32 {
         || t == "Asia/Singapore"
         || t == "PRC"
     {
-        return 8 * 3600;
+        return Some(8 * 3600);
     }
     if t == "Asia/Tokyo" || t == "Asia/Seoul" {
-        return 9 * 3600;
+        return Some(9 * 3600);
     }
     if let Some(sign) = t.strip_prefix('+') {
         if let Some((hh, mm)) = sign.split_once(':')
@@ -86,7 +85,7 @@ pub fn parse_tz_offset_secs(tz: &str) -> i32 {
             && (0..=59).contains(&m)
             && !(h == 14 && m > 0)
         {
-            return h * 3600 + m * 60;
+            return Some(h * 3600 + m * 60);
         }
     } else if let Some(sign) = t.strip_prefix('-')
         && let Some((hh, mm)) = sign.split_once(':')
@@ -99,9 +98,211 @@ pub fn parse_tz_offset_secs(tz: &str) -> i32 {
         && (0..=59).contains(&m)
         && !(h == 14 && m > 0)
     {
-        return -(h * 3600 + m * 60);
+        return Some(-(h * 3600 + m * 60));
     }
-    chrono::Local::now().offset().local_minus_utc()
+    None
+}
+
+/// Resolves a timezone string into a fixed UTC offset in seconds (defaults to host local offset).
+pub fn parse_tz_offset_secs(tz: &str) -> i32 {
+    try_parse_fixed_tz_offset(tz)
+        .unwrap_or_else(|| chrono::Local::now().offset().local_minus_utc())
+}
+
+#[derive(Clone, Debug)]
+enum ResolvedTz {
+    Fixed(i32),
+    Iana(String),
+}
+
+async fn resolve_tz(pool: &PgPool, tz: &str) -> Result<ResolvedTz> {
+    if let Some(secs) = try_parse_fixed_tz_offset(tz) {
+        return Ok(ResolvedTz::Fixed(secs));
+    }
+    let canonical: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM pg_timezone_names WHERE lower(name) = lower($1) LIMIT 1",
+    )
+    .bind(tz.trim())
+    .fetch_optional(pool)
+    .await?;
+    canonical
+        .map(ResolvedTz::Iana)
+        .ok_or_else(|| DbError::Config(format!("unknown timezone: {}", tz.trim())))
+}
+
+async fn load_offset_changes(
+    pool: &PgPool,
+    tz: &ResolvedTz,
+    min_utc: DateTime<Utc>,
+    max_utc: DateTime<Utc>,
+) -> Result<Vec<(DateTime<Utc>, i32)>> {
+    match tz {
+        ResolvedTz::Fixed(secs) => Ok(vec![(min_utc, *secs)]),
+        ResolvedTz::Iana(name) => {
+            // Clamp series window at 60 days so corrupt multi-year open intervals can't explode generate_series.
+            let max_clamped = if (max_utc - min_utc) > Duration::days(60) {
+                min_utc + Duration::days(60)
+            } else {
+                max_utc
+            };
+            let rows: Vec<(DateTime<Utc>, i32)> = sqlx::query_as(
+                "SELECT gs,
+                        round(EXTRACT(EPOCH FROM ((gs AT TIME ZONE $3) - (gs AT TIME ZONE 'UTC'))))::int4 AS off_secs
+                 FROM generate_series(
+                     date_trunc('hour', $1::timestamptz) - interval '1 hour',
+                     date_trunc('hour', $2::timestamptz) + interval '2 hours',
+                     interval '15 minutes'
+                 ) AS gs
+                 ORDER BY gs ASC",
+            )
+            .bind(min_utc)
+            .bind(max_clamped)
+            .bind(name)
+            .fetch_all(pool)
+            .await?;
+            let mut changes = Vec::new();
+            for (ts, off) in rows {
+                if changes.last().is_none_or(|&(_, prev_off)| prev_off != off) {
+                    changes.push((ts, off));
+                }
+            }
+            if changes.is_empty() {
+                changes.push((min_utc, 0));
+            }
+            Ok(changes)
+        }
+    }
+}
+
+fn offset_at(changes: &[(DateTime<Utc>, i32)], ts: DateTime<Utc>) -> i32 {
+    let mut active = changes.first().map(|c| c.1).unwrap_or(0);
+    for &(change_ts, off) in changes {
+        if change_ts <= ts {
+            active = off;
+        } else {
+            break;
+        }
+    }
+    active
+}
+
+fn fixed_offset(secs: i32) -> FixedOffset {
+    FixedOffset::east_opt(secs).unwrap_or_else(|| FixedOffset::east_opt(0).unwrap())
+}
+
+/// Computes Time-of-Use energy cost across `[t0, t1)` energy spans by splitting each span at
+/// local tariff boundaries, midnight/weekday transitions, and DST offset transitions in `offset_changes`.
+pub fn compute_tou_cost_spans(
+    spans: &[(DateTime<Utc>, DateTime<Utc>, f64)],
+    rules: &[TariffRule],
+    fallback_per_kwh: Option<f64>,
+    offset_changes: &[(DateTime<Utc>, i32)],
+) -> f64 {
+    let fb = fallback_per_kwh.unwrap_or(0.0);
+
+    let mut cut_mins: Vec<i16> = Vec::with_capacity(rules.len() * 2 + 1);
+    cut_mins.push(0);
+    for r in rules {
+        if (0..1440).contains(&r.start_minute) {
+            cut_mins.push(r.start_minute);
+        }
+        if (0..1440).contains(&r.end_minute) {
+            cut_mins.push(r.end_minute);
+        }
+    }
+    cut_mins.sort_unstable();
+    cut_mins.dedup();
+
+    let price_at = |ts: DateTime<Utc>| -> f64 {
+        let local = ts.with_timezone(&fixed_offset(offset_at(offset_changes, ts)));
+        rules
+            .iter()
+            .find(|r| rule_matches(local, r))
+            .map(|r| r.cost_per_kwh)
+            .unwrap_or(fb)
+    };
+
+    let mut total = 0.0;
+    for &(t0, t1, kwh) in spans {
+        if !kwh.is_finite() || kwh <= 0.0 {
+            continue;
+        }
+        let total_ms = (t1 - t0).num_milliseconds();
+        if total_ms <= 0 {
+            total += kwh * price_at(t0);
+            continue;
+        }
+
+        // First split at any DST offset transition inside (t0, t1)
+        let mut dst_cuts = Vec::with_capacity(4);
+        dst_cuts.push(t0);
+        for &(chg_ts, _) in offset_changes {
+            if t0 < chg_ts && chg_ts < t1 {
+                dst_cuts.push(chg_ts);
+            }
+        }
+        dst_cuts.push(t1);
+        dst_cuts.sort_unstable();
+        dst_cuts.dedup();
+
+        // Within each constant-offset segment, split at local midnight & rule minutes
+        let mut all_cuts = dst_cuts.clone();
+        for seg in dst_cuts.windows(2) {
+            let a = seg[0];
+            let b = seg[1];
+            let off_secs = offset_at(offset_changes, a);
+            let off = fixed_offset(off_secs);
+            let local_a = a.with_timezone(&off);
+            let local_b = b.with_timezone(&off);
+            let mut day = local_a.date_naive();
+            let end_day = local_b.date_naive();
+            while day <= end_day {
+                for &m in &cut_mins {
+                    let h = (m / 60) as u32;
+                    let min = (m % 60) as u32;
+                    if let Some(local_naive) = day.and_hms_opt(h, min, 0) {
+                        let cand_utc = DateTime::<Utc>::from_naive_utc_and_offset(
+                            local_naive - Duration::seconds(i64::from(off_secs)),
+                            Utc,
+                        );
+                        if a < cand_utc && cand_utc < b {
+                            all_cuts.push(cand_utc);
+                        }
+                    }
+                }
+                match day.succ_opt() {
+                    Some(next) => day = next,
+                    None => break,
+                }
+            }
+        }
+        all_cuts.sort_unstable();
+        all_cuts.dedup();
+
+        let total_ms_f = total_ms as f64;
+        for w in all_cuts.windows(2) {
+            let sub_ms = (w[1] - w[0]).num_milliseconds();
+            if sub_ms <= 0 {
+                continue;
+            }
+            let frac = sub_ms as f64 / total_ms_f;
+            total += kwh * frac * price_at(w[0]);
+        }
+    }
+    total
+}
+
+/// Computes Time-of-Use energy cost across point `(utc_timestamp, delta_kwh)` samples.
+pub fn compute_tou_cost(
+    samples: &[(DateTime<Utc>, f64)],
+    rules: &[TariffRule],
+    fallback_per_kwh: Option<f64>,
+    tz_offset_secs: i32,
+) -> f64 {
+    let spans: Vec<(DateTime<Utc>, DateTime<Utc>, f64)> =
+        samples.iter().map(|&(ts, kwh)| (ts, ts, kwh)).collect();
+    let changes = [(DateTime::<Utc>::MIN_UTC, tz_offset_secs)];
+    compute_tou_cost_spans(&spans, rules, fallback_per_kwh, &changes)
 }
 
 fn rule_matches(local_dt: DateTime<FixedOffset>, rule: &TariffRule) -> bool {
@@ -119,32 +320,6 @@ fn rule_matches(local_dt: DateTime<FixedOffset>, rule: &TariffRule) -> bool {
     } else {
         false
     }
-}
-
-/// Computes Time-of-Use energy cost across `(utc_timestamp, delta_kwh)` intervals.
-pub fn compute_tou_cost(
-    samples: &[(DateTime<Utc>, f64)],
-    rules: &[TariffRule],
-    fallback_per_kwh: Option<f64>,
-    tz_offset_secs: i32,
-) -> f64 {
-    let offset = FixedOffset::east_opt(tz_offset_secs)
-        .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
-    let fb = fallback_per_kwh.unwrap_or(0.0);
-    let mut total = 0.0;
-    for &(ts, kwh) in samples {
-        if !kwh.is_finite() || kwh <= 0.0 {
-            continue;
-        }
-        let local = ts.with_timezone(&offset);
-        let rate = rules
-            .iter()
-            .find(|r| rule_matches(local, r))
-            .map(|r| r.cost_per_kwh)
-            .unwrap_or(fb);
-        total += kwh * rate;
-    }
-    total
 }
 
 pub async fn list_geofence_tariffs(pool: &PgPool, geofence_id: i32) -> Result<Vec<TariffRule>> {
@@ -222,19 +397,35 @@ pub async fn replace_geofence_tariffs(
     list_geofence_tariffs(pool, geofence_id).await
 }
 
-/// Applies Time-of-Use tariff pricing to a completed charging process if its geofence has TOU rules.
+/// Applies Time-of-Use tariff pricing to a completed charging process using a fixed UTC offset.
 pub async fn apply_tou_cost_for_charge(
     pool: &PgPool,
     charging_process_id: i32,
     tz_offset_secs: i32,
 ) -> Result<Option<f64>> {
-    apply_tou_cost_for_charge_with_rules(pool, charging_process_id, tz_offset_secs, None).await
+    apply_tou_cost_for_charge_with_rules(
+        pool,
+        charging_process_id,
+        &ResolvedTz::Fixed(tz_offset_secs),
+        None,
+    )
+    .await
+}
+
+/// Applies Time-of-Use tariff pricing using a configured TZ string (fixed offset or PostgreSQL IANA zone).
+pub async fn apply_tou_cost_for_charge_in_tz(
+    pool: &PgPool,
+    charging_process_id: i32,
+    tz: &str,
+) -> Result<Option<f64>> {
+    let resolved = resolve_tz(pool, tz).await?;
+    apply_tou_cost_for_charge_with_rules(pool, charging_process_id, &resolved, None).await
 }
 
 async fn apply_tou_cost_for_charge_with_rules(
     pool: &PgPool,
     charging_process_id: i32,
-    tz_offset_secs: i32,
+    tz: &ResolvedTz,
     preloaded_rules: Option<&[TariffRule]>,
 ) -> Result<Option<f64>> {
     let cp_row = sqlx::query(
@@ -304,7 +495,7 @@ async fn apply_tou_cost_for_charge_with_rules(
             charge_energy_added::float8 AS added_kwh
          FROM public.charges
          WHERE charging_process_id = $1
-         ORDER BY date ASC",
+         ORDER BY date ASC, id ASC",
     )
     .bind(charging_process_id)
     .fetch_all(pool)
@@ -314,13 +505,18 @@ async fn apply_tou_cost_for_charge_with_rules(
         return Ok(None);
     }
 
-    let mut intervals: Vec<(DateTime<Utc>, f64)> = Vec::with_capacity(sample_rows.len());
+    let mut spans: Vec<(DateTime<Utc>, DateTime<Utc>, f64)> =
+        Vec::with_capacity(sample_rows.len());
     let mut prev_dt: Option<DateTime<Utc>> = None;
     let mut prev_added: Option<f64> = None;
+    let mut first_dt: Option<DateTime<Utc>> = None;
+    let mut last_dt: Option<DateTime<Utc>> = None;
     let mut raw_sum = 0.0f64;
 
     for r in sample_rows {
         let dt: DateTime<Utc> = r.try_get("utc_dt")?;
+        first_dt.get_or_insert(dt);
+        last_dt = Some(dt);
         let pwr_kw: Option<f64> = r.try_get("pwr_kw")?;
         let added: Option<f64> = r.try_get("added_kwh")?;
         if let Some(t0) = prev_dt {
@@ -333,8 +529,7 @@ async fn apply_tou_cost_for_charge_with_rules(
                 0.0
             };
             if kwh > 0.0 {
-                let mid = t0 + chrono::Duration::milliseconds((dt - t0).num_milliseconds() / 2);
-                intervals.push((mid, kwh));
+                spans.push((t0, dt, kwh));
                 raw_sum += kwh;
             }
         }
@@ -356,23 +551,32 @@ async fn apply_tou_cost_for_charge_with_rules(
         .unwrap_or(raw_sum);
 
     if raw_sum <= 0.0 && target_kwh > 0.0 {
-        let first_dt: DateTime<Utc> = sqlx::query_scalar(
+        let start_dt: DateTime<Utc> = sqlx::query_scalar(
             "SELECT (start_date AT TIME ZONE 'UTC') FROM public.charging_processes WHERE id = $1",
         )
         .bind(charging_process_id)
         .fetch_one(pool)
         .await?;
-        intervals.push((first_dt, target_kwh));
+        let end_dt = last_dt.unwrap_or(start_dt);
+        first_dt = Some(start_dt);
+        last_dt = Some(end_dt);
+        spans.push((start_dt, end_dt, target_kwh));
     } else if raw_sum > 0.0 && target_kwh > 0.0 {
         let scale = target_kwh / raw_sum;
-        for (_, kwh) in &mut intervals {
+        for (_, _, kwh) in &mut spans {
             *kwh *= scale;
         }
     }
 
+    let (min_utc, max_utc) = match (first_dt, last_dt) {
+        (Some(a), Some(b)) => (a, b.max(a)),
+        _ => return Ok(None),
+    };
+    let offset_changes = load_offset_changes(pool, tz, min_utc, max_utc).await?;
+
     let fallback = cp.try_get::<Option<f64>, _>("cost_per_unit")?;
     let session_fee = cp.try_get::<Option<f64>, _>("session_fee")?.unwrap_or(0.0);
-    let energy_cost = compute_tou_cost(&intervals, rules, fallback, tz_offset_secs);
+    let energy_cost = compute_tou_cost_spans(&spans, rules, fallback, &offset_changes);
     let total_cost = ((energy_cost + session_fee) * 100.0).round() / 100.0;
 
     if let Some(dec) = Decimal::from_f64(total_cost).and_then(|d| d.round_dp(2).to_f64()) {
@@ -392,6 +596,24 @@ pub async fn recalculate_geofence_tou_costs(
     geofence_id: i32,
     tz_offset_secs: i32,
 ) -> Result<u64> {
+    recalculate_geofence_tou_costs_with_tz(pool, geofence_id, &ResolvedTz::Fixed(tz_offset_secs))
+        .await
+}
+
+pub async fn recalculate_geofence_tou_costs_in_tz(
+    pool: &PgPool,
+    geofence_id: i32,
+    tz: &str,
+) -> Result<u64> {
+    let resolved = resolve_tz(pool, tz).await?;
+    recalculate_geofence_tou_costs_with_tz(pool, geofence_id, &resolved).await
+}
+
+async fn recalculate_geofence_tou_costs_with_tz(
+    pool: &PgPool,
+    geofence_id: i32,
+    tz: &ResolvedTz,
+) -> Result<u64> {
     let rules = list_geofence_tariffs(pool, geofence_id).await?;
     if rules.is_empty() {
         return Ok(0);
@@ -408,7 +630,7 @@ pub async fn recalculate_geofence_tou_costs(
 
     let mut updated = 0u64;
     for id in ids {
-        if apply_tou_cost_for_charge_with_rules(pool, id, tz_offset_secs, Some(&rules))
+        if apply_tou_cost_for_charge_with_rules(pool, id, tz, Some(&rules))
             .await?
             .is_some()
         {
@@ -467,5 +689,93 @@ mod tests {
         }];
         let fb_cost = compute_tou_cost(&samples[1..2], &mon_only, Some(0.55), 8 * 3600);
         assert!((fb_cost - 5.50).abs() < 1e-6, "got {fb_cost}");
+    }
+
+    #[test]
+    fn compute_tou_cost_spans_splits_tariff_midnight_weekday_and_dst() {
+        // 1. Cross-tariff boundary: 09:45-10:15 (3.0 kWh total), rate 1 before 10:00, rate 3 from 10:00 -> 6.0
+        let rules = vec![
+            TariffRule {
+                id: 1,
+                geofence_id: 1,
+                label: "Morning".to_owned(),
+                start_minute: 0,
+                end_minute: 10 * 60,
+                cost_per_kwh: 1.0,
+                days_mask: 127,
+            },
+            TariffRule {
+                id: 2,
+                geofence_id: 1,
+                label: "Day".to_owned(),
+                start_minute: 10 * 60,
+                end_minute: 23 * 60 + 59,
+                cost_per_kwh: 3.0,
+                days_mask: 127,
+            },
+        ];
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 9, 45, 0).unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 6, 1, 10, 15, 0).unwrap();
+        let c1 = compute_tou_cost_spans(&[(t0, t1, 3.0)], &rules, Some(3.0), &[(t0, 0)]);
+        assert!((c1 - 6.0).abs() < 1e-6, "expected 6.0, got {c1}");
+
+        // 2. Midnight + weekday/weekend split: Friday 23:30 to Saturday 00:30 (6.0 kWh)
+        // Monday=bit0 .. Friday=bit4 (16), Saturday=bit5 (32)
+        let wk_rules = vec![
+            TariffRule {
+                id: 3,
+                geofence_id: 1,
+                label: "Friday".to_owned(),
+                start_minute: 0,
+                end_minute: 0,
+                cost_per_kwh: 0.4,
+                days_mask: 1 << 4,
+            },
+            TariffRule {
+                id: 4,
+                geofence_id: 1,
+                label: "Saturday".to_owned(),
+                start_minute: 0,
+                end_minute: 0,
+                cost_per_kwh: 1.6,
+                days_mask: 1 << 5,
+            },
+        ];
+        // 2026-12-18 is Friday
+        let f0 = Utc.with_ymd_and_hms(2026, 12, 18, 23, 30, 0).unwrap();
+        let s1 = Utc.with_ymd_and_hms(2026, 12, 19, 0, 30, 0).unwrap();
+        let c2 = compute_tou_cost_spans(&[(f0, s1, 6.0)], &wk_rules, Some(99.0), &[(f0, 0)]);
+        assert!((c2 - 6.0).abs() < 1e-6, "expected 6.0, got {c2}");
+
+        // 3. DST spring-forward: America/New_York on 2026-03-08 06:30Z -> 07:30Z (2.0 kWh)
+        // 06:30Z-07:00Z is 01:30-02:00 EST (-5h); at 07:00Z clock springs forward to 03:00 EDT (-4h).
+        let dst_rules = vec![
+            TariffRule {
+                id: 5,
+                geofence_id: 1,
+                label: "EarlyOffPeak".to_owned(),
+                start_minute: 0,
+                end_minute: 2 * 60 + 30,
+                cost_per_kwh: 1.0,
+                days_mask: 127,
+            },
+            TariffRule {
+                id: 6,
+                geofence_id: 1,
+                label: "PostSpring".to_owned(),
+                start_minute: 2 * 60 + 30,
+                end_minute: 12 * 60,
+                cost_per_kwh: 5.0,
+                days_mask: 127,
+            },
+        ];
+        let d0 = Utc.with_ymd_and_hms(2026, 3, 8, 6, 30, 0).unwrap();
+        let d1 = Utc.with_ymd_and_hms(2026, 3, 8, 7, 30, 0).unwrap();
+        let changes = vec![
+            (Utc.with_ymd_and_hms(2026, 3, 8, 6, 0, 0).unwrap(), -18_000),
+            (Utc.with_ymd_and_hms(2026, 3, 8, 7, 0, 0).unwrap(), -14_400),
+        ];
+        let c3 = compute_tou_cost_spans(&[(d0, d1, 2.0)], &dst_rules, Some(99.0), &changes);
+        assert!((c3 - 6.0).abs() < 1e-6, "expected 6.0, got {c3}");
     }
 }

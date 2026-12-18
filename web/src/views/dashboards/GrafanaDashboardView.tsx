@@ -688,17 +688,89 @@ export function GrafanaDashboardView({
   }, [sections, activeQres?.panels, activeQres?.resolved_vars, mergedVars]);
 
   const isCsvDash = uid === 'Y8upc6ZRk' || uid === 'TSmNYvRRk';
-  const csvHref = useMemo(() => {
-    if (!isCsvDash || carId == null) return null;
+  const { csvHref, csvRangeLabel } = useMemo(() => {
+    if (!isCsvDash || carId == null) return { csvHref: null, csvRangeLabel: '' };
     const sp = new URLSearchParams({ car_id: String(carId) });
     const utcFrom = fmtUtcIsoBound(timeRange.from, false);
     const utcTo = fmtUtcIsoBound(timeRange.to, true);
-    if (utcFrom) sp.set('from', utcFrom);
-    if (utcTo) sp.set('to', utcTo);
-    if (!utcFrom && !utcTo && timeRange.range) sp.set('range', timeRange.range);
+    let label = '';
+    if (utcFrom || utcTo) {
+      if (utcFrom) sp.set('from', utcFrom);
+      if (utcTo) sp.set('to', utcTo);
+      label = `${timeRange.from || '...'} ~ ${timeRange.to || '...'}`;
+    } else if (currentRangeMs.from_ms != null && currentRangeMs.to_ms != null) {
+      sp.set('from', new Date(currentRangeMs.from_ms).toISOString());
+      sp.set('to', new Date(currentRangeMs.to_ms).toISOString());
+      label =
+        timeRange.range ||
+        (dash?.time_from || '').replace(/^now-/, '').trim() ||
+        '3M';
+    } else {
+      const r =
+        timeRange.range ||
+        (dash?.time_from || '').replace(/^now-/, '').trim() ||
+        '90d';
+      sp.set('range', r);
+      label = r;
+    }
+
+    const activeVars = activeQres?.resolved_vars || mergedVars;
+    const tvByName = new Map((dash?.templating || []).map((tv) => [tv.name, tv]));
+    const parseTokens = (name: string): string[] => {
+      const raw = (activeVars[name] ?? '').trim();
+      if (!raw || raw === '$__all') return [];
+      const tv = tvByName.get(name);
+      if (tv?.include_all) {
+        if (raw === tv.all_value) return [];
+        const joinedAll = tv.options.map((o) => o.value).join(',');
+        if (joinedAll && raw === joinedAll) return [];
+      }
+      return raw
+        .split(',')
+        .map((s) => s.trim().replace(/^['"]|['"]$/g, ''))
+        .filter((s) => s && s !== '$__all' && s.toLowerCase() !== 'all' && s.toLowerCase() !== 'none');
+    };
+
+    const gfIds = parseTokens('geofence').filter((v) => /^\d+$/.test(v) && Number(v) > 0);
+    if (gfIds.length > 0) sp.set('geofence_ids', gfIds.join(','));
+    const loc = (activeVars.location ?? '').trim();
+    if (loc) sp.set('q', loc);
+
+    if (uid === 'Y8upc6ZRk') {
+      const minDist = Number((activeVars.min_dist ?? '').trim());
+      if (Number.isFinite(minDist) && minDist > 0) sp.set('min_dist', String(minDist));
+      const minSpd = Number((activeVars.min_speed ?? '').trim());
+      if (Number.isFinite(minSpd) && minSpd > 0) sp.set('min_speed', String(minSpd));
+      const eff = (activeVars.efficiency ?? '').trim();
+      if (eff === 'slope-adjusted' || eff === 'by distance') sp.set('efficiency', eff);
+    } else {
+      const ct = parseTokens('charge_type')
+        .map((s) => s.toUpperCase())
+        .filter((s) => s === 'AC' || s === 'DC');
+      if (ct.length === 1) sp.set('charge_type', ct[0]);
+      const rawCost = (activeVars.cost ?? '').trim();
+      const minCost = rawCost !== '' ? Number(rawCost) : NaN;
+      if (Number.isFinite(minCost) && minCost >= 0) sp.set('min_cost', String(minCost));
+      const minDur = Number((activeVars.min_duration_min ?? '').trim());
+      if (Number.isFinite(minDur) && minDur > 0) sp.set('min_duration_min', String(Math.floor(minDur)));
+    }
+
     const base = uid === 'Y8upc6ZRk' ? '/api/drives/export.csv' : '/api/charges/export.csv';
-    return apiUrl(`${base}?${sp.toString()}`);
-  }, [isCsvDash, uid, carId, timeRange.from, timeRange.to, timeRange.range]);
+    return { csvHref: apiUrl(`${base}?${sp.toString()}`), csvRangeLabel: label };
+  }, [
+    isCsvDash,
+    uid,
+    carId,
+    dash?.time_from,
+    dash?.templating,
+    timeRange.from,
+    timeRange.to,
+    timeRange.range,
+    currentRangeMs.from_ms,
+    currentRangeMs.to_ms,
+    activeQres?.resolved_vars,
+    mergedVars,
+  ]);
 
   if (loading && !dash) {
     return <div class="box has-text-centered py-6 is-size-7 has-text-grey">{t(lang, 'common.loading')}</div>;
@@ -983,18 +1055,18 @@ export function GrafanaDashboardView({
                 title={
                   lang === 'zh'
                     ? uid === 'Y8upc6ZRk'
-                      ? '导出所选时间段行程 CSV'
-                      : '导出所选时间段充电 CSV'
+                      ? `导出当前范围及筛选行程 CSV (${csvRangeLabel})`
+                      : `导出当前范围及筛选充电 CSV (${csvRangeLabel})`
                     : uid === 'Y8upc6ZRk'
-                    ? 'Export drives in range as CSV'
-                    : 'Export charges in range as CSV'
+                    ? `Export filtered drives as CSV (${csvRangeLabel})`
+                    : `Export filtered charges as CSV (${csvRangeLabel})`
                 }
                 style={{ gap: '0.25rem' }}
               >
                 <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M8 2v8M4.5 7.5 8 11l3.5-3.5M3 13.5h10" />
                 </svg>
-                <span>CSV</span>
+                <span>CSV · {csvRangeLabel}</span>
               </a>
             )}
             {renderStatus()}

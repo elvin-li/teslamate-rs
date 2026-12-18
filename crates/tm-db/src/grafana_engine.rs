@@ -1449,6 +1449,163 @@ fn compact_cols_half(cols: &mut [Vec<Value>], row_count: &mut usize) {
     *row_count = new_len;
 }
 
+/// Returns strictly ascending row indices preserving first/last rows, `extra_pinned` rows,
+/// global/bucket extrema per numeric column, and null-gap boundaries, capped at `target_cap`.
+pub(crate) fn select_extrema_indices<F>(
+    n: usize,
+    num_cols: usize,
+    target_cap: usize,
+    extra_pinned: &[usize],
+    val_at: F,
+) -> Vec<usize>
+where
+    F: Fn(usize, usize) -> Option<f64>,
+{
+    if n <= target_cap || n <= 2 || target_cap < 2 {
+        return (0..n).collect();
+    }
+
+    if num_cols == 0 {
+        let mut out = Vec::with_capacity(target_cap);
+        let step = (n - 1) as f64 / (target_cap - 1) as f64;
+        let mut last = usize::MAX;
+        for i in 0..(target_cap - 1) {
+            let idx = (i as f64 * step).round() as usize;
+            if idx < n - 1 && (last == usize::MAX || idx > last) {
+                out.push(idx);
+                last = idx;
+            }
+        }
+        out.push(n - 1);
+        return out;
+    }
+
+    let mut keep = vec![false; n];
+    let mut pinned = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    pinned[0] = true;
+    pinned[n - 1] = true;
+    for &idx in extra_pinned {
+        if idx < n {
+            keep[idx] = true;
+            pinned[idx] = true;
+        }
+    }
+
+    for ci in 0..num_cols {
+        let mut g_min = f64::INFINITY;
+        let mut g_max = f64::NEG_INFINITY;
+        let mut g_min_idx = None;
+        let mut g_max_idx = None;
+        for r in 0..n {
+            if let Some(v) = val_at(ci, r) {
+                if v < g_min {
+                    g_min = v;
+                    g_min_idx = Some(r);
+                }
+                if v > g_max {
+                    g_max = v;
+                    g_max_idx = Some(r);
+                }
+            }
+        }
+        if let Some(idx) = g_min_idx {
+            keep[idx] = true;
+            pinned[idx] = true;
+        }
+        if let Some(idx) = g_max_idx {
+            keep[idx] = true;
+            pinned[idx] = true;
+        }
+    }
+
+    let slots_per_bucket = (num_cols * 2 + 1).max(2);
+    let bucket_count = ((target_cap - 2) / slots_per_bucket).max(1);
+
+    for b in 0..bucket_count {
+        let start = b * n / bucket_count;
+        let end = (b + 1) * n / bucket_count;
+        if end <= start {
+            continue;
+        }
+        for ci in 0..num_cols {
+            let mut min_v = f64::INFINITY;
+            let mut max_v = f64::NEG_INFINITY;
+            let mut min_idx = None;
+            let mut max_idx = None;
+            let mut first_valid = None;
+            let mut last_valid = None;
+            let mut first_null = None;
+            let mut last_null = None;
+
+            for r in start..end {
+                if let Some(v) = val_at(ci, r) {
+                    if first_valid.is_none() {
+                        first_valid = Some(r);
+                    }
+                    last_valid = Some(r);
+                    if v < min_v {
+                        min_v = v;
+                        min_idx = Some(r);
+                    }
+                    if v > max_v {
+                        max_v = v;
+                        max_idx = Some(r);
+                    }
+                } else {
+                    if first_null.is_none() {
+                        first_null = Some(r);
+                    }
+                    last_null = Some(r);
+                }
+            }
+
+            if let Some(idx) = min_idx {
+                keep[idx] = true;
+            }
+            if let Some(idx) = max_idx {
+                keep[idx] = true;
+            }
+            if let (Some(fv), Some(lv), Some(fn_idx), Some(ln_idx)) =
+                (first_valid, last_valid, first_null, last_null)
+            {
+                keep[fv] = true;
+                keep[lv] = true;
+                keep[fn_idx] = true;
+                keep[ln_idx] = true;
+            } else if first_valid.is_none() && first_null.is_some() {
+                keep[start] = true;
+                keep[end - 1] = true;
+            }
+        }
+    }
+
+    let all_chosen: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
+    if all_chosen.len() <= target_cap {
+        return all_chosen;
+    }
+
+    let mut pinned_list = Vec::new();
+    let mut unpinned_list = Vec::new();
+    for idx in all_chosen {
+        if pinned[idx] {
+            pinned_list.push(idx);
+        } else {
+            unpinned_list.push(idx);
+        }
+    }
+    if pinned_list.len() >= target_cap {
+        subsample_indices_keeping_ends(&pinned_list, target_cap)
+    } else {
+        let budget = target_cap - pinned_list.len();
+        let mut merged = pinned_list;
+        merged.extend(subsample_indices_keeping_ends(&unpinned_list, budget));
+        merged.sort_unstable();
+        merged
+    }
+}
+
 /// Compact time-series columnar vectors in-place to at most `target_cap` rows while preserving
 /// first/last rows, global/bucket extrema per numeric column, and null-gap boundaries.
 fn compact_series_preserve_extrema(
@@ -1468,144 +1625,9 @@ fn compact_series_preserve_extrema(
         .filter_map(|(i, c)| (i < cols.len() && c.kind == "number").then_some(i))
         .collect();
 
-    let chosen: Vec<usize> = if numeric_cols.is_empty() {
-        let mut out = Vec::with_capacity(target_cap);
-        let step = (n - 1) as f64 / (target_cap - 1) as f64;
-        let mut last = usize::MAX;
-        for i in 0..(target_cap - 1) {
-            let idx = (i as f64 * step).round() as usize;
-            if idx < n - 1 && (last == usize::MAX || idx > last) {
-                out.push(idx);
-                last = idx;
-            }
-        }
-        out.push(n - 1);
-        out
-    } else {
-        let mut keep = vec![false; n];
-        let mut pinned = vec![false; n];
-        keep[0] = true;
-        keep[n - 1] = true;
-        pinned[0] = true;
-        pinned[n - 1] = true;
-
-        let val_at = |ci: usize, r: usize| -> Option<f64> {
-            cols[ci][r].as_f64().filter(|v| v.is_finite())
-        };
-
-        for &ci in &numeric_cols {
-            let mut g_min = f64::INFINITY;
-            let mut g_max = f64::NEG_INFINITY;
-            let mut g_min_idx = None;
-            let mut g_max_idx = None;
-            for r in 0..n {
-                if let Some(v) = val_at(ci, r) {
-                    if v < g_min {
-                        g_min = v;
-                        g_min_idx = Some(r);
-                    }
-                    if v > g_max {
-                        g_max = v;
-                        g_max_idx = Some(r);
-                    }
-                }
-            }
-            if let Some(idx) = g_min_idx {
-                keep[idx] = true;
-                pinned[idx] = true;
-            }
-            if let Some(idx) = g_max_idx {
-                keep[idx] = true;
-                pinned[idx] = true;
-            }
-        }
-
-        let num_cols = numeric_cols.len();
-        let slots_per_bucket = (num_cols * 2 + 1).max(2);
-        let bucket_count = ((target_cap - 2) / slots_per_bucket).max(1);
-
-        for b in 0..bucket_count {
-            let start = b * n / bucket_count;
-            let end = (b + 1) * n / bucket_count;
-            if end <= start {
-                continue;
-            }
-            for &ci in &numeric_cols {
-                let mut min_v = f64::INFINITY;
-                let mut max_v = f64::NEG_INFINITY;
-                let mut min_idx = None;
-                let mut max_idx = None;
-                let mut first_valid = None;
-                let mut last_valid = None;
-                let mut first_null = None;
-                let mut last_null = None;
-
-                for r in start..end {
-                    if let Some(v) = val_at(ci, r) {
-                        if first_valid.is_none() {
-                            first_valid = Some(r);
-                        }
-                        last_valid = Some(r);
-                        if v < min_v {
-                            min_v = v;
-                            min_idx = Some(r);
-                        }
-                        if v > max_v {
-                            max_v = v;
-                            max_idx = Some(r);
-                        }
-                    } else {
-                        if first_null.is_none() {
-                            first_null = Some(r);
-                        }
-                        last_null = Some(r);
-                    }
-                }
-
-                if let Some(idx) = min_idx {
-                    keep[idx] = true;
-                }
-                if let Some(idx) = max_idx {
-                    keep[idx] = true;
-                }
-                if let (Some(fv), Some(lv), Some(fn_idx), Some(ln_idx)) =
-                    (first_valid, last_valid, first_null, last_null)
-                {
-                    keep[fv] = true;
-                    keep[lv] = true;
-                    keep[fn_idx] = true;
-                    keep[ln_idx] = true;
-                } else if first_valid.is_none() && first_null.is_some() {
-                    keep[start] = true;
-                    keep[end - 1] = true;
-                }
-            }
-        }
-
-        let all_chosen: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
-        if all_chosen.len() <= target_cap {
-            all_chosen
-        } else {
-            let mut pinned_list = Vec::new();
-            let mut unpinned_list = Vec::new();
-            for idx in all_chosen {
-                if pinned[idx] {
-                    pinned_list.push(idx);
-                } else {
-                    unpinned_list.push(idx);
-                }
-            }
-            if pinned_list.len() >= target_cap {
-                subsample_indices_keeping_ends(&pinned_list, target_cap)
-            } else {
-                let budget = target_cap - pinned_list.len();
-                let mut merged = pinned_list;
-                merged.extend(subsample_indices_keeping_ends(&unpinned_list, budget));
-                merged.sort_unstable();
-                merged
-            }
-        }
-    };
+    let chosen = select_extrema_indices(n, numeric_cols.len(), target_cap, &[], |ci, r| {
+        cols[numeric_cols[ci]][r].as_f64().filter(|v| v.is_finite())
+    });
 
     let new_len = chosen.len();
     for col in cols.iter_mut() {

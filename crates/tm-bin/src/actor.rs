@@ -85,6 +85,8 @@ pub struct AppState {
     pub failed_accounts: Arc<RwLock<HashSet<i32>>>,
     pub car_bindings: Arc<RwLock<HashMap<i16, CarBinding>>>,
     pub actor_handles: Arc<tokio::sync::Mutex<HashMap<i16, JoinHandle<()>>>>,
+    pub active_drives: Arc<RwLock<HashMap<i16, i32>>>,
+    pub active_charges: Arc<RwLock<HashMap<i16, i32>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub import_running: Arc<AtomicBool>,
     pub import_message: Arc<RwLock<Option<String>>>,
@@ -95,6 +97,36 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub async fn active_record_ids(&self) -> (Vec<i32>, Vec<i32>) {
+        let drives: Vec<i32> = self.active_drives.read().await.values().copied().collect();
+        let charges: Vec<i32> = self.active_charges.read().await.values().copied().collect();
+        (drives, charges)
+    }
+
+    async fn set_active_drive(&self, car_id: i16, drive_id: Option<i32>) {
+        let mut guard = self.active_drives.write().await;
+        match drive_id {
+            Some(id) => {
+                guard.insert(car_id, id);
+            }
+            None => {
+                guard.remove(&car_id);
+            }
+        }
+    }
+
+    async fn set_active_charge(&self, car_id: i16, charging_id: Option<i32>) {
+        let mut guard = self.active_charges.write().await;
+        match charging_id {
+            Some(id) => {
+                guard.insert(car_id, id);
+            }
+            None => {
+                guard.remove(&car_id);
+            }
+        }
+    }
+
     pub async fn reload_geofences(&self) {
         if let Ok(list) = list_geofences(&self.pool).await {
             *self.geofences.write().await = list;
@@ -265,10 +297,16 @@ impl AppState {
         self.recompute_car_bindings().await;
     }
 
-    pub async fn recompute_car_bindings(&self) {
-        let accounts = list_accounts(&self.pool).await.unwrap_or_default();
-        let bindings = list_car_account_bindings(&self.pool).await.unwrap_or_default();
-        let cars = list_cars_with_settings(&self.pool).await.unwrap_or_default();
+    pub async fn try_recompute_car_bindings(&self) -> Result<(), String> {
+        let accounts = list_accounts(&self.pool)
+            .await
+            .map_err(|e| format!("list_accounts failed: {e}"))?;
+        let bindings = list_car_account_bindings(&self.pool)
+            .await
+            .map_err(|e| format!("list_car_account_bindings failed: {e}"))?;
+        let cars = list_cars_with_settings(&self.pool)
+            .await
+            .map_err(|e| format!("list_cars_with_settings failed: {e}"))?;
         let cache = self.token_cache.read().await;
         let failed = self.failed_accounts.read().await;
 
@@ -328,6 +366,13 @@ impl AppState {
         drop(cache);
 
         *self.car_bindings.write().await = resolved;
+        Ok(())
+    }
+
+    pub async fn recompute_car_bindings(&self) {
+        if let Err(e) = self.try_recompute_car_bindings().await {
+            warn!(error = %e, "recompute_car_bindings skipped due to DB error; preserving existing bindings");
+        }
     }
 
     pub async fn sync_single_account(&self, account_id: i32, claimed_vins: &mut HashSet<String>) -> Result<usize, String> {
@@ -418,9 +463,11 @@ impl AppState {
         Ok(count)
     }
 
-    pub async fn sync_cars_from_api(&self) -> Vec<CarWithSettings> {
+    pub async fn try_sync_cars_from_api(&self) -> Result<Vec<CarWithSettings>, String> {
         if !self.config.disable_tesla_api {
-            let accounts = list_accounts(&self.pool).await.unwrap_or_default();
+            let accounts = list_accounts(&self.pool)
+                .await
+                .map_err(|e| format!("list_accounts failed: {e}"))?;
             let mut claimed_vins = HashSet::new();
             for acc in accounts {
                 if !acc.enabled || acc.refresh.is_none() {
@@ -431,18 +478,20 @@ impl AppState {
                 }
             }
         }
-        self.recompute_car_bindings().await;
+        self.try_recompute_car_bindings().await?;
         list_cars_with_settings(&self.pool)
             .await
-            .unwrap_or_default()
+            .map_err(|e| format!("list_cars_with_settings failed: {e}"))
     }
 
-    pub async fn reconcile_vehicles(self: &Arc<Self>, resync_api: bool) {
+    pub async fn try_reconcile_vehicles(self: &Arc<Self>, resync_api: bool) -> Result<(), String> {
         let cars = if resync_api {
-            self.sync_cars_from_api().await
+            self.try_sync_cars_from_api().await?
         } else {
-            self.recompute_car_bindings().await;
-            list_cars_with_settings(&self.pool).await.unwrap_or_default()
+            self.try_recompute_car_bindings().await?;
+            list_cars_with_settings(&self.pool)
+                .await
+                .map_err(|e| format!("list_cars_with_settings failed: {e}"))?
         };
 
         let enabled_ids: HashSet<i16> = cars
@@ -494,6 +543,13 @@ impl AppState {
                 let _ = tx.try_send(CarActorCmd::AccountUpdated);
             }
         }
+        Ok(())
+    }
+
+    pub async fn reconcile_vehicles(self: &Arc<Self>, resync_api: bool) {
+        if let Err(e) = self.try_reconcile_vehicles(resync_api).await {
+            warn!(error = %e, resync_api, "reconcile_vehicles aborted due to error; preserving existing actors");
+        }
     }
 
     pub async fn shutdown_all_actors(&self) {
@@ -509,11 +565,26 @@ impl AppState {
     }
 }
 
+fn reconcile_backoff_secs(consecutive_failures: u32) -> u64 {
+    if consecutive_failures == 0 {
+        1800
+    } else {
+        30u64
+            .saturating_mul(1u64 << (consecutive_failures - 1).min(6))
+            .min(1800)
+    }
+}
+
 pub async fn start_vehicle_supervisor(
     state: Arc<AppState>,
     mut mqtt_cmd_rx: mpsc::Receiver<MqttCommand>,
 ) -> Vec<JoinHandle<()>> {
-    state.reconcile_vehicles(true).await;
+    let initial_failed = if let Err(e) = state.try_reconcile_vehicles(true).await {
+        warn!(error = %e, "initial reconcile_vehicles failed; will retry with backoff");
+        true
+    } else {
+        false
+    };
     let mut supervisor_handles = Vec::new();
 
     // Forward MQTT logging commands to target vehicle actor
@@ -541,22 +612,34 @@ pub async fn start_vehicle_supervisor(
         }
     }));
 
-    // Periodic multi-account vehicle discovery & shared-car binding reconcile (every 30 min)
+    // Periodic multi-account vehicle discovery & shared-car binding reconcile (every 30 min, exponential backoff on DB errors)
     let sup_state = Arc::clone(&state);
     let mut sup_shut = state.shutdown_tx.subscribe();
     supervisor_handles.push(tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1800));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tick.tick().await;
+        let mut consecutive_failures = u32::from(initial_failed);
         loop {
+            let wait_secs = reconcile_backoff_secs(consecutive_failures);
             tokio::select! {
                 _ = sup_shut.changed() => {
                     if *sup_shut.borrow() {
                         break;
                     }
                 }
-                _ = tick.tick() => {
-                    sup_state.reconcile_vehicles(true).await;
+                _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {
+                    match sup_state.try_reconcile_vehicles(true).await {
+                        Ok(()) => {
+                            consecutive_failures = 0;
+                        }
+                        Err(e) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            warn!(
+                                error = %e,
+                                consecutive_failures,
+                                next_retry_secs = reconcile_backoff_secs(consecutive_failures),
+                                "periodic reconcile_vehicles failed; keeping existing actors and backing off"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -681,6 +764,15 @@ async fn run_vehicle_actor(
         }
     }
 
+    let mut synced_drive_id: Option<i32> = machine_state.active_drive_id;
+    let mut synced_charge_id: Option<i32> = machine_state.active_charging_id;
+    if synced_drive_id.is_some() {
+        app.set_active_drive(car.id, synced_drive_id).await;
+    }
+    if synced_charge_id.is_some() {
+        app.set_active_charge(car.id, synced_charge_id).await;
+    }
+
     let mut next_fetch_at = if app.config.disable_tesla_api {
         tokio::time::Instant::now() + Duration::from_secs(86_400 * 365)
     } else {
@@ -753,6 +845,8 @@ async fn run_vehicle_actor(
                     if let Err(e) = batcher.flush().await {
                         error!(car_id = car.id, error = %e, "shutdown position flush error");
                     }
+                    app.set_active_drive(car.id, None).await;
+                    app.set_active_charge(car.id, None).await;
                     stop_stream_handle(stream_task.take());
                     break;
                 }
@@ -918,7 +1012,11 @@ async fn run_vehicle_actor(
                         next_fetch_at = tokio::time::Instant::now();
                     }
                     CarActorCmd::Stop => {
-                        let _ = batcher.flush().await;
+                        if let Err(e) = batcher.flush().await {
+                            warn!(car_id = car.id, error = %e, "flush before actor stop failed");
+                        }
+                        app.set_active_drive(car.id, None).await;
+                        app.set_active_charge(car.id, None).await;
                         stop_stream_handle(stream_task.take());
                         break;
                     }
@@ -1491,6 +1589,22 @@ async fn run_vehicle_actor(
             }
         }
 
+        // Sync active in-memory drive/charge IDs so maintenance excludes live sessions
+        let next_active_drive = machine_state
+            .active_drive_id
+            .or_else(|| pending_close_drives.front().copied());
+        if next_active_drive != synced_drive_id {
+            app.set_active_drive(car.id, next_active_drive).await;
+            synced_drive_id = next_active_drive;
+        }
+        let next_active_charge = machine_state
+            .active_charging_id
+            .or_else(|| pending_complete_charges.front().copied());
+        if next_active_charge != synced_charge_id {
+            app.set_active_charge(car.id, next_active_charge).await;
+            synced_charge_id = next_active_charge;
+        }
+
         // Stop polling immediately if unauthorized fused `healthy = false`
         if !machine_state.healthy {
             next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(86_400 * 365);
@@ -2049,9 +2163,11 @@ fn api_vehicle_to_snapshot(v: &ApiVehicle) -> VehicleDataSnapshot {
 }
 
 async fn finalize_completed_charge(app: &AppState, car_id: i16, charging_id: i32) {
-    let tz_offset = tm_db::tariffs::parse_tz_offset_secs(&app.config.tz);
-    if let Err(e) = tm_db::tariffs::apply_tou_cost_for_charge(&app.pool, charging_id, tz_offset).await {
-        warn!(car_id, charging_id, error = %e, "apply_tou_cost_for_charge failed");
+    if let Err(e) =
+        tm_db::tariffs::apply_tou_cost_for_charge_in_tz(&app.pool, charging_id, &app.config.tz)
+            .await
+    {
+        warn!(car_id, charging_id, error = %e, "apply_tou_cost_for_charge_in_tz failed");
     }
     if let Err(e) = recalculate_efficiency(&app.pool, car_id).await {
         warn!(car_id, error = %e, "recalculate_efficiency failed");
@@ -2103,5 +2219,120 @@ mod tests {
 
         st.last_stream_ts_ms = Some(now_ms - 5_000);
         assert!(!should_use_srtm(true, &st));
+    }
+
+    #[test]
+    fn reconcile_backoff_sequence_doubles_and_caps_at_1800() {
+        assert_eq!(reconcile_backoff_secs(0), 1800);
+        assert_eq!(reconcile_backoff_secs(1), 30);
+        assert_eq!(reconcile_backoff_secs(2), 60);
+        assert_eq!(reconcile_backoff_secs(3), 120);
+        assert_eq!(reconcile_backoff_secs(6), 960);
+        assert_eq!(reconcile_backoff_secs(7), 1800);
+        assert_eq!(reconcile_backoff_secs(20), 1800);
+    }
+
+    #[tokio::test]
+    async fn db_failure_preserves_car_cmds_bindings_and_batcher_queue() {
+        use clap::Parser;
+        use rust_decimal::Decimal;
+        use sqlx::postgres::PgPoolOptions;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://postgres@127.0.0.1:1/nonexistent")
+            .expect("lazy pool");
+        pool.close().await;
+
+        let cfg = AppConfig::parse_from(["teslamate-rs"]);
+        let http = reqwest::Client::new();
+        let owner_api = OwnerApiClient::new(http.clone(), None);
+        let geocoder = Arc::new(tm_io::OsmGeocoder::new(http.clone()));
+        let srtm = tm_io::SrtmReader::new(None);
+        let (shutdown_tx, _) = watch::channel(false);
+        let (ws_tx, _) = tokio::sync::broadcast::channel(8);
+        let app = Arc::new(AppState {
+            config: cfg,
+            pool: pool.clone(),
+            vault: None,
+            http,
+            owner_api,
+            geocoder,
+            srtm,
+            terrain_notify: Arc::new(tokio::sync::Notify::new()),
+            geofences: Arc::new(RwLock::new(Vec::new())),
+            summaries: Arc::new(RwLock::new(HashMap::new())),
+            ws_tx,
+            mqtt_tx: None,
+            mqtt_status: Arc::new(tm_io::MqttStatus::disabled("localhost".to_owned(), 1883, false)),
+            car_cmds: Arc::new(RwLock::new(HashMap::new())),
+            account_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            token_cache: Arc::new(RwLock::new(HashMap::new())),
+            failed_accounts: Arc::new(RwLock::new(HashSet::new())),
+            car_bindings: Arc::new(RwLock::new(HashMap::from([(
+                1,
+                CarBinding {
+                    account_id: 1,
+                    remote_eid: 12345,
+                },
+            )]))),
+            actor_handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            active_drives: Arc::new(RwLock::new(HashMap::new())),
+            active_charges: Arc::new(RwLock::new(HashMap::new())),
+            shutdown_tx,
+            import_running: Arc::new(AtomicBool::new(false)),
+            import_message: Arc::new(RwLock::new(None)),
+            backup_running: Arc::new(AtomicBool::new(false)),
+            backup_message: Arc::new(RwLock::new(None)),
+            cloud_progress: Arc::new(RwLock::new(CloudBackupProgress::default())),
+            grafana: Arc::new(GrafanaStore::load(None)),
+        });
+
+        let (tx, mut rx) = mpsc::channel(4);
+        app.car_cmds.write().await.insert(1, tx);
+
+        assert!(app.try_recompute_car_bindings().await.is_err());
+        assert!(app.try_reconcile_vehicles(false).await.is_err());
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(app.car_cmds.read().await.contains_key(&1));
+        assert!(app.car_bindings.read().await.contains_key(&1));
+
+        let mut batcher = PositionBatcher::new(pool);
+        batcher
+            .enqueue(NewPosition {
+                car_id: 1,
+                drive_id: None,
+                date: Utc::now().naive_utc(),
+                latitude: Decimal::new(3123, 2),
+                longitude: Decimal::new(12147, 2),
+                speed: None,
+                power: None,
+                odometer: None,
+                ideal_battery_range_km: None,
+                rated_battery_range_km: None,
+                battery_level: None,
+                usable_battery_level: None,
+                outside_temp: None,
+                inside_temp: None,
+                elevation: None,
+                fan_status: None,
+                driver_temp_setting: None,
+                passenger_temp_setting: None,
+                is_climate_on: None,
+                is_rear_defroster_on: None,
+                is_front_defroster_on: None,
+                battery_heater: None,
+                battery_heater_on: None,
+                battery_heater_no_power: None,
+                est_battery_range_km: None,
+                tpms_pressure_fl: None,
+                tpms_pressure_fr: None,
+                tpms_pressure_rl: None,
+                tpms_pressure_rr: None,
+            })
+            .await
+            .unwrap();
+        assert!(batcher.flush().await.is_err());
+        assert_eq!(batcher.pending_len(), 1);
     }
 }

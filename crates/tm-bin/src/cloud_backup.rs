@@ -339,6 +339,10 @@ impl CloudBackupConfig {
     }
 }
 
+fn default_manifest_version() -> u32 {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CloudSnapshotManifest {
     pub id: String,
@@ -352,6 +356,16 @@ pub struct CloudSnapshotManifest {
     pub reused_chunks: usize,
     pub dedup_pct: f64,
     pub chunks: Vec<String>,
+    #[serde(default = "default_manifest_version")]
+    pub manifest_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -414,6 +428,200 @@ pub fn save_config(dir: &Path, vault: Option<&Vault>, cfg: &CloudBackupConfig) -
 
 pub fn is_valid_chunk_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_key_id(kid: &str) -> bool {
+    kid.len() == 16 && kid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn compute_key_id(encryption_key: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"tm-cloud-keyid-v1:");
+    h.update(encryption_key.as_bytes());
+    hex_encode(&h.finalize()[..8])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChunkRefPolicy<'a> {
+    Legacy(&'a str),
+    Plain(&'a str),
+    Encrypted { key_id: &'a str, hash: &'a str },
+}
+
+pub fn parse_chunk_ref(cref: &str) -> Option<ChunkRefPolicy<'_>> {
+    if is_valid_chunk_hash(cref) {
+        return Some(ChunkRefPolicy::Legacy(cref));
+    }
+    if let Some(h) = cref.strip_prefix("plain__")
+        && is_valid_chunk_hash(h)
+    {
+        return Some(ChunkRefPolicy::Plain(h));
+    }
+    if let Some(rest) = cref.strip_prefix("enc-")
+        && let Some((kid, h)) = rest.split_once("__")
+        && is_valid_key_id(kid)
+        && is_valid_chunk_hash(h)
+    {
+        return Some(ChunkRefPolicy::Encrypted {
+            key_id: kid,
+            hash: h,
+        });
+    }
+    None
+}
+
+pub fn is_valid_chunk_ref(cref: &str) -> bool {
+    parse_chunk_ref(cref).is_some()
+}
+
+pub fn chunk_storage_ref(plain_hash: &str, encryption_key: Option<&str>) -> String {
+    match encryption_key {
+        Some(k) => format!("enc-{}__{plain_hash}", compute_key_id(k)),
+        None => format!("plain__{plain_hash}"),
+    }
+}
+
+pub fn chunk_rel_path_for_ref(prefix: &str, cref: &str) -> Result<String, String> {
+    let inner = match parse_chunk_ref(cref) {
+        Some(ChunkRefPolicy::Legacy(h)) => {
+            let shard = &h[..2];
+            format!("chunks/{shard}/{h}.bin")
+        }
+        Some(ChunkRefPolicy::Plain(h)) => {
+            let shard = &h[..2];
+            format!("chunks/plain/{shard}/{cref}.bin")
+        }
+        Some(ChunkRefPolicy::Encrypted { key_id, hash }) => {
+            let shard = &hash[..2];
+            format!("chunks/enc-{key_id}/{shard}/{cref}.bin")
+        }
+        None => return Err(format!("invalid chunk ref '{cref}'")),
+    };
+    if prefix.is_empty() {
+        Ok(inner)
+    } else {
+        Ok(format!("{prefix}/{inner}"))
+    }
+}
+
+pub fn manifest_chunk_ref(snap: &CloudSnapshotManifest, idx: usize) -> &str {
+    snap.chunk_refs
+        .get(idx)
+        .map(String::as_str)
+        .unwrap_or(&snap.chunks[idx])
+}
+
+pub fn validate_manifest(snap: &CloudSnapshotManifest) -> Result<(), String> {
+    if snap.manifest_version != 1 && snap.manifest_version != 2 {
+        return Err(format!(
+            "unsupported cloud snapshot manifest version {}",
+            snap.manifest_version
+        ));
+    }
+    if snap.chunks.len() != snap.total_chunks {
+        return Err(format!(
+            "snapshot manifest chunk count mismatch: declared {} but lists {} chunks",
+            snap.total_chunks,
+            snap.chunks.len()
+        ));
+    }
+    if snap.total_raw_bytes > 0 && snap.total_chunks == 0 {
+        return Err(format!(
+            "snapshot manifest declares {} raw bytes with 0 chunks",
+            snap.total_raw_bytes
+        ));
+    }
+    for h in &snap.chunks {
+        if !is_valid_chunk_hash(h) {
+            return Err(format!("invalid chunk hash '{h}' in manifest"));
+        }
+    }
+    if snap.manifest_version >= 2 {
+        if snap.chunk_refs.len() != snap.chunks.len() {
+            return Err(format!(
+                "snapshot manifest v{} missing chunk_refs ({} vs {})",
+                snap.manifest_version,
+                snap.chunk_refs.len(),
+                snap.chunks.len()
+            ));
+        }
+        if !snap.total_sha256.as_deref().is_some_and(is_valid_chunk_hash) {
+            return Err("snapshot manifest missing valid total_sha256".to_owned());
+        }
+        if snap.encrypted {
+            if !snap.key_id.as_deref().is_some_and(is_valid_key_id) {
+                return Err("encrypted snapshot manifest missing valid key_id".to_owned());
+            }
+        } else if snap.key_id.is_some() {
+            return Err("plaintext snapshot manifest unexpectedly specifies key_id".to_owned());
+        }
+        for (h, cref) in snap.chunks.iter().zip(snap.chunk_refs.iter()) {
+            match parse_chunk_ref(cref) {
+                Some(ChunkRefPolicy::Plain(ch)) if !snap.encrypted && ch == h => {}
+                Some(ChunkRefPolicy::Encrypted { key_id, hash })
+                    if snap.encrypted
+                        && hash == h
+                        && snap.key_id.as_deref() == Some(key_id) => {}
+                _ => {
+                    return Err(format!(
+                        "snapshot manifest chunk_ref '{cref}' violates encryption/hash policy for chunk {h}"
+                    ));
+                }
+            }
+        }
+    } else if !snap.chunk_refs.is_empty() {
+        if snap.chunk_refs.len() != snap.chunks.len() {
+            return Err("snapshot manifest chunk_refs length mismatch".to_owned());
+        }
+        for (h, cref) in snap.chunks.iter().zip(snap.chunk_refs.iter()) {
+            if cref != h {
+                return Err(format!("v1 manifest chunk_ref '{cref}' does not match '{h}'"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn check_snapshot_key(
+    snap: &CloudSnapshotManifest,
+    encryption_key: Option<&str>,
+) -> Result<(), String> {
+    if !snap.encrypted {
+        return Ok(());
+    }
+    let key = encryption_key
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "ENCRYPTION_KEY required to decrypt cloud backup chunk".to_owned())?;
+    if let Some(expected_kid) = snap.key_id.as_deref() {
+        let got_kid = compute_key_id(key);
+        if got_kid != expected_kid {
+            return Err(format!(
+                "ENCRYPTION_KEY mismatch for snapshot {} (expected key_id {expected_kid}, got {got_kid})",
+                snap.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn decode_chunk_strict(
+    blob: &[u8],
+    expected_encrypted: bool,
+    encryption_key: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if blob.is_empty() {
+        return Err("empty chunk payload".to_owned());
+    }
+    match (expected_encrypted, blob[0]) {
+        (true, MAGIC_PLAIN_GZ) => {
+            return Err("expected encrypted chunk but got plaintext chunk".to_owned());
+        }
+        (false, MAGIC_ENC_GZ) => {
+            return Err("expected plaintext chunk but got encrypted chunk".to_owned());
+        }
+        _ => {}
+    }
+    decode_chunk(blob, encryption_key)
 }
 
 fn derive_chunk_key(encryption_key: &str) -> [u8; 32] {
@@ -496,15 +704,6 @@ fn hex_encode(bytes: &[u8]) -> String {
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     hex_encode(&digest)
-}
-
-fn chunk_rel_path(prefix: &str, hash: &str) -> String {
-    let shard = &hash[..2.min(hash.len())];
-    if prefix.is_empty() {
-        format!("chunks/{shard}/{hash}.bin")
-    } else {
-        format!("{prefix}/chunks/{shard}/{hash}.bin")
-    }
 }
 
 fn snapshot_rel_path(prefix: &str, id: &str) -> String {
@@ -1149,9 +1348,10 @@ impl RemoteStorage {
                     if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
                         for it in items {
                             if let Some(name) = it.get("name").and_then(|s| s.as_str())
-                                && let Some(hash) = name.rsplit('/').next().and_then(|f| f.strip_suffix(".bin"))
+                                && let Some(stem) = name.rsplit('/').next().and_then(|f| f.strip_suffix(".bin"))
+                                && is_valid_chunk_ref(stem)
                             {
-                                out.insert(hash.to_owned());
+                                out.insert(stem.to_owned());
                             }
                         }
                     }
@@ -1165,8 +1365,10 @@ impl RemoteStorage {
                 let fid = self.gdrive_chunks_folder.as_deref().ok_or("missing chunks folder")?;
                 let files = self.gdrive_list_folder_files(fid).await?;
                 for name in files.keys() {
-                    if let Some(hash) = name.strip_suffix(".bin") {
-                        out.insert(hash.to_owned());
+                    if let Some(stem) = name.strip_suffix(".bin")
+                        && is_valid_chunk_ref(stem)
+                    {
+                        out.insert(stem.to_owned());
                     }
                 }
             }
@@ -1187,7 +1389,7 @@ impl RemoteStorage {
                         "GET",
                         &host,
                         &path,
-                        &query,
+                        "",
                         b"",
                         &self.cfg.s3_region,
                         &self.cfg.s3_access_key_id,
@@ -1205,8 +1407,10 @@ impl RemoteStorage {
                         return Err(format!("S3 list error {st}: {}", trunc_err_body(&xml)));
                     }
                     for key in extract_xml_tags(&xml, "Key") {
-                        if let Some(hash) = key.rsplit('/').next().and_then(|f| f.strip_suffix(".bin")) {
-                            out.insert(hash.to_owned());
+                        if let Some(stem) = key.rsplit('/').next().and_then(|f| f.strip_suffix(".bin"))
+                            && is_valid_chunk_ref(stem)
+                        {
+                            out.insert(stem.to_owned());
                         }
                     }
                     let truncated = extract_xml_tags(&xml, "IsTruncated")
@@ -1244,8 +1448,10 @@ impl RemoteStorage {
                 let body = resp.text().await.unwrap_or_default();
                 if st.is_success() || st.as_u16() == 207 {
                     for href in extract_xml_tags(&body, "href") {
-                        if let Some(hash) = href.rsplit('/').next().and_then(|f| f.strip_suffix(".bin")) {
-                            out.insert(hash.to_owned());
+                        if let Some(stem) = href.rsplit('/').next().and_then(|f| f.strip_suffix(".bin"))
+                            && is_valid_chunk_ref(stem)
+                        {
+                            out.insert(stem.to_owned());
                         }
                     }
                 } else {
@@ -1330,14 +1536,12 @@ impl RemoteStorage {
                 }
             }
             CloudProvider::Webdav => {
-                let full_url = format!("{}/{}", self.cfg.webdav_url, rel_path);
-                // Ensure parent directories exist cleanly
-                if let Some(parent) = full_url.rsplit_once('/').map(|(p, _)| p) {
-                    if let Some(grandparent) = parent.rsplit_once('/').map(|(p, _)| p) {
-                        let _ = self.webdav_mkcol(grandparent).await;
-                    }
-                    let _ = self.webdav_mkcol(parent).await;
+                let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+                for i in 0..segs.len().saturating_sub(1) {
+                    let dir_url = format!("{}/{}", self.cfg.webdav_url, segs[..=i].join("/"));
+                    let _ = self.webdav_mkcol(&dir_url).await;
                 }
+                let full_url = format!("{}/{}", self.cfg.webdav_url, rel_path);
                 let resp = self
                     .http
                     .put(&full_url)
@@ -1714,17 +1918,38 @@ impl RemoteStorage {
         encryption_key: Option<&str>,
     ) -> Result<(usize, u64), String> {
         let (snap, gmap) = self.get_snapshot_by_id(id).await?;
+        validate_manifest(&snap)?;
+        check_snapshot_key(&snap, encryption_key)?;
+
         let mut total_bytes = 0u64;
-        for hash in &snap.chunks {
-            let rel = chunk_rel_path(&self.cfg.prefix, hash);
-            let gid = gmap.get(&format!("{hash}.bin")).map(String::as_str);
+        let mut stream_hasher = Sha256::new();
+        for (idx, hash) in snap.chunks.iter().enumerate() {
+            let cref = manifest_chunk_ref(&snap, idx);
+            let rel = chunk_rel_path_for_ref(&self.cfg.prefix, cref)?;
+            let gid = gmap.get(&format!("{cref}.bin")).map(String::as_str);
             let blob = self.get_object(&rel, gid).await?;
-            let raw = decode_chunk(&blob, encryption_key)?;
+            let raw = decode_chunk_strict(&blob, snap.encrypted, encryption_key)?;
             let got = sha256_hex(&raw);
             if got != *hash {
                 return Err(format!("chunk {hash} hash mismatch (got {got})"));
             }
+            stream_hasher.update(&raw);
             total_bytes += raw.len() as u64;
+        }
+        if total_bytes != snap.total_raw_bytes {
+            return Err(format!(
+                "snapshot {} byte count mismatch: expected {} bytes, verified {} bytes",
+                snap.id, snap.total_raw_bytes, total_bytes
+            ));
+        }
+        if let Some(expected_sha) = snap.total_sha256.as_deref() {
+            let got_sha = hex_encode(&stream_hasher.finalize());
+            if got_sha != expected_sha {
+                return Err(format!(
+                    "snapshot {} full stream digest mismatch: expected {expected_sha}, got {got_sha}",
+                    snap.id
+                ));
+            }
         }
         Ok((snap.chunks.len(), total_bytes))
     }
@@ -1732,9 +1957,15 @@ impl RemoteStorage {
     pub async fn prune_unreferenced_chunks(&self) -> Result<(usize, usize), String> {
         let snaps = self.list_snapshots().await?;
         let mut referenced: HashSet<String> = HashSet::new();
-        for s in snaps {
-            for h in s.chunks {
-                referenced.insert(h);
+        for s in &snaps {
+            validate_manifest(s).map_err(|e| {
+                format!(
+                    "aborting chunk prune because snapshot {} has invalid manifest: {e}",
+                    s.id
+                )
+            })?;
+            for idx in 0..s.chunks.len() {
+                referenced.insert(manifest_chunk_ref(s, idx).to_owned());
             }
         }
         let mut deleted = 0usize;
@@ -1742,19 +1973,20 @@ impl RemoteStorage {
             let fid = self.gdrive_chunks_folder.as_deref().ok_or("missing chunks folder")?;
             let files = self.gdrive_list_folder_files(fid).await?;
             for (name, id) in files {
-                if let Some(hash) = name.strip_suffix(".bin")
-                    && !referenced.contains(hash)
+                if let Some(cref) = name.strip_suffix(".bin")
+                    && is_valid_chunk_ref(cref)
+                    && !referenced.contains(cref)
                 {
-                    let rel = chunk_rel_path(&self.cfg.prefix, hash);
+                    let rel = chunk_rel_path_for_ref(&self.cfg.prefix, cref)?;
                     self.delete_object(&rel, Some(&id)).await?;
                     deleted += 1;
                 }
             }
         } else {
             let existing = self.list_existing_chunks().await?;
-            for hash in existing {
-                if !referenced.contains(&hash) {
-                    let rel = chunk_rel_path(&self.cfg.prefix, &hash);
+            for cref in existing {
+                if is_valid_chunk_ref(&cref) && !referenced.contains(&cref) {
+                    let rel = chunk_rel_path_for_ref(&self.cfg.prefix, &cref)?;
                     self.delete_object(&rel, None).await?;
                     deleted += 1;
                 }
@@ -1762,6 +1994,113 @@ impl RemoteStorage {
         }
         Ok((deleted, referenced.len()))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_snapshot_from_rx(
+    storage: &RemoteStorage,
+    mut rx: tokio::sync::mpsc::Receiver<Result<(String, Vec<u8>), String>>,
+    snap_id: String,
+    encrypt: bool,
+    enc_key_opt: Option<&str>,
+    schema_version: Option<i64>,
+    mut existing: HashSet<String>,
+    progress: &Arc<RwLock<CloudBackupProgress>>,
+) -> Result<CloudSnapshotManifest, String> {
+    let key_id = enc_key_opt.map(compute_key_id);
+    let mut chunk_hashes = Vec::new();
+    let mut chunk_refs = Vec::new();
+    let mut stream_hasher = Sha256::new();
+    let mut total_raw_bytes = 0u64;
+    let mut uploaded_bytes = 0u64;
+    let mut uploaded_chunks = 0usize;
+    let mut reused_chunks = 0usize;
+
+    while let Some(item) = rx.recv().await {
+        let (hash, raw_chunk) = item?;
+        total_raw_bytes += raw_chunk.len() as u64;
+        stream_hasher.update(&raw_chunk);
+        chunk_hashes.push(hash.clone());
+
+        let cref = chunk_storage_ref(&hash, enc_key_opt);
+        chunk_refs.push(cref.clone());
+
+        if existing.contains(&cref) {
+            reused_chunks += 1;
+        } else {
+            let encoded = encode_chunk(&raw_chunk, enc_key_opt)?;
+            let rel = chunk_rel_path_for_ref(&storage.cfg.prefix, &cref)?;
+            storage.put_object(&rel, &encoded).await?;
+            uploaded_bytes += encoded.len() as u64;
+            uploaded_chunks += 1;
+            existing.insert(cref);
+        }
+
+        let tot = chunk_hashes.len();
+        let dedup_pct = if tot > 0 {
+            ((reused_chunks as f64 / tot as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let mut p = progress.write().await;
+        p.chunks_total = tot;
+        p.chunks_uploaded = uploaded_chunks;
+        p.chunks_reused = reused_chunks;
+        p.bytes_uploaded = uploaded_bytes;
+        p.total_raw_bytes = total_raw_bytes;
+        p.dedup_pct = dedup_pct;
+    }
+
+    let tot = chunk_hashes.len();
+    let dedup_pct = if tot > 0 {
+        ((reused_chunks as f64 / tot as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let manifest = CloudSnapshotManifest {
+        id: snap_id,
+        created_at: Utc::now().to_rfc3339(),
+        schema_version,
+        encrypted: encrypt,
+        total_raw_bytes,
+        uploaded_bytes,
+        total_chunks: tot,
+        uploaded_chunks,
+        reused_chunks,
+        dedup_pct,
+        chunks: chunk_hashes,
+        manifest_version: 2,
+        chunk_format: Some(if encrypt {
+            "aes256gcm-gz-v1".to_owned()
+        } else {
+            "plain-gz-v1".to_owned()
+        }),
+        key_id,
+        chunk_refs,
+        total_sha256: Some(hex_encode(&stream_hasher.finalize())),
+    };
+
+    let m_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    storage
+        .put_object(&snapshot_rel_path(&storage.cfg.prefix, &manifest.id), &m_bytes)
+        .await?;
+
+    {
+        let mut p = progress.write().await;
+        p.running = false;
+        p.phase = "completed".to_owned();
+        p.message = Some(format!(
+            "Snapshot {} finished: {} chunks ({} reused, {} uploaded, {:.1}% dedup, {:.2} MB uploaded)",
+            manifest.id,
+            tot,
+            reused_chunks,
+            uploaded_chunks,
+            dedup_pct,
+            uploaded_bytes as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
+    Ok(manifest)
 }
 
 /// Execute an incremental `pg_dump` snapshot via FastCDC deduplication onto `RemoteStorage`.
@@ -1794,7 +2133,7 @@ pub async fn run_incremental_cloud_backup(
         None
     };
 
-    let mut existing = storage.list_existing_chunks().await?;
+    let existing = storage.list_existing_chunks().await?;
     let pg_dump = resolve_pg_dump_bin(pg_dump_override.as_deref())
         .ok_or_else(|| "pg_dump executable not found".to_owned())?;
 
@@ -1829,7 +2168,7 @@ pub async fn run_incremental_cloud_backup(
 
     // Stream chunks synchronously through a bounded mpsc(4) so FastCDC stays <= 4 MB RAM
     // while async HTTP uploads overlap cleanly!
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(String, Vec<u8>), String>>(4);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<(String, Vec<u8>), String>>(4);
     let chunker = tokio::task::spawn_blocking(move || {
         let res = stream_fastcdc_chunks(stdout, |chunk| {
             let hash = sha256_hex(chunk);
@@ -1855,89 +2194,24 @@ pub async fn run_incremental_cloud_backup(
         }
     });
 
-    let mut chunk_hashes = Vec::new();
-    let mut total_raw_bytes = 0u64;
-    let mut uploaded_bytes = 0u64;
-    let mut uploaded_chunks = 0usize;
-    let mut reused_chunks = 0usize;
-
-    while let Some(item) = rx.recv().await {
-        let (hash, raw_chunk) = item?;
-        total_raw_bytes += raw_chunk.len() as u64;
-        chunk_hashes.push(hash.clone());
-
-        if existing.contains(&hash) {
-            reused_chunks += 1;
-        } else {
-            let encoded = encode_chunk(&raw_chunk, enc_key_opt.as_deref())?;
-            let rel = chunk_rel_path(&storage.cfg.prefix, &hash);
-            storage.put_object(&rel, &encoded).await?;
-            uploaded_bytes += encoded.len() as u64;
-            uploaded_chunks += 1;
-            existing.insert(hash);
-        }
-
-        let tot = chunk_hashes.len();
-        let dedup_pct = if tot > 0 {
-            ((reused_chunks as f64 / tot as f64) * 1000.0).round() / 10.0
-        } else {
-            0.0
-        };
-        let mut p = progress.write().await;
-        p.chunks_total = tot;
-        p.chunks_uploaded = uploaded_chunks;
-        p.chunks_reused = reused_chunks;
-        p.bytes_uploaded = uploaded_bytes;
-        p.total_raw_bytes = total_raw_bytes;
-        p.dedup_pct = dedup_pct;
-    }
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let up_res = upload_snapshot_from_rx(
+        &storage,
+        rx,
+        format!("snap-{stamp}"),
+        encrypt,
+        enc_key_opt.as_deref(),
+        schema_version,
+        existing,
+        &progress,
+    )
+    .await;
 
     chunker
         .await
         .map_err(|e| format!("chunker task join error: {e}"))?;
 
-    let tot = chunk_hashes.len();
-    let dedup_pct = if tot > 0 {
-        ((reused_chunks as f64 / tot as f64) * 1000.0).round() / 10.0
-    } else {
-        0.0
-    };
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let manifest = CloudSnapshotManifest {
-        id: format!("snap-{stamp}"),
-        created_at: Utc::now().to_rfc3339(),
-        schema_version,
-        encrypted: encrypt,
-        total_raw_bytes,
-        uploaded_bytes,
-        total_chunks: tot,
-        uploaded_chunks,
-        reused_chunks,
-        dedup_pct,
-        chunks: chunk_hashes,
-    };
-
-    let m_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    storage
-        .put_object(&snapshot_rel_path(&storage.cfg.prefix, &manifest.id), &m_bytes)
-        .await?;
-
-    {
-        let mut p = progress.write().await;
-        p.running = false;
-        p.phase = "completed".to_owned();
-        p.message = Some(format!(
-            "Snapshot {} finished: {} chunks ({} reused, {} uploaded, {:.1}% dedup, {:.2} MB uploaded)",
-            manifest.id,
-            tot,
-            reused_chunks,
-            uploaded_chunks,
-            dedup_pct,
-            uploaded_bytes as f64 / (1024.0 * 1024.0)
-        ));
-    }
-
-    Ok(manifest)
+    up_res
 }
 
 #[cfg(test)]
@@ -2050,5 +2324,281 @@ mod tests {
         );
         assert_eq!(hdrs[0].1, "20261216T040000Z");
         assert!(hdrs[2].1.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261216/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="));
+    }
+
+    #[test]
+    fn manifest_validation_and_chunk_namespace_isolation() {
+        let raw = b"hello world";
+        let h = sha256_hex(raw);
+
+        // Strict decode rejects mode mismatch
+        let plain_blob = encode_chunk(raw, None).unwrap();
+        let enc_blob = encode_chunk(raw, Some("key-A")).unwrap();
+        assert!(decode_chunk_strict(&plain_blob, true, Some("key-A")).is_err());
+        assert!(decode_chunk_strict(&enc_blob, false, None).is_err());
+        assert_eq!(decode_chunk_strict(&plain_blob, false, None).unwrap(), raw);
+        assert_eq!(decode_chunk_strict(&enc_blob, true, Some("key-A")).unwrap(), raw);
+
+        // Distinct storage refs & paths for plain, key A, key B, and legacy v1
+        let ref_plain = chunk_storage_ref(&h, None);
+        let ref_a = chunk_storage_ref(&h, Some("key-A"));
+        let ref_b = chunk_storage_ref(&h, Some("key-B"));
+        assert_ne!(ref_plain, ref_a);
+        assert_ne!(ref_a, ref_b);
+        assert_ne!(
+            chunk_rel_path_for_ref("bak", &ref_plain).unwrap(),
+            chunk_rel_path_for_ref("bak", &ref_a).unwrap()
+        );
+        assert_eq!(
+            chunk_rel_path_for_ref("", &h).unwrap(),
+            format!("chunks/{}/{h}.bin", &h[..2])
+        );
+
+        // Reject missing chunks when total_chunks == 1 / total_raw_bytes == 11
+        let mut bad = CloudSnapshotManifest {
+            id: "snap-test".into(),
+            created_at: "2026-12-18T00:00:00Z".into(),
+            schema_version: None,
+            encrypted: false,
+            total_raw_bytes: 11,
+            uploaded_bytes: 32,
+            total_chunks: 1,
+            uploaded_chunks: 1,
+            reused_chunks: 0,
+            dedup_pct: 0.0,
+            chunks: vec![],
+            manifest_version: 2,
+            chunk_format: Some("plain-gz-v1".into()),
+            key_id: None,
+            chunk_refs: vec![],
+            total_sha256: Some(h.clone()),
+        };
+        assert!(validate_manifest(&bad).is_err());
+
+        // Reject total_raw_bytes > 0 with total_chunks == 0
+        bad.total_chunks = 0;
+        assert!(validate_manifest(&bad).is_err());
+
+        // Reject plaintext chunk_ref inside encrypted manifest
+        bad.total_chunks = 1;
+        bad.chunks = vec![h.clone()];
+        bad.encrypted = true;
+        bad.key_id = Some(compute_key_id("key-A"));
+        bad.chunk_refs = vec![ref_plain];
+        assert!(validate_manifest(&bad).is_err());
+
+        // Reject unsupported manifest_version
+        bad.chunk_refs = vec![ref_a];
+        bad.manifest_version = 99;
+        assert!(validate_manifest(&bad).is_err());
+    }
+
+    async fn run_stream_backup_with_id(
+        storage: &RemoteStorage,
+        bytes: &[u8],
+        snap_id: &str,
+        encrypt: bool,
+        encryption_key: Option<&str>,
+    ) -> Result<CloudSnapshotManifest, String> {
+        let existing = storage.list_existing_chunks().await?;
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let data = bytes.to_vec();
+        let chunker = tokio::task::spawn_blocking(move || {
+            stream_fastcdc_chunks(data.as_slice(), |c| {
+                tx.blocking_send(Ok((sha256_hex(c), c.to_vec())))
+                    .map_err(|_| "drop".to_owned())
+            })
+        });
+        let progress = Arc::new(RwLock::new(CloudBackupProgress::default()));
+        let res = upload_snapshot_from_rx(
+            storage,
+            rx,
+            snap_id.to_owned(),
+            encrypt,
+            encryption_key,
+            Some(109),
+            existing,
+            &progress,
+        )
+        .await;
+        chunker.await.unwrap().unwrap();
+        res
+    }
+
+    #[tokio::test]
+    async fn webdav_encryption_isolation_key_rotation_and_tamper_checks() {
+        use axum::body::Bytes;
+        use axum::extract::{Path as AxumPath, Request, State as AxumState};
+        use axum::http::{Method, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::any;
+
+        #[derive(Clone, Default)]
+        struct MemDav {
+            files: Arc<tokio::sync::RwLock<HashMap<String, Vec<u8>>>>,
+        }
+
+        async fn dav_handler(
+            AxumState(st): AxumState<MemDav>,
+            AxumPath(path): AxumPath<String>,
+            req: Request,
+        ) -> Response {
+            let method = req.method().clone();
+            let norm = path.trim_matches('/').to_owned();
+            if method == Method::from_bytes(b"MKCOL").unwrap() {
+                return StatusCode::CREATED.into_response();
+            }
+            if method == Method::PUT {
+                let body = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                st.files.write().await.insert(norm, body.to_vec());
+                return StatusCode::CREATED.into_response();
+            }
+            if method == Method::GET {
+                if let Some(bytes) = st.files.read().await.get(&norm).cloned() {
+                    return (StatusCode::OK, Bytes::from(bytes)).into_response();
+                }
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            if method == Method::DELETE {
+                if st.files.write().await.remove(&norm).is_some() {
+                    return StatusCode::NO_CONTENT.into_response();
+                }
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            if method == Method::from_bytes(b"PROPFIND").unwrap() {
+                let files = st.files.read().await;
+                let prefix = if norm.is_empty() {
+                    String::new()
+                } else {
+                    format!("{norm}/")
+                };
+                let mut xml = String::from(r#"<?xml version="1.0" encoding="utf-8"?><multistatus>"#);
+                for k in files.keys() {
+                    if k.starts_with(&prefix) {
+                        xml.push_str(&format!("<response><href>/{k}</href></response>"));
+                    }
+                }
+                xml.push_str("</multistatus>");
+                return (StatusCode::from_u16(207).unwrap(), xml).into_response();
+            }
+            StatusCode::METHOD_NOT_ALLOWED.into_response()
+        }
+
+        let dav = MemDav::default();
+        let app = axum::Router::new()
+            .route("/{*path}", any(dav_handler))
+            .with_state(dav.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = CloudBackupConfig {
+            provider: CloudProvider::Webdav,
+            prefix: "tm-test".into(),
+            webdav_url: format!("http://{addr}"),
+            webdav_username: "u".into(),
+            webdav_password: "p".into(),
+            ..Default::default()
+        };
+        let storage = RemoteStorage::connect(Client::new(), cfg).await.unwrap();
+
+        let payload = b"hello world";
+        // 1. Plaintext backup
+        let m_plain = run_stream_backup_with_id(&storage, payload, "snap-plain", false, None)
+            .await
+            .unwrap();
+        assert_eq!(m_plain.uploaded_chunks, 1);
+        assert_eq!(m_plain.reused_chunks, 0);
+
+        // 2. Encrypted backup with identical 11-byte content must NOT reuse plaintext chunk!
+        let m_enc_a = run_stream_backup_with_id(&storage, payload, "snap-enc-a", true, Some("key-A"))
+            .await
+            .unwrap();
+        assert_eq!(m_enc_a.uploaded_chunks, 1);
+        assert_eq!(m_enc_a.reused_chunks, 0);
+        assert!(storage.verify_snapshot("snap-enc-a", None).await.is_err());
+        assert!(storage.verify_snapshot("snap-enc-a", Some("key-B")).await.is_err());
+        assert_eq!(
+            storage.verify_snapshot("snap-enc-a", Some("key-A")).await.unwrap(),
+            (1, 11)
+        );
+        // Plaintext snapshot remains readable
+        assert_eq!(
+            storage.verify_snapshot("snap-plain", None).await.unwrap(),
+            (1, 11)
+        );
+
+        // 3. Rotate to key B: must upload a new chunk and both A & B remain independently verifiable
+        let m_enc_b = run_stream_backup_with_id(&storage, payload, "snap-enc-b", true, Some("key-B"))
+            .await
+            .unwrap();
+        assert_eq!(m_enc_b.uploaded_chunks, 1);
+        assert_eq!(m_enc_b.reused_chunks, 0);
+        assert_eq!(
+            storage.verify_snapshot("snap-enc-b", Some("key-B")).await.unwrap(),
+            (1, 11)
+        );
+        assert_eq!(
+            storage.verify_snapshot("snap-enc-a", Some("key-A")).await.unwrap(),
+            (1, 11)
+        );
+
+        // 4. Multi-chunk reorder/duplicate detection via total_sha256
+        let mut two_chunks = vec![0x41u8; CDC_MAX + 64];
+        two_chunks[CDC_MAX..].fill(0x42);
+        let m_multi = run_stream_backup_with_id(&storage, &two_chunks, "snap-multi", false, None)
+            .await
+            .unwrap();
+        assert!(m_multi.total_chunks >= 2);
+        let mut reordered = m_multi.clone();
+        reordered.id = "snap-reordered".into();
+        reordered.chunks.swap(0, 1);
+        reordered.chunk_refs.swap(0, 1);
+        storage
+            .put_object(
+                &snapshot_rel_path("tm-test", "snap-reordered"),
+                &serde_json::to_vec(&reordered).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(storage.verify_snapshot("snap-reordered", None).await.is_err());
+        storage.delete_snapshot_by_id("snap-reordered").await.unwrap();
+
+        let mut dup = m_multi.clone();
+        dup.id = "snap-dup".into();
+        dup.chunks[1] = dup.chunks[0].clone();
+        dup.chunk_refs[1] = dup.chunk_refs[0].clone();
+        storage
+            .put_object(
+                &snapshot_rel_path("tm-test", "snap-dup"),
+                &serde_json::to_vec(&dup).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(storage.verify_snapshot("snap-dup", None).await.is_err());
+        storage.delete_snapshot_by_id("snap-dup").await.unwrap();
+
+        // 5. Tamper manifest (empty chunks while total_chunks == 1): verify fails AND prune aborts safely!
+        let mut tampered = m_plain.clone();
+        tampered.id = "snap-tampered".into();
+        tampered.chunks.clear();
+        tampered.chunk_refs.clear();
+        storage
+            .put_object(
+                &snapshot_rel_path("tm-test", "snap-tampered"),
+                &serde_json::to_vec(&tampered).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(storage.verify_snapshot("snap-tampered", None).await.is_err());
+        let file_count_before = dav.files.read().await.len();
+        assert!(storage.prune_unreferenced_chunks().await.is_err());
+        assert_eq!(dav.files.read().await.len(), file_count_before);
+
+        srv.abort();
     }
 }

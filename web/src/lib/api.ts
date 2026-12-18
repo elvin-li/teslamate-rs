@@ -157,6 +157,8 @@ export interface ColumnarDriveTelemetry {
   energy_consumed_kwh?: number | null;
   energy_recovered_kwh?: number | null;
   avg_speed_kmh?: number | null;
+  total_points?: number;
+  sampled?: boolean;
 }
 
 export interface ChargeListRow {
@@ -214,6 +216,8 @@ export interface ColumnarChargeTelemetry {
   end_rated_range_km?: number | null;
   outside_temp_avg?: number | null;
   avg_power_kw?: number | null;
+  total_points?: number;
+  sampled?: boolean;
 }
 
 export interface HalfMonthBatteryPoint {
@@ -837,12 +841,12 @@ export const dataApi = {
       body: JSON.stringify({ charge_ids }),
     }),
   repairOrphanDrives: (drive_ids: number[]) =>
-    req<{ closed: number; deleted: number }>('/api/maintenance/repair-orphan-drives', {
+    req<{ closed: number; deleted: number; skipped?: number }>('/api/maintenance/repair-orphan-drives', {
       method: 'POST',
       body: JSON.stringify({ drive_ids }),
     }),
   repairOrphanCharges: (charge_ids: number[]) =>
-    req<{ completed: number; deleted: number }>('/api/maintenance/repair-orphan-charges', {
+    req<{ completed: number; deleted: number; skipped?: number }>('/api/maintenance/repair-orphan-charges', {
       method: 'POST',
       body: JSON.stringify({ charge_ids }),
     }),

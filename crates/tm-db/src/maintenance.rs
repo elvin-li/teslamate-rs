@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
 use rust_decimal::Decimal;
@@ -9,7 +9,9 @@ use tm_core::units::haversine_meters;
 
 use crate::close_drive::{CloseDriveOutcome, close_drive};
 use crate::error::{DbError, Result};
-use crate::queries::{complete_charging_process, recalculate_efficiency};
+use crate::queries::{
+    complete_charging_process_with_energy_used, recalculate_efficiency,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct DbTableStats {
@@ -121,6 +123,16 @@ pub struct MergeCarsResult {
 
 /// Returns fast catalog-level size/row metrics plus open-orphan and short-drive counts.
 pub async fn get_database_health(pool: &PgPool, car_id: Option<i16>) -> Result<DatabaseHealthSummary> {
+    get_database_health_excluding(pool, car_id, &[], &[]).await
+}
+
+/// Like [`get_database_health`], excluding active vehicle actor sessions and records with samples in the last 30 min.
+pub async fn get_database_health_excluding(
+    pool: &PgPool,
+    car_id: Option<i16>,
+    active_drive_ids: &[i32],
+    active_charge_ids: &[i32],
+) -> Result<DatabaseHealthSummary> {
     let (database_bytes,): (i64,) =
         sqlx::query_as("SELECT pg_database_size(current_database())::bigint")
             .fetch_one(pool)
@@ -153,28 +165,43 @@ pub async fn get_database_health(pool: &PgPool, car_id: Option<i16>) -> Result<D
     let (orphan_drives_count, short_drives_count): (i64, i64) = sqlx::query_as(
         "SELECT
             count(*) FILTER (
-                WHERE end_date IS NULL
-                  AND start_date < (NOW() AT TIME ZONE 'UTC' - INTERVAL '6 hours')
+                WHERE d.end_date IS NULL
+                  AND d.start_date < (NOW() AT TIME ZONE 'UTC' - INTERVAL '6 hours')
+                  AND NOT (d.id = ANY($2::int4[]))
+                  AND COALESCE(
+                        (SELECT max(p.date) FROM public.positions p
+                         WHERE p.car_id = d.car_id
+                           AND p.date >= d.start_date - INTERVAL '1 day'
+                           AND p.drive_id = d.id),
+                        d.start_date
+                      ) < (NOW() AT TIME ZONE 'UTC' - INTERVAL '30 minutes')
             ),
             count(*) FILTER (
-                WHERE end_date IS NOT NULL
-                  AND (COALESCE(distance, 0) < 0.25 OR COALESCE(duration_min, 0) = 0)
+                WHERE d.end_date IS NOT NULL
+                  AND (COALESCE(d.distance, 0) < 0.25 OR COALESCE(d.duration_min, 0) = 0)
             )
-         FROM public.drives
-         WHERE ($1::smallint IS NULL OR car_id = $1)",
+         FROM public.drives d
+         WHERE ($1::smallint IS NULL OR d.car_id = $1)",
     )
     .bind(car_id)
+    .bind(active_drive_ids)
     .fetch_one(pool)
     .await?;
 
     let (orphan_charges_count,): (i64,) = sqlx::query_as(
         "SELECT count(*)
-         FROM public.charging_processes
-         WHERE ($1::smallint IS NULL OR car_id = $1)
-           AND end_date IS NULL
-           AND start_date < (NOW() AT TIME ZONE 'UTC' - INTERVAL '24 hours')",
+         FROM public.charging_processes cp
+         WHERE ($1::smallint IS NULL OR cp.car_id = $1)
+           AND cp.end_date IS NULL
+           AND cp.start_date < (NOW() AT TIME ZONE 'UTC' - INTERVAL '24 hours')
+           AND NOT (cp.id = ANY($2::int4[]))
+           AND COALESCE(
+                 (SELECT max(c.date) FROM public.charges c WHERE c.charging_process_id = cp.id),
+                 cp.start_date
+               ) < (NOW() AT TIME ZONE 'UTC' - INTERVAL '30 minutes')",
     )
     .bind(car_id)
+    .bind(active_charge_ids)
     .fetch_one(pool)
     .await?;
 
@@ -214,7 +241,19 @@ struct ClosedChargePairProbe {
 
 /// Inspects database health, stale unclosed records, short ghost drives, and nearby merge candidates.
 pub async fn get_maintenance_report(pool: &PgPool, car_id: i16) -> Result<MaintenanceReport> {
-    let health = get_database_health(pool, Some(car_id)).await?;
+    get_maintenance_report_excluding(pool, car_id, &[], &[]).await
+}
+
+/// Like [`get_maintenance_report`], excluding active vehicle actor sessions and records with samples in the last 30 min.
+pub async fn get_maintenance_report_excluding(
+    pool: &PgPool,
+    car_id: i16,
+    active_drive_ids: &[i32],
+    active_charge_ids: &[i32],
+) -> Result<MaintenanceReport> {
+    let health =
+        get_database_health_excluding(pool, Some(car_id), active_drive_ids, active_charge_ids)
+            .await?;
 
     let orphan_drives: Vec<OrphanDriveRow> = sqlx::query_as(
         "SELECT
@@ -230,10 +269,19 @@ pub async fn get_maintenance_report(pool: &PgPool, car_id: i16) -> Result<Mainte
          WHERE d.car_id = $1
            AND d.end_date IS NULL
            AND d.start_date < (NOW() AT TIME ZONE 'UTC' - INTERVAL '6 hours')
+           AND NOT (d.id = ANY($2::int4[]))
+           AND COALESCE(
+                 (SELECT max(p.date) FROM public.positions p
+                  WHERE p.car_id = d.car_id
+                    AND p.date >= d.start_date - INTERVAL '1 day'
+                    AND p.drive_id = d.id),
+                 d.start_date
+               ) < (NOW() AT TIME ZONE 'UTC' - INTERVAL '30 minutes')
          ORDER BY d.start_date DESC, d.id DESC
          LIMIT 100",
     )
     .bind(car_id)
+    .bind(active_drive_ids)
     .fetch_all(pool)
     .await?;
 
@@ -248,10 +296,16 @@ pub async fn get_maintenance_report(pool: &PgPool, car_id: i16) -> Result<Mainte
          WHERE cp.car_id = $1
            AND cp.end_date IS NULL
            AND cp.start_date < (NOW() AT TIME ZONE 'UTC' - INTERVAL '24 hours')
+           AND NOT (cp.id = ANY($2::int4[]))
+           AND COALESCE(
+                 (SELECT max(c.date) FROM public.charges c WHERE c.charging_process_id = cp.id),
+                 cp.start_date
+               ) < (NOW() AT TIME ZONE 'UTC' - INTERVAL '30 minutes')
          ORDER BY cp.start_date DESC, cp.id DESC
          LIMIT 100",
     )
     .bind(car_id)
+    .bind(active_charge_ids)
     .fetch_all(pool)
     .await?;
 
@@ -500,9 +554,50 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
     })
 }
 
-/// Merges two or more charging sessions for the same car, offsetting subsequent segment
-/// `charge_energy_added` curves so total cumulative energy added stays continuous,
-/// then recomputing official aggregates via `complete_charging_process` and `recalculate_efficiency`.
+fn normalize_segment_energy(
+    samples: &[(i32, Option<Decimal>)],
+    base: Decimal,
+) -> (Vec<(i32, Decimal)>, Decimal) {
+    let mut cum = base.max(Decimal::ZERO);
+    let mut hwm: Option<Decimal> = None;
+    let mut out = Vec::with_capacity(samples.len());
+    let reset_threshold = Decimal::new(5, 1); // 0.50 kWh
+
+    for &(id, val) in samples {
+        if let Some(v) = val {
+            if v < Decimal::ZERO {
+                out.push((id, cum.round_dp(2)));
+                continue;
+            }
+            match hwm {
+                None => {
+                    // First valid reading establishes this segment's starting point (zero-based delta).
+                    hwm = Some(v);
+                }
+                Some(h) if v > h => {
+                    cum += v - h;
+                    hwm = Some(v);
+                }
+                Some(_) if v == Decimal::ZERO => {
+                    // Counter reset to 0 (mid-session reset or trailing 0 sample): preserve `cum`.
+                    hwm = Some(Decimal::ZERO);
+                }
+                Some(h) if v <= reset_threshold && h >= Decimal::ONE => {
+                    // Mid-session reset without a literal 0 sample.
+                    cum += v;
+                    hwm = Some(v);
+                }
+                Some(_) => {}
+            }
+        }
+        out.push((id, cum.max(Decimal::ZERO).round_dp(2)));
+    }
+
+    (out, cum.max(Decimal::ZERO).round_dp(2))
+}
+
+/// Merges two or more charging sessions for the same car without inflating energy added across
+/// counter resets or integrating power over inter-session idle gaps.
 pub async fn merge_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<MergeChargesResult> {
     let ids = dedup_ids(charge_ids);
     if ids.len() < 2 {
@@ -533,58 +628,102 @@ pub async fn merge_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<MergeCha
     }
 
     let primary_id = rows[0].0;
+    let ordered_ids: Vec<i32> = rows.iter().map(|r| r.0).collect();
     let secondary_ids: Vec<i32> = rows[1..].iter().map(|r| r.0).collect();
 
-    let (first_min, first_max): (Option<Decimal>, Option<Decimal>) = sqlx::query_as(
-        "SELECT min(charge_energy_added), max(charge_energy_added)
-         FROM public.charges
-         WHERE charging_process_id = $1",
+    // Compute per-segment phase-corrected energy used BEFORE combining rows so idle gaps
+    // between original sessions are never integrated.
+    let (expected_used,): (Option<Decimal>,) = sqlx::query_as(
+        "WITH detection AS (
+           SELECT c.charging_process_id,
+                  avg(c.charger_power * 1000.0 / nullif(c.charger_actual_current::int * c.charger_voltage, 0)) AS p,
+                  avg(c.charger_phases)::int AS r,
+                  count(*) AS n
+           FROM public.charges c
+           WHERE c.charging_process_id = ANY($1)
+           GROUP BY c.charging_process_id
+         ), phases AS (
+           SELECT charging_process_id,
+                  CASE WHEN p IS NOT NULL AND p > 0 AND n > 15 THEN
+                    CASE WHEN r = round(p) THEN r::float
+                         WHEN r = 3 AND abs(p / sqrt(3.0) - 1) <= 0.1 THEN sqrt(3.0)
+                         WHEN round(p) > 0 AND abs(round(p) - p) <= 0.3 THEN round(p)::float
+                    END
+                  END AS ph
+           FROM detection
+         ), integrated AS (
+           SELECT CASE WHEN c.charger_phases IS NULL THEN c.charger_power::float
+                       ELSE coalesce(c.charger_actual_current::int * c.charger_voltage * ph.ph / 1000.0, c.charger_power)
+                  END *
+                  EXTRACT(epoch FROM (c.date - lag(c.date) OVER (PARTITION BY c.charging_process_id ORDER BY c.date, c.id))) / 3600.0 AS energy
+           FROM public.charges c
+           JOIN phases ph ON ph.charging_process_id = c.charging_process_id
+           WHERE c.charging_process_id = ANY($1)
+         )
+         SELECT round(sum(energy) FILTER (WHERE energy >= 0)::numeric, 2)
+         FROM integrated",
     )
-    .bind(primary_id)
+    .bind(&ordered_ids)
     .fetch_one(&mut *tx)
     .await?;
 
-    let mut cumulative_top = first_max.unwrap_or(Decimal::ZERO);
-    let _ = first_min;
-    let mut moved_samples = 0i64;
+    let all_samples: Vec<(i32, i32, Option<Decimal>)> = sqlx::query_as(
+        "SELECT id, charging_process_id, charge_energy_added
+         FROM public.charges
+         WHERE charging_process_id = ANY($1)
+         ORDER BY date ASC, id ASC",
+    )
+    .bind(&ordered_ids)
+    .fetch_all(&mut *tx)
+    .await?;
 
-    for &seg_id in &secondary_ids {
-        let (seg_min, seg_max): (Option<Decimal>, Option<Decimal>) = sqlx::query_as(
-            "SELECT min(charge_energy_added), max(charge_energy_added)
-             FROM public.charges
-             WHERE charging_process_id = $1",
-        )
-        .bind(seg_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let moved_samples = all_samples
+        .iter()
+        .filter(|(_, cpid, _)| *cpid != primary_id)
+        .count() as i64;
 
-        let smin = seg_min.unwrap_or(Decimal::ZERO);
-        let smax = seg_max.unwrap_or(smin);
-        let offset = (cumulative_top - smin).max(Decimal::ZERO);
-        let seg_gain = (smax - smin).max(Decimal::ZERO);
-        cumulative_top += seg_gain;
+    let mut by_seg: HashMap<i32, Vec<(i32, Option<Decimal>)>> = HashMap::new();
+    for (id, cpid, ea) in &all_samples {
+        by_seg.entry(*cpid).or_default().push((*id, *ea));
+    }
 
-        let aff = sqlx::query(
-            "UPDATE public.charges
+    let mut update_ids = Vec::with_capacity(all_samples.len());
+    let mut update_eas = Vec::with_capacity(all_samples.len());
+    let mut cursor = Decimal::ZERO;
+    for &seg_id in &ordered_ids {
+        if let Some(seg_samples) = by_seg.get(&seg_id) {
+            let (norm, next_cursor) = normalize_segment_energy(seg_samples, cursor);
+            cursor = next_cursor;
+            for (cid, cea) in norm {
+                update_ids.push(cid);
+                update_eas.push(cea);
+            }
+        }
+    }
+    let expected_added = cursor;
+
+    if !update_ids.is_empty() {
+        sqlx::query(
+            "UPDATE public.charges AS c
              SET charging_process_id = $1,
-                 charge_energy_added = GREATEST(charge_energy_added + $2, 0)
-             WHERE charging_process_id = $3",
+                 charge_energy_added = v.ea
+             FROM unnest($2::int4[], $3::numeric[]) AS v(id, ea)
+             WHERE c.id = v.id",
         )
         .bind(primary_id)
-        .bind(offset)
-        .bind(seg_id)
+        .bind(&update_ids)
+        .bind(&update_eas)
         .execute(&mut *tx)
-        .await?
-        .rows_affected() as i64;
-        moved_samples += aff;
+        .await?;
     }
 
     let has_any_cost = rows.iter().any(|r| r.2.is_some());
+    let sum_cost: Decimal = rows
+        .iter()
+        .filter_map(|r| r.2)
+        .fold(Decimal::ZERO, |acc, v| acc + v)
+        .round_dp(2);
     if has_any_cost {
-        let sum_cost: Decimal = rows
-            .iter()
-            .filter_map(|r| r.2)
-            .fold(Decimal::ZERO, |acc, v| acc + v);
         sqlx::query("UPDATE public.charging_processes SET cost = $2 WHERE id = $1")
             .bind(primary_id)
             .bind(sum_cost)
@@ -597,7 +736,46 @@ pub async fn merge_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<MergeCha
         .execute(&mut *tx)
         .await?;
 
-    let updated = complete_charging_process(&mut *tx, primary_id).await?;
+    let updated =
+        complete_charging_process_with_energy_used(&mut *tx, primary_id, expected_used).await?;
+
+    let tol = Decimal::new(5, 2); // 0.05 kWh
+    if !all_samples.is_empty() {
+        let actual_added = updated.charge_energy_added.unwrap_or(Decimal::ZERO);
+        if (actual_added - expected_added).abs() > tol {
+            return Err(DbError::Config(format!(
+                "merged charge energy invariant failed: expected {expected_added}, got {actual_added}"
+            )));
+        }
+    }
+    if let Some(eu) = expected_used {
+        let actual_used = updated.charge_energy_used.unwrap_or(Decimal::ZERO);
+        if (actual_used - eu).abs() > tol {
+            return Err(DbError::Config(format!(
+                "merged charge energy used invariant failed: expected {eu}, got {actual_used}"
+            )));
+        }
+    }
+    if has_any_cost {
+        let (free_sc,): (bool,) = sqlx::query_as(
+            "SELECT cs.free_supercharging
+             FROM public.cars c
+             JOIN public.car_settings cs ON cs.id = c.settings_id
+             WHERE c.id = $1",
+        )
+        .bind(car_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !free_sc {
+            let actual_cost = updated.cost.unwrap_or(Decimal::ZERO);
+            if (actual_cost - sum_cost).abs() > Decimal::new(2, 2) {
+                return Err(DbError::Config(format!(
+                    "merged charge cost invariant failed: expected {sum_cost}, got {actual_cost}"
+                )));
+            }
+        }
+    }
+
     tx.commit().await?;
 
     let _ = recalculate_efficiency(pool, car_id).await;
@@ -665,20 +843,51 @@ pub async fn delete_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<u64> {
 
 /// Closes valid unclosed drives via `close_drive` and drops empty/<10m shells; returns `(closed, deleted)`.
 pub async fn repair_orphan_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<(usize, usize)> {
+    let (closed, deleted, _) = repair_orphan_drives_excluding(pool, drive_ids, &[]).await?;
+    Ok((closed, deleted))
+}
+
+/// Like [`repair_orphan_drives`], skipping drives held by active actors or updated within 30 minutes;
+/// returns `(closed, deleted, skipped)`.
+pub async fn repair_orphan_drives_excluding(
+    pool: &PgPool,
+    drive_ids: &[i32],
+    active_drive_ids: &[i32],
+) -> Result<(usize, usize, usize)> {
     let ids = dedup_ids(drive_ids);
     let mut closed = 0usize;
     let mut deleted = 0usize;
+    let mut skipped = 0usize;
     for id in ids {
+        if active_drive_ids.contains(&id) {
+            skipped += 1;
+            continue;
+        }
         let mut tx = pool.begin().await?;
-        let end_date: Option<Option<NaiveDateTime>> = sqlx::query_scalar(
-            "SELECT end_date FROM public.drives WHERE id = $1 FOR UPDATE",
+        let row: Option<(Option<NaiveDateTime>, bool)> = sqlx::query_as(
+            "SELECT
+                d.end_date,
+                COALESCE(
+                    (SELECT max(p.date) FROM public.positions p
+                     WHERE p.car_id = d.car_id
+                       AND p.date >= d.start_date - INTERVAL '1 day'
+                       AND p.drive_id = d.id),
+                    d.start_date
+                ) < (NOW() AT TIME ZONE 'UTC' - INTERVAL '30 minutes') AS is_stale
+             FROM public.drives d
+             WHERE d.id = $1
+             FOR UPDATE",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(None) = end_date else {
+        let Some((None, is_stale)) = row else {
             continue;
         };
+        if !is_stale {
+            skipped += 1;
+            continue;
+        }
         match close_drive(&mut *tx, id).await {
             Ok(CloseDriveOutcome::Closed(_)) => {
                 tx.commit().await?;
@@ -692,22 +901,42 @@ pub async fn repair_orphan_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<(u
             Err(e) => return Err(e),
         }
     }
-    Ok((closed, deleted))
+    Ok((closed, deleted, skipped))
 }
 
 /// Completes unclosed charging processes that have samples, or removes empty 0-sample shells;
 /// returns `(completed, deleted)`.
 pub async fn repair_orphan_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<(usize, usize)> {
+    let (completed, deleted, _) = repair_orphan_charges_excluding(pool, charge_ids, &[]).await?;
+    Ok((completed, deleted))
+}
+
+/// Like [`repair_orphan_charges`], skipping processes held by active actors or updated within 30 minutes;
+/// returns `(completed, deleted, skipped)`.
+pub async fn repair_orphan_charges_excluding(
+    pool: &PgPool,
+    charge_ids: &[i32],
+    active_charge_ids: &[i32],
+) -> Result<(usize, usize, usize)> {
     let ids = dedup_ids(charge_ids);
     let mut completed = 0usize;
     let mut deleted = 0usize;
+    let mut skipped = 0usize;
     let mut touched_cars = HashSet::new();
     for id in ids {
+        if active_charge_ids.contains(&id) {
+            skipped += 1;
+            continue;
+        }
         let mut tx = pool.begin().await?;
-        let info: Option<(i16, Option<NaiveDateTime>, i64)> = sqlx::query_as(
+        let info: Option<(i16, Option<NaiveDateTime>, i64, bool)> = sqlx::query_as(
             "SELECT cp.car_id,
                     cp.end_date,
-                    (SELECT count(*) FROM public.charges c WHERE c.charging_process_id = cp.id)
+                    (SELECT count(*) FROM public.charges c WHERE c.charging_process_id = cp.id),
+                    COALESCE(
+                        (SELECT max(c.date) FROM public.charges c WHERE c.charging_process_id = cp.id),
+                        cp.start_date
+                    ) < (NOW() AT TIME ZONE 'UTC' - INTERVAL '30 minutes') AS is_stale
              FROM public.charging_processes cp
              WHERE cp.id = $1
              FOR UPDATE",
@@ -715,14 +944,18 @@ pub async fn repair_orphan_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((car_id, end_date, sample_count)) = info else {
+        let Some((car_id, end_date, sample_count, is_stale)) = info else {
             continue;
         };
         if end_date.is_some() {
             continue;
         }
+        if !is_stale {
+            skipped += 1;
+            continue;
+        }
         if sample_count > 0 {
-            complete_charging_process(&mut *tx, id).await?;
+            complete_charging_process_with_energy_used(&mut *tx, id, None).await?;
             touched_cars.insert(car_id);
             completed += 1;
         } else {
@@ -740,7 +973,7 @@ pub async fn repair_orphan_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<
     for cid in touched_cars {
         let _ = recalculate_efficiency(pool, cid).await;
     }
-    Ok((completed, deleted))
+    Ok((completed, deleted, skipped))
 }
 
 /// Reassigns all historical drives, charging processes, positions, states, and updates
@@ -849,4 +1082,46 @@ pub async fn merge_cars(
         moved_updates,
         deleted_source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_segment_energy;
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn normalize_segment_energy_handles_offsets_resets_and_dips() {
+        // Segment 1: 0 -> 3.00, Segment 2: 10.00 -> 13.00 (delta = 3 + 3 = 6.00)
+        let s1 = vec![(1, Some(Decimal::new(0, 2))), (2, Some(Decimal::new(300, 2)))];
+        let s2 = vec![(3, Some(Decimal::new(1000, 2))), (4, Some(Decimal::new(1300, 2)))];
+        let (n1, c1) = normalize_segment_energy(&s1, Decimal::ZERO);
+        let (n2, c2) = normalize_segment_energy(&s2, c1);
+        assert_eq!(c1, Decimal::new(300, 2));
+        assert_eq!(c2, Decimal::new(600, 2));
+        assert_eq!(n1[0].1, Decimal::new(0, 2));
+        assert_eq!(n2[0].1, Decimal::new(300, 2));
+        assert_eq!(n2[1].1, Decimal::new(600, 2));
+
+        // Mid-segment reset 0 -> 3 -> 0 -> 2 -> 0 trailing zero (gain = 5.00)
+        let s3 = vec![
+            (5, Some(Decimal::ZERO)),
+            (6, Some(Decimal::new(300, 2))),
+            (7, Some(Decimal::ZERO)),
+            (8, Some(Decimal::new(200, 2))),
+            (9, Some(Decimal::ZERO)),
+        ];
+        let (n3, c3) = normalize_segment_energy(&s3, c2);
+        assert_eq!(c3, Decimal::new(1100, 2));
+        assert_eq!(n3[4].1, Decimal::new(1100, 2));
+
+        // Tiny dip 3.00 -> 2.99 -> 3.05
+        let s4 = vec![
+            (10, Some(Decimal::new(0, 2))),
+            (11, Some(Decimal::new(300, 2))),
+            (12, Some(Decimal::new(299, 2))),
+            (13, Some(Decimal::new(305, 2))),
+        ];
+        let (_n4, c4) = normalize_segment_energy(&s4, Decimal::ZERO);
+        assert_eq!(c4, Decimal::new(305, 2));
+    }
 }

@@ -167,6 +167,8 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         token_cache: Arc::new(RwLock::new(HashMap::new())),
         failed_accounts: Arc::new(RwLock::new(HashSet::new())),
         car_bindings: Arc::new(RwLock::new(HashMap::new())),
+        active_drives: Arc::new(RwLock::new(HashMap::new())),
+        active_charges: Arc::new(RwLock::new(HashMap::new())),
         actor_handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         shutdown_tx: shutdown_tx.clone(),
         import_running: Arc::new(AtomicBool::new(false)),

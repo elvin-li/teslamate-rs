@@ -43,6 +43,10 @@ pub struct ColumnarDriveTelemetry {
     pub energy_consumed_kwh: Option<f64>,
     pub energy_recovered_kwh: Option<f64>,
     pub avg_speed_kmh: Option<f64>,
+    #[serde(default)]
+    pub total_points: usize,
+    #[serde(default)]
+    pub sampled: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -73,6 +77,89 @@ pub struct ColumnarChargeTelemetry {
     pub end_rated_range_km: Option<f64>,
     pub outside_temp_avg: Option<f64>,
     pub avg_power_kw: Option<f64>,
+    #[serde(default)]
+    pub total_points: usize,
+    #[serde(default)]
+    pub sampled: bool,
+}
+
+const MAX_TELEMETRY_POINTS: usize = 20_000;
+
+fn compact_vec<T>(v: &mut Vec<T>, chosen: &[usize]) {
+    let new_len = chosen.len();
+    for (write, &read) in chosen.iter().enumerate() {
+        if write != read {
+            v.swap(write, read);
+        }
+    }
+    v.truncate(new_len);
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct DriveGpxPoint {
+    pub id: i32,
+    pub date: NaiveDateTime,
+    pub ts_ms: i64,
+    pub lat: f64,
+    pub lon: f64,
+    pub elev: Option<i16>,
+    pub speed: Option<i16>,
+    pub power: Option<i16>,
+    pub soc: Option<i16>,
+}
+
+pub async fn get_drive_gpx_meta(
+    pool: &PgPool,
+    drive_id: i32,
+) -> Result<Option<(i16, NaiveDateTime)>> {
+    let row: Option<(i16, NaiveDateTime)> =
+        sqlx::query_as("SELECT car_id, start_date FROM public.drives WHERE id = $1")
+            .bind(drive_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row)
+}
+
+pub async fn fetch_drive_gpx_page(
+    pool: &PgPool,
+    drive_id: i32,
+    car_id: i16,
+    start_date: NaiveDateTime,
+    after: Option<(NaiveDateTime, i32)>,
+    limit: i64,
+) -> Result<Vec<DriveGpxPoint>> {
+    let (after_date, after_id) = match after {
+        Some((d, id)) => (Some(d), Some(id)),
+        None => (None, None),
+    };
+    let rows: Vec<DriveGpxPoint> = sqlx::query_as(
+        "SELECT
+            p.id,
+            p.date,
+            (extract(epoch FROM p.date) * 1000)::bigint AS ts_ms,
+            p.latitude::float8 AS lat,
+            p.longitude::float8 AS lon,
+            p.elevation AS elev,
+            p.speed,
+            p.power,
+            p.battery_level AS soc
+         FROM public.positions p
+         WHERE p.car_id = $1
+           AND p.date >= $2 - INTERVAL '1 day'
+           AND p.drive_id = $3
+           AND ($4::timestamp IS NULL OR (p.date, p.id) > ($4, $5))
+         ORDER BY p.date ASC, p.id ASC
+         LIMIT $6",
+    )
+    .bind(car_id)
+    .bind(start_date)
+    .bind(drive_id)
+    .bind(after_date)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }
 
 pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<ColumnarDriveTelemetry> {
@@ -108,8 +195,7 @@ pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<Columna
            AND p.car_id = d.car_id
            AND p.date >= d.start_date - INTERVAL '1 day'
            AND p.drive_id = $1
-         ORDER BY p.date ASC
-         LIMIT 25000",
+         ORDER BY p.date ASC, p.id ASC",
     )
     .bind(drive_id)
     .fetch_all(pool)
@@ -195,6 +281,7 @@ pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<Columna
         out.tpms_rr.push(r.try_get("tpms_rr")?);
     }
 
+    out.total_points = out.ts.len();
     if out.ts.len() >= 2 {
         out.energy_consumed_kwh = Some(round2(consumed));
         out.energy_recovered_kwh = Some(round2(recovered));
@@ -205,6 +292,51 @@ pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<Columna
         {
             out.avg_speed_kmh = Some(round1(dist / dur_h));
         }
+    }
+    if out.ts.len() > MAX_TELEMETRY_POINTS {
+        let n = out.ts.len();
+        let mut extra_pinned = Vec::new();
+        for i in 1..n {
+            if out.ts[i] - out.ts[i - 1] > 60_000 {
+                extra_pinned.push(i - 1);
+                extra_pinned.push(i);
+            }
+        }
+        let chosen = crate::grafana_engine::select_extrema_indices(
+            n,
+            12,
+            MAX_TELEMETRY_POINTS,
+            &extra_pinned,
+            |ci, r| match ci {
+                0 => out.speed[r].map(f64::from),
+                1 => out.power[r].map(f64::from),
+                2 => out.soc[r].map(f64::from),
+                3 => out.elev[r].map(f64::from),
+                4 => Some(out.lat[r]).filter(|v| v.is_finite()),
+                5 => Some(out.lon[r]).filter(|v| v.is_finite()),
+                6 => out.outside_temp[r].filter(|v| v.is_finite()),
+                7 => out.inside_temp[r].filter(|v| v.is_finite()),
+                8 => out.tpms_fl[r].filter(|v| v.is_finite()),
+                9 => out.tpms_fr[r].filter(|v| v.is_finite()),
+                10 => out.tpms_rl[r].filter(|v| v.is_finite()),
+                11 => out.tpms_rr[r].filter(|v| v.is_finite()),
+                _ => None,
+            },
+        );
+        compact_vec(&mut out.ts, &chosen);
+        compact_vec(&mut out.speed, &chosen);
+        compact_vec(&mut out.power, &chosen);
+        compact_vec(&mut out.soc, &chosen);
+        compact_vec(&mut out.elev, &chosen);
+        compact_vec(&mut out.lat, &chosen);
+        compact_vec(&mut out.lon, &chosen);
+        compact_vec(&mut out.outside_temp, &chosen);
+        compact_vec(&mut out.inside_temp, &chosen);
+        compact_vec(&mut out.tpms_fl, &chosen);
+        compact_vec(&mut out.tpms_fr, &chosen);
+        compact_vec(&mut out.tpms_rl, &chosen);
+        compact_vec(&mut out.tpms_rr, &chosen);
+        out.sampled = true;
     }
     Ok(out)
 }
@@ -253,8 +385,7 @@ pub async fn get_charge_telemetry(
             rated_battery_range_km::float8 AS rated_range_km
          FROM public.charges
          WHERE charging_process_id = $1
-         ORDER BY date ASC
-         LIMIT 25000",
+         ORDER BY date ASC, id ASC",
     )
     .bind(charging_process_id)
     .fetch_all(pool)
@@ -311,8 +442,47 @@ pub async fn get_charge_telemetry(
         out.ideal_range_km.push(r.try_get("ideal_range_km")?);
         out.rated_range_km.push(r.try_get("rated_range_km")?);
     }
+    out.total_points = out.ts.len();
     if pwr_cnt > 0 {
         out.avg_power_kw = Some(round1(pwr_sum / pwr_cnt as f64));
+    }
+    if out.ts.len() > MAX_TELEMETRY_POINTS {
+        let n = out.ts.len();
+        let mut extra_pinned = Vec::new();
+        for i in 1..n {
+            if out.ts[i] - out.ts[i - 1] > 300_000 {
+                extra_pinned.push(i - 1);
+                extra_pinned.push(i);
+            }
+        }
+        let chosen = crate::grafana_engine::select_extrema_indices(
+            n,
+            8,
+            MAX_TELEMETRY_POINTS,
+            &extra_pinned,
+            |ci, r| match ci {
+                0 => out.power[r].map(f64::from),
+                1 => out.voltage[r].map(f64::from),
+                2 => out.current[r].map(f64::from),
+                3 => out.soc[r].map(f64::from),
+                4 => out.energy_added[r].filter(|v| v.is_finite()),
+                5 => out.outside_temp[r].filter(|v| v.is_finite()),
+                6 => out.ideal_range_km[r].filter(|v| v.is_finite()),
+                7 => out.rated_range_km[r].filter(|v| v.is_finite()),
+                _ => None,
+            },
+        );
+        compact_vec(&mut out.ts, &chosen);
+        compact_vec(&mut out.power, &chosen);
+        compact_vec(&mut out.voltage, &chosen);
+        compact_vec(&mut out.current, &chosen);
+        compact_vec(&mut out.soc, &chosen);
+        compact_vec(&mut out.energy_added, &chosen);
+        compact_vec(&mut out.outside_temp, &chosen);
+        compact_vec(&mut out.battery_heater, &chosen);
+        compact_vec(&mut out.ideal_range_km, &chosen);
+        compact_vec(&mut out.rated_range_km, &chosen);
+        out.sampled = true;
     }
     Ok(out)
 }
@@ -589,12 +759,31 @@ pub async fn update_charge_cost(
     };
 
     let new_cost = match (cost, cost_per_kwh) {
-        (Some(c), _) => c.round_dp(2),
+        (Some(c), _) => {
+            if c.is_sign_negative() {
+                return Err(DbError::Config("cost must be >= 0".to_owned()));
+            }
+            c.round_dp(2)
+        }
         (None, Some(rate)) => {
-            let energy = used.or(added).unwrap_or(Decimal::ZERO);
+            if rate.is_sign_negative() {
+                return Err(DbError::Config("cost_per_kwh must be >= 0".to_owned()));
+            }
+            let energy = used
+                .filter(|v| *v > Decimal::ZERO)
+                .or_else(|| added.filter(|v| *v > Decimal::ZERO))
+                .ok_or_else(|| {
+                    DbError::Config(
+                        "cannot compute cost_per_kwh without positive charge energy".to_owned(),
+                    )
+                })?;
             (energy * rate).round_dp(2)
         }
-        (None, None) => Decimal::ZERO,
+        (None, None) => {
+            return Err(DbError::Config(
+                "either cost or cost_per_kwh is required".to_owned(),
+            ));
+        }
     };
 
     sqlx::query("UPDATE public.charging_processes SET cost = $2 WHERE id = $1")

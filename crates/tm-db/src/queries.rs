@@ -665,6 +665,14 @@ pub async fn complete_charging_process<'c>(
     conn: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
     charging_process_id: i32,
 ) -> Result<ChargingProcessRow> {
+    complete_charging_process_with_energy_used(conn, charging_process_id, None).await
+}
+
+pub(crate) async fn complete_charging_process_with_energy_used<'c>(
+    conn: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
+    charging_process_id: i32,
+    energy_used_override: Option<Decimal>,
+) -> Result<ChargingProcessRow> {
     let mut tx = conn.begin().await?;
 
     let cproc: ChargingProcessRow = sqlx::query_as(
@@ -712,36 +720,41 @@ pub async fn complete_charging_process<'c>(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let (energy_used,): (Option<Decimal>,) = sqlx::query_as(
-        "WITH detection AS (
-           SELECT avg(c.charger_power * 1000.0 / nullif(c.charger_actual_current::int * c.charger_voltage, 0)) AS p,
-                  avg(c.charger_phases)::int AS r,
-                  count(*) AS n
-           FROM public.charges c
-           WHERE c.charging_process_id = $1
-         ), phases AS (
-           SELECT CASE WHEN p IS NOT NULL AND p > 0 AND n > 15 THEN
-                    CASE WHEN r = round(p) THEN r::float
-                         WHEN r = 3 AND abs(p / sqrt(3.0) - 1) <= 0.1 THEN sqrt(3.0)
-                         WHEN round(p) > 0 AND abs(round(p) - p) <= 0.3 THEN round(p)::float
-                    END
-                  END AS ph
-           FROM detection
-         ), integrated AS (
-           SELECT CASE WHEN c.charger_phases IS NULL THEN c.charger_power::float
-                       ELSE coalesce(c.charger_actual_current::int * c.charger_voltage * ph.ph / 1000.0, c.charger_power)
-                  END *
-                  EXTRACT(epoch FROM (c.date - lag(c.date) OVER (ORDER BY c.date))) / 3600.0 AS energy
-           FROM public.charges c
-           CROSS JOIN phases ph
-           WHERE c.charging_process_id = $1
-         )
-         SELECT round(sum(energy) FILTER (WHERE energy >= 0)::numeric, 2)
-         FROM integrated",
-    )
-    .bind(charging_process_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let energy_used = if energy_used_override.is_some() {
+        energy_used_override
+    } else {
+        let (eu,): (Option<Decimal>,) = sqlx::query_as(
+            "WITH detection AS (
+               SELECT avg(c.charger_power * 1000.0 / nullif(c.charger_actual_current::int * c.charger_voltage, 0)) AS p,
+                      avg(c.charger_phases)::int AS r,
+                      count(*) AS n
+               FROM public.charges c
+               WHERE c.charging_process_id = $1
+             ), phases AS (
+               SELECT CASE WHEN p IS NOT NULL AND p > 0 AND n > 15 THEN
+                        CASE WHEN r = round(p) THEN r::float
+                             WHEN r = 3 AND abs(p / sqrt(3.0) - 1) <= 0.1 THEN sqrt(3.0)
+                             WHEN round(p) > 0 AND abs(round(p) - p) <= 0.3 THEN round(p)::float
+                        END
+                      END AS ph
+               FROM detection
+             ), integrated AS (
+               SELECT CASE WHEN c.charger_phases IS NULL THEN c.charger_power::float
+                           ELSE coalesce(c.charger_actual_current::int * c.charger_voltage * ph.ph / 1000.0, c.charger_power)
+                      END *
+                      EXTRACT(epoch FROM (c.date - lag(c.date) OVER (ORDER BY c.date))) / 3600.0 AS energy
+               FROM public.charges c
+               CROSS JOIN phases ph
+               WHERE c.charging_process_id = $1
+             )
+             SELECT round(sum(energy) FILTER (WHERE energy >= 0)::numeric, 2)
+             FROM integrated",
+        )
+        .bind(charging_process_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        eu
+    };
 
     let (free_sc,): (bool,) = sqlx::query_as(
         "SELECT cs.free_supercharging

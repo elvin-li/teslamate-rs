@@ -411,14 +411,16 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                     askConfirm(
                       lang === 'zh' ? '修复未闭合行程' : 'Repair Orphan Drives',
                       lang === 'zh'
-                        ? `补全或清理 ${report.orphan_drives.length} 条未闭合行程记录？`
-                        : `Close/clean ${report.orphan_drives.length} unclosed drive records?`,
+                        ? `补全或清理 ${report.orphan_drives.length} 条未闭合行程记录？（${report.orphan_drives.slice(0, 10).map((d) => `#${d.id}`).join(', ')}${report.orphan_drives.length > 10 ? '…' : ''}）`
+                        : `Close/clean ${report.orphan_drives.length} unclosed drive records? (${report.orphan_drives.slice(0, 10).map((d) => `#${d.id}`).join(', ')}${report.orphan_drives.length > 10 ? '…' : ''})`,
                       async () => {
                         const res = await dataApi.repairOrphanDrives(report.orphan_drives.map((d) => d.id));
+                        const skipZh = res.skipped ? `，跳过 ${res.skipped} 条活跃记录` : '';
+                        const skipEn = res.skipped ? `, ${res.skipped} active skipped` : '';
                         setNotice(
                           lang === 'zh'
-                            ? `已修复行程：闭合 ${res.closed} 条，清理空壳 ${res.deleted} 条`
-                            : `Repaired drives: ${res.closed} closed, ${res.deleted} empty removed`
+                            ? `已修复行程：闭合 ${res.closed} 条，清理空壳 ${res.deleted} 条${skipZh}`
+                            : `Repaired drives: ${res.closed} closed, ${res.deleted} empty removed${skipEn}`
                         );
                         await refreshAll();
                       }
@@ -436,14 +438,16 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                     askConfirm(
                       lang === 'zh' ? '修复未闭合充电' : 'Repair Orphan Charges',
                       lang === 'zh'
-                        ? `补全或清理 ${report.orphan_charges.length} 条未闭合充电记录？`
-                        : `Complete/clean ${report.orphan_charges.length} unclosed charge records?`,
+                        ? `补全或清理 ${report.orphan_charges.length} 条未闭合充电记录？（${report.orphan_charges.slice(0, 10).map((c) => `#${c.id}`).join(', ')}${report.orphan_charges.length > 10 ? '…' : ''}）`
+                        : `Complete/clean ${report.orphan_charges.length} unclosed charge records? (${report.orphan_charges.slice(0, 10).map((c) => `#${c.id}`).join(', ')}${report.orphan_charges.length > 10 ? '…' : ''})`,
                       async () => {
                         const res = await dataApi.repairOrphanCharges(report.orphan_charges.map((c) => c.id));
+                        const skipZh = res.skipped ? `，跳过 ${res.skipped} 条活跃记录` : '';
+                        const skipEn = res.skipped ? `, ${res.skipped} active skipped` : '';
                         setNotice(
                           lang === 'zh'
-                            ? `已修复充电：补全 ${res.completed} 条，清理空壳 ${res.deleted} 条`
-                            : `Repaired charges: ${res.completed} completed, ${res.deleted} empty removed`
+                            ? `已修复充电：补全 ${res.completed} 条，清理空壳 ${res.deleted} 条${skipZh}`
+                            : `Repaired charges: ${res.completed} completed, ${res.deleted} empty removed${skipEn}`
                         );
                         await refreshAll();
                       }

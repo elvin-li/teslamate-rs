@@ -325,7 +325,11 @@ export function DriveDetailPanel({
         <div>
           <h2 class="title is-5 mb-1">{t(lang, 'detail.drive_title', { id: detail.drive_id })}</h2>
           <p class="is-size-7 has-text-grey">
-            {detail.ts.length.toLocaleString()} {lang === 'zh' ? '个轨迹采样点' : 'telemetry points'}
+            {detail.sampled && detail.total_points && detail.total_points > detail.ts.length
+              ? lang === 'zh'
+                ? `已抽样显示 ${detail.ts.length.toLocaleString()} / ${detail.total_points.toLocaleString()} 个点（GPX 导出含全部）`
+                : `Showing ${detail.ts.length.toLocaleString()} sampled of ${detail.total_points.toLocaleString()} points (GPX exports all)`
+              : `${detail.ts.length.toLocaleString()} ${lang === 'zh' ? '个轨迹采样点' : 'telemetry points'}`}
             {detail.start_km != null && detail.end_km != null
               ? ` · ${fmtLen(detail.start_km, uLen, 0)} → ${fmtLen(detail.end_km, uLen, 0)}`
               : ''}
@@ -480,7 +484,8 @@ export function ChargeDetailPanel({
   const [err, setErr] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const [costMode, setCostMode] = useState<'total' | 'per_kwh'>('total');
-  const [costVal, setCostVal] = useState('');
+  const [totalDraft, setTotalDraft] = useState('');
+  const [rateDraft, setRateDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [msgIsErr, setMsgIsErr] = useState(false);
@@ -495,12 +500,26 @@ export function ChargeDetailPanel({
     setMsg(null);
     setMsgIsErr(false);
     setSaving(false);
+    setCostMode('total');
+    setTotalDraft('');
+    setRateDraft('');
     api
       .chargeCurve(chargeId, ac.signal)
       .then((res) => {
         if (ac.signal.aborted) return;
         setCurve(res);
-        setCostVal(res.cost != null ? String(res.cost) : '');
+        const energy =
+          res.charge_energy_used && res.charge_energy_used > 0
+            ? res.charge_energy_used
+            : res.charge_energy_added && res.charge_energy_added > 0
+            ? res.charge_energy_added
+            : null;
+        setTotalDraft(res.cost != null ? String(res.cost) : '');
+        setRateDraft(
+          res.cost != null && energy != null
+            ? (res.cost / energy).toFixed(4).replace(/\.?0+$/, '')
+            : ''
+        );
       })
       .catch((e) => {
         if (ac.signal.aborted || isAbortError(e)) return;
@@ -655,10 +674,44 @@ export function ChargeDetailPanel({
       ? (curve.charge_energy_added / curve.charge_energy_used) * 100
       : null;
 
+  const billingEnergy =
+    curve.charge_energy_used && curve.charge_energy_used > 0
+      ? curve.charge_energy_used
+      : curve.charge_energy_added && curve.charge_energy_added > 0
+      ? curve.charge_energy_added
+      : null;
+  const activeDraft = costMode === 'total' ? totalDraft : rateDraft;
+  const trimmedDraft = activeDraft.trim();
+  const parsedDraft = trimmedDraft === '' ? NaN : Number(trimmedDraft);
+  const draftValidationErr =
+    trimmedDraft === ''
+      ? lang === 'zh'
+        ? '未填写（免费请明确输入 0）'
+        : 'Empty — enter 0 explicitly for free'
+      : !Number.isFinite(parsedDraft) || parsedDraft < 0
+      ? lang === 'zh'
+        ? '金额必须为非负数字'
+        : 'Value must be 0 or greater'
+      : costMode === 'per_kwh' && billingEnergy == null
+      ? lang === 'zh'
+        ? '缺少有效电量，无法按度电单价计算'
+        : 'No positive energy to calculate per-kWh total'
+      : null;
+  const isDraftValid = draftValidationErr == null;
+  const previewTotal = isDraftValid
+    ? costMode === 'total'
+      ? parsedDraft
+      : parsedDraft * billingEnergy!
+    : null;
+
   async function saveCost(e: Event) {
     e.preventDefault();
-    const num = Number(costVal);
-    if (Number.isNaN(num)) return;
+    if (!isDraftValid) {
+      setMsgIsErr(true);
+      setMsg(draftValidationErr);
+      return;
+    }
+    const num = parsedDraft;
     setSaving(true);
     setMsg(null);
     setMsgIsErr(false);
@@ -668,6 +721,10 @@ export function ChargeDetailPanel({
         costMode === 'total' ? { cost: num } : { cost_per_kwh: num }
       );
       setCurve((prev) => (prev ? { ...prev, cost: res.cost } : prev));
+      setTotalDraft(String(res.cost));
+      if (billingEnergy != null) {
+        setRateDraft((res.cost / billingEnergy).toFixed(4).replace(/\.?0+$/, ''));
+      }
       setMsgIsErr(false);
       setMsg(
         lang === 'zh'
@@ -690,7 +747,12 @@ export function ChargeDetailPanel({
             {t(lang, 'detail.charge_title', { id: curve.charge_id })} {curve.location ? `· ${curve.location}` : ''}
           </h2>
           <p class="is-size-7 has-text-grey">
-            {curve.ts.length} {lang === 'zh' ? '个采样点' : 'samples'} · {fmtTemp(curve.outside_temp_avg, uTemp)}
+            {curve.sampled && curve.total_points && curve.total_points > curve.ts.length
+              ? lang === 'zh'
+                ? `已抽样显示 ${curve.ts.length.toLocaleString()} / ${curve.total_points.toLocaleString()} 个采样点`
+                : `Showing ${curve.ts.length.toLocaleString()} sampled of ${curve.total_points.toLocaleString()} samples`
+              : `${curve.ts.length.toLocaleString()} ${lang === 'zh' ? '个采样点' : 'samples'}`}{' '}
+            · {fmtTemp(curve.outside_temp_avg, uTemp)}
           </p>
         </div>
         {onClose && (
@@ -720,7 +782,11 @@ export function ChargeDetailPanel({
                 <div class="select is-small">
                   <select
                     value={costMode}
-                    onChange={(e) => setCostMode((e.target as HTMLSelectElement).value as 'total' | 'per_kwh')}
+                    onChange={(e) => {
+                      setMsg(null);
+                      setMsgIsErr(false);
+                      setCostMode((e.target as HTMLSelectElement).value as 'total' | 'per_kwh');
+                    }}
                   >
                     <option value="total">{t(lang, 'detail.cost_total')}</option>
                     <option value="per_kwh">{lang === 'zh' ? '度电单价' : 'Per kWh Rate'}</option>
@@ -730,19 +796,39 @@ export function ChargeDetailPanel({
               <div class="control is-expanded">
                 <input
                   type="number"
+                  min="0"
                   step="any"
                   class="input is-small is-tabular"
-                  value={costVal}
-                  onInput={(e) => setCostVal((e.target as HTMLInputElement).value)}
+                  placeholder={costMode === 'total' ? '0.00' : '0.0000'}
+                  value={activeDraft}
+                  onInput={(e) => {
+                    const v = (e.target as HTMLInputElement).value;
+                    if (costMode === 'total') {
+                      setTotalDraft(v);
+                    } else {
+                      setRateDraft(v);
+                    }
+                  }}
                 />
               </div>
               <div class="control">
-                <button type="submit" disabled={saving} class="button is-small is-link">
+                <button type="submit" disabled={saving || !isDraftValid} class="button is-small is-link">
                   {t(lang, 'detail.save_cost')}
                 </button>
               </div>
             </div>
-            {msg && <p class={`is-size-7 ${msgIsErr ? 'has-text-danger' : 'has-text-success'}`}>{msg}</p>}
+            <p class="is-size-7 has-text-grey mt-1">
+              {previewTotal != null
+                ? costMode === 'per_kwh' && billingEnergy != null
+                  ? lang === 'zh'
+                    ? `预计提交总价：${previewTotal.toFixed(2)}（${parsedDraft} × ${billingEnergy.toFixed(2)} kWh）`
+                    : `Will submit total: ${previewTotal.toFixed(2)} (${parsedDraft} × ${billingEnergy.toFixed(2)} kWh)`
+                  : lang === 'zh'
+                  ? `将提交总价：${previewTotal.toFixed(2)}`
+                  : `Will submit total: ${previewTotal.toFixed(2)}`
+                : draftValidationErr}
+            </p>
+            {msg && <p class={`is-size-7 mt-1 ${msgIsErr ? 'has-text-danger' : 'has-text-success'}`}>{msg}</p>}
           </form>
 
           {curve.latitude != null && curve.longitude != null && (
