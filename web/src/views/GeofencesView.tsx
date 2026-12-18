@@ -17,6 +17,28 @@ function timeToMin(v: string): number {
   return Math.max(0, Math.min(1439, h * 60 + m));
 }
 
+function toNumber(v: unknown, fallback = 0): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function toNullableNumber(v: unknown): number | null {
+  if (v == null || v === '') return null;
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizeGeofence(g: Geofence): Geofence {
+  return {
+    ...g,
+    latitude: toNumber(g.latitude),
+    longitude: toNumber(g.longitude),
+    radius: toNumber(g.radius),
+    cost_per_unit: toNullableNumber(g.cost_per_unit),
+    session_fee: toNullableNumber(g.session_fee),
+  };
+}
+
 interface Props {
   geofences: Geofence[];
   lang: Lang;
@@ -38,11 +60,12 @@ const EMPTY_FORM: Omit<Geofence, 'id'> = {
 export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, onUpdated }: Props) {
   const summaries = useLiveSummaries();
   const firstSummary = Object.values(summaries)[0];
+  const items = geofences.map(normalizeGeofence);
   const [editId, setEditId] = useState<number | null>(null);
   const [form, setForm] = useState<Omit<Geofence, 'id'>>(() => ({
     ...EMPTY_FORM,
-    latitude: firstSummary?.latitude ?? EMPTY_FORM.latitude,
-    longitude: firstSummary?.longitude ?? EMPTY_FORM.longitude,
+    latitude: toNumber(firstSummary?.latitude, EMPTY_FORM.latitude),
+    longitude: toNumber(firstSummary?.longitude, EMPTY_FORM.longitude),
   }));
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -122,21 +145,22 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
     setEditId(null);
     setForm({
       ...EMPTY_FORM,
-      latitude: firstSummary?.latitude ?? EMPTY_FORM.latitude,
-      longitude: firstSummary?.longitude ?? EMPTY_FORM.longitude,
+      latitude: toNumber(firstSummary?.latitude, EMPTY_FORM.latitude),
+      longitude: toNumber(firstSummary?.longitude, EMPTY_FORM.longitude),
     });
   }
 
   function startEdit(g: Geofence) {
-    setEditId(g.id);
+    const n = normalizeGeofence(g);
+    setEditId(n.id);
     setForm({
-      name: g.name,
-      latitude: g.latitude,
-      longitude: g.longitude,
-      radius: g.radius,
-      cost_per_unit: g.cost_per_unit,
-      session_fee: g.session_fee,
-      billing_type: g.billing_type,
+      name: n.name,
+      latitude: n.latitude,
+      longitude: n.longitude,
+      radius: n.radius,
+      cost_per_unit: n.cost_per_unit,
+      session_fee: n.session_fee,
+      billing_type: n.billing_type,
     });
   }
 
@@ -481,14 +505,14 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
                 </tr>
               </thead>
               <tbody>
-                {geofences.length === 0 && (
+                {items.length === 0 && (
                   <tr>
                     <td colSpan={5} class="has-text-centered has-text-grey py-4">
                       {t(lang, 'geo.empty')}
                     </td>
                   </tr>
                 )}
-                {geofences.map((g) => (
+                {items.map((g) => (
                   <tr key={g.id}>
                     <td data-label={t(lang, 'geo.th_name')}><strong>{g.name}</strong></td>
                     <td data-label={t(lang, 'geo.th_center')} class="is-tabular">
