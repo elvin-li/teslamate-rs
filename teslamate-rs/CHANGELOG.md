@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.2
+
+- **Core & Data Integrity (`system-review.md` 10 Fixes)**:
+  - **Cloud Backup Encryption & Manifest Integrity**: Isolated chunk namespaces by encryption mode and key ID (`plain__{hash}` / `enc-{kid}__{hash}`) with manifest v2 (`manifest_version`, `chunk_format`, `key_id`, `chunk_refs`, `total_sha256`; existing v1 snapshots remain readable); enforced strict chunk-count, key-check, and full-stream SHA-256 verification on verify/download and aborted `prune_unreferenced_chunks` on invalid manifests.
+  - **Resilient Vehicle Supervision**: Propagated DB errors in `try_recompute_car_bindings`, `try_sync_cars_from_api`, and `try_reconcile_vehicles` so transient DB outages keep running actors/bindings intact, added exponential backoff (`30s`–`1800s`) in `start_vehicle_supervisor`, and logged `batcher.flush()` failures on `CarActorCmd::Stop`/shutdown.
+  - **Active Session Orphan Guards**: Excluded active actor IDs (`AppState.active_drives` / `active_charges`) and sessions with samples inside 30 minutes from orphan reports/repairs (`*_excluding`), rechecked `FOR UPDATE` inside transactions, returned `skipped` counts, and displayed affected IDs + skipped totals in `DataManagementView`.
+  - **Accurate `merge_charges`**: Replaced non-negative clamping with zero-based monotonic per-segment `charge_energy_added` normalization (`normalize_segment_energy`), pre-computed intra-segment phase-corrected `charge_energy_used` (`complete_charging_process_with_energy_used`) to eliminate idle-gap power integration, and enforced pre-commit rollback invariants.
+  - **Time-of-Use Boundary Splitting & DST Zone Lookup**: Added `compute_tou_cost_spans` to split energy intervals at tariff boundaries, local midnight/weekday changes, and DST transitions via PostgreSQL `pg_timezone_names` (`apply_tou_cost_for_charge_in_tz` / `recalculate_geofence_tou_costs_in_tz`).
+  - **Charge Cost Editor Safety & Validation**: Split `totalDraft`/`rateDraft` in `ChargeDetailPanel` with live total preview and disabled empty/negative saves; validated `update_charge_cost` backend inputs (HTTP `400` on empty/negative/zero-energy per-kWh).
+  - **Full-Timeline Telemetry & Streaming GPX**: Removed `LIMIT 25000` from `get_drive_telemetry` and `get_charge_telemetry` using extrema-preserving sampling (`select_extrema_indices` above `20,000` pts with `total_points`/`sampled`), and rewrote `drive_gpx` to stream all points via 2,000-row keyset pagination (`fetch_drive_gpx_page`).
+  - **Filter-Aligned CSV Exports**: Passed active time range (default `90d`), `geofence_ids`, location `q`, drive distance/speed/efficiency, and charge type/min-cost/min-duration filters from `GrafanaDashboardView` to `/api/drives/export.csv` and `/api/charges/export.csv`.
+  - **DB Integration & CI**: Updated `db_integration.rs` poison-row test (`inserted == 2`), isolated per-test DB names + Unix-socket `PGHOST` support, added `system_review_regressions_hold`, and added a `postgres:17` `db-integration` job in `.github/workflows/ci.yml`.
+- **Dashboard Accuracy, Charts & Resilience (`review.md` Fixes)**: Extracted shared extrema/null-gap compaction (`grafana_engine.rs` & `downsample.ts`), added request cancellation / stale-response guards and explicit error/retry states across `HomeView`, `DetailAndReportViews`, and `GrafanaDashboardView`, and added `LazyEChart` load-error recovery.
+- **Packaging, Deploy & Docs**: Published 6-platform native release binaries (`linux-amd64/arm64/armv7`, `darwin-arm64/amd64`, `windows-amd64.exe`) and `linux/arm/v7` Docker images alongside bilingual FAQ, PG 19 architecture diagrams, and hardened deploy scripts.
+
 ## 0.8.1
 
 - **Decode Binary Tesla Streaming WebSocket Frames (`tm-crypto-api`)**: Added `decode_ws_envelope` so `Message::Binary` telemetry frames from Tesla's Streaming API are decoded identically to `Message::Text` frames instead of being silently dropped.
