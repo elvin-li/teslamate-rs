@@ -68,15 +68,23 @@ export function DashboardsHost({
 }: Props) {
   const [timeRange, setTimeRange] = useState<TimeRangeQuery>(() => initialTimeRange || {});
   const [defaultRangeKey, setDefaultRangeKey] = useState<string | undefined>(undefined);
-  const [driveDetailId, setDriveDetailId] = useState<number | null>(null);
-  const [chargeDetailId, setChargeDetailId] = useState<number | null>(null);
+  const [driveDetail, setDriveDetail] = useState<{ id: number; carId: number } | null>(null);
+  const [chargeDetail, setChargeDetail] = useState<{ id: number; carId: number } | null>(null);
 
   useEffect(() => {
-    setDriveDetailId(null);
-    setChargeDetailId(null);
+    setDriveDetail(null);
+    setChargeDetail(null);
     setTimeRange(initialTimeRange || {});
     setDefaultRangeKey(undefined);
   }, [uid, initNonce]);
+
+  useEffect(() => {
+    setDriveDetail(null);
+    setChargeDetail(null);
+  }, [carId]);
+
+  const driveDetailId = driveDetail && driveDetail.carId === carId ? driveDetail.id : null;
+  const chargeDetailId = chargeDetail && chargeDetail.carId === carId ? chargeDetail.id : null;
 
   const currentItem = dashboards.find((d) => d.uid === uid);
   const currentCar = cars.find((c) => c.car.id === carId);
@@ -155,17 +163,19 @@ export function DashboardsHost({
 
       {driveDetailId != null ? (
         <DriveDetailPanel
+          key={`${carId}-${driveDetailId}`}
           driveId={driveDetailId}
           settings={settings}
           lang={lang}
-          onClose={() => setDriveDetailId(null)}
+          onClose={() => setDriveDetail(null)}
         />
       ) : chargeDetailId != null ? (
         <ChargeDetailPanel
+          key={`${carId}-${chargeDetailId}`}
           chargeId={chargeDetailId}
           settings={settings}
           lang={lang}
-          onClose={() => setChargeDetailId(null)}
+          onClose={() => setChargeDetail(null)}
         />
       ) : uid === 'monthly-report' ? (
         <MonthlyReportDashboardView carId={carId} settings={settings} lang={lang} />
@@ -180,8 +190,8 @@ export function DashboardsHost({
           initialVars={initialVars}
           lang={lang}
           onDashLoaded={(tf) => setDefaultRangeKey(mapTimeFromToPresetKey(tf))}
-          onOpenDrive={(id) => setDriveDetailId(id)}
-          onOpenCharge={(id) => setChargeDetailId(id)}
+          onOpenDrive={(id) => setDriveDetail({ id, carId })}
+          onOpenCharge={(id) => setChargeDetail({ id, carId })}
           onOpenDashboard={(u, opts) => onSelectDashboard(u, opts)}
           onOpenGeofenceLink={onOpenGeofenceLink}
         />

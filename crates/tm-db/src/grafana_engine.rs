@@ -1449,6 +1449,204 @@ fn compact_cols_half(cols: &mut [Vec<Value>], row_count: &mut usize) {
     *row_count = new_len;
 }
 
+/// Compact time-series columnar vectors in-place to at most `target_cap` rows while preserving
+/// first/last rows, global/bucket extrema per numeric column, and null-gap boundaries.
+fn compact_series_preserve_extrema(
+    cols: &mut [Vec<Value>],
+    col_defs: &[ColumnDef],
+    row_count: &mut usize,
+    target_cap: usize,
+) {
+    let n = *row_count;
+    if n <= target_cap || n <= 2 || target_cap < 2 || cols.is_empty() {
+        return;
+    }
+
+    let numeric_cols: Vec<usize> = col_defs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (i < cols.len() && c.kind == "number").then_some(i))
+        .collect();
+
+    let chosen: Vec<usize> = if numeric_cols.is_empty() {
+        let mut out = Vec::with_capacity(target_cap);
+        let step = (n - 1) as f64 / (target_cap - 1) as f64;
+        let mut last = usize::MAX;
+        for i in 0..(target_cap - 1) {
+            let idx = (i as f64 * step).round() as usize;
+            if idx < n - 1 && (last == usize::MAX || idx > last) {
+                out.push(idx);
+                last = idx;
+            }
+        }
+        out.push(n - 1);
+        out
+    } else {
+        let mut keep = vec![false; n];
+        let mut pinned = vec![false; n];
+        keep[0] = true;
+        keep[n - 1] = true;
+        pinned[0] = true;
+        pinned[n - 1] = true;
+
+        let val_at = |ci: usize, r: usize| -> Option<f64> {
+            cols[ci][r].as_f64().filter(|v| v.is_finite())
+        };
+
+        for &ci in &numeric_cols {
+            let mut g_min = f64::INFINITY;
+            let mut g_max = f64::NEG_INFINITY;
+            let mut g_min_idx = None;
+            let mut g_max_idx = None;
+            for r in 0..n {
+                if let Some(v) = val_at(ci, r) {
+                    if v < g_min {
+                        g_min = v;
+                        g_min_idx = Some(r);
+                    }
+                    if v > g_max {
+                        g_max = v;
+                        g_max_idx = Some(r);
+                    }
+                }
+            }
+            if let Some(idx) = g_min_idx {
+                keep[idx] = true;
+                pinned[idx] = true;
+            }
+            if let Some(idx) = g_max_idx {
+                keep[idx] = true;
+                pinned[idx] = true;
+            }
+        }
+
+        let num_cols = numeric_cols.len();
+        let slots_per_bucket = (num_cols * 2 + 1).max(2);
+        let bucket_count = ((target_cap - 2) / slots_per_bucket).max(1);
+
+        for b in 0..bucket_count {
+            let start = b * n / bucket_count;
+            let end = (b + 1) * n / bucket_count;
+            if end <= start {
+                continue;
+            }
+            for &ci in &numeric_cols {
+                let mut min_v = f64::INFINITY;
+                let mut max_v = f64::NEG_INFINITY;
+                let mut min_idx = None;
+                let mut max_idx = None;
+                let mut first_valid = None;
+                let mut last_valid = None;
+                let mut first_null = None;
+                let mut last_null = None;
+
+                for r in start..end {
+                    if let Some(v) = val_at(ci, r) {
+                        if first_valid.is_none() {
+                            first_valid = Some(r);
+                        }
+                        last_valid = Some(r);
+                        if v < min_v {
+                            min_v = v;
+                            min_idx = Some(r);
+                        }
+                        if v > max_v {
+                            max_v = v;
+                            max_idx = Some(r);
+                        }
+                    } else {
+                        if first_null.is_none() {
+                            first_null = Some(r);
+                        }
+                        last_null = Some(r);
+                    }
+                }
+
+                if let Some(idx) = min_idx {
+                    keep[idx] = true;
+                }
+                if let Some(idx) = max_idx {
+                    keep[idx] = true;
+                }
+                if let (Some(fv), Some(lv), Some(fn_idx), Some(ln_idx)) =
+                    (first_valid, last_valid, first_null, last_null)
+                {
+                    keep[fv] = true;
+                    keep[lv] = true;
+                    keep[fn_idx] = true;
+                    keep[ln_idx] = true;
+                } else if first_valid.is_none() && first_null.is_some() {
+                    keep[start] = true;
+                    keep[end - 1] = true;
+                }
+            }
+        }
+
+        let all_chosen: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
+        if all_chosen.len() <= target_cap {
+            all_chosen
+        } else {
+            let mut pinned_list = Vec::new();
+            let mut unpinned_list = Vec::new();
+            for idx in all_chosen {
+                if pinned[idx] {
+                    pinned_list.push(idx);
+                } else {
+                    unpinned_list.push(idx);
+                }
+            }
+            if pinned_list.len() >= target_cap {
+                subsample_indices_keeping_ends(&pinned_list, target_cap)
+            } else {
+                let budget = target_cap - pinned_list.len();
+                let mut merged = pinned_list;
+                merged.extend(subsample_indices_keeping_ends(&unpinned_list, budget));
+                merged.sort_unstable();
+                merged
+            }
+        }
+    };
+
+    let new_len = chosen.len();
+    for col in cols.iter_mut() {
+        for (write, &read) in chosen.iter().enumerate() {
+            if write != read {
+                col.swap(write, read);
+            }
+        }
+        col.truncate(new_len);
+    }
+    *row_count = new_len;
+}
+
+fn subsample_indices_keeping_ends(arr: &[usize], target: usize) -> Vec<usize> {
+    if target == 0 || arr.is_empty() {
+        return Vec::new();
+    }
+    if arr.len() <= target {
+        return arr.to_vec();
+    }
+    if target == 1 {
+        return vec![arr[0]];
+    }
+    let mut out = Vec::with_capacity(target);
+    out.push(arr[0]);
+    let inner_target = target - 2;
+    if inner_target > 0 {
+        let span = arr.len() - 2;
+        for i in 0..inner_target {
+            let pos = 1 + ((i * 2 + 1) * span) / (inner_target * 2);
+            if pos > 0 && pos < arr.len() - 1 && out.last().copied() != Some(arr[pos]) {
+                out.push(arr[pos]);
+            }
+        }
+    }
+    if out.last().copied() != Some(arr[arr.len() - 1]) {
+        out.push(arr[arr.len() - 1]);
+    }
+    out
+}
+
 async fn begin_readonly_tx(
     pool: &PgPool,
 ) -> std::result::Result<sqlx::Transaction<'static, sqlx::Postgres>, String> {
@@ -1532,10 +1730,6 @@ async fn execute_on_conn(
     let mut last_row_taken = true;
     let mut last_skipped_row: Option<sqlx::postgres::PgRow> = None;
     let mut query_err: Option<String> = None;
-    let sample_cap = match mode {
-        QueryExecMode::Geomap => MAX_GEOMAP_ROWS,
-        _ => MAX_SERIES_ROWS,
-    };
 
     {
         let mut stream = sqlx::query(sql).persistent(false).fetch(&mut *conn);
@@ -1591,10 +1785,27 @@ async fn execute_on_conn(
                                 break;
                             }
                         }
-                        QueryExecMode::Series | QueryExecMode::Geomap => {
+                        QueryExecMode::Series => {
+                            for (c_idx, col) in row.columns().iter().enumerate() {
+                                cols[c_idx].push(decode_pg_cell(&row, c_idx, col.type_info().name()));
+                            }
+                            row_count += 1;
+                            if row_count >= MAX_SERIES_ROWS * 2 {
+                                compact_series_preserve_extrema(
+                                    &mut cols,
+                                    &col_defs,
+                                    &mut row_count,
+                                    MAX_SERIES_ROWS,
+                                );
+                            }
+                            if seen >= MAX_STREAM_ROWS {
+                                break;
+                            }
+                        }
+                        QueryExecMode::Geomap => {
                             let take = seen == 1 || (seen - 1).is_multiple_of(stride);
                             if take {
-                                if row_count >= sample_cap {
+                                if row_count >= MAX_GEOMAP_ROWS {
                                     compact_cols_half(&mut cols, &mut row_count);
                                     stride *= 2;
                                 }
@@ -1624,8 +1835,12 @@ async fn execute_on_conn(
         }
     }
 
+    if query_err.is_none() && mode == QueryExecMode::Series && row_count > MAX_SERIES_ROWS {
+        compact_series_preserve_extrema(&mut cols, &col_defs, &mut row_count, MAX_SERIES_ROWS);
+    }
+
     if query_err.is_none()
-        && matches!(mode, QueryExecMode::Series | QueryExecMode::Geomap)
+        && mode == QueryExecMode::Geomap
         && !last_row_taken
         && let Some(tail_row) = last_skipped_row
         && !cols.is_empty()
@@ -1636,7 +1851,7 @@ async fn execute_on_conn(
             .enumerate()
             .map(|(c_idx, col)| decode_pg_cell(&tail_row, c_idx, col.type_info().name()))
             .collect();
-        if row_count < sample_cap {
+        if row_count < MAX_GEOMAP_ROWS {
             for (c_idx, val) in tail_vals.into_iter().enumerate() {
                 cols[c_idx].push(val);
             }
@@ -3562,5 +3777,82 @@ mod tests {
 
         assert_eq!(parse_interval_secs("6h", 0, 365 * 86_400_000), 21600);
         assert_eq!(parse_interval_secs("auto", 0, 365 * 86_400_000), 43200);
+    }
+
+    #[test]
+    fn compact_series_preserves_peaks_tails_and_null_gaps() {
+        let defs_single = vec![
+            ColumnDef { name: "time".to_owned(), kind: "time".to_owned() },
+            ColumnDef { name: "soc".to_owned(), kind: "number".to_owned() },
+        ];
+
+        // Below or equal to target_cap (3000): 2500, 2501, 2600, 3000 remain untouched.
+        for len in [2500usize, 2501, 2600, 3000] {
+            let mut cols = vec![
+                (0..len).map(|i| serde_json::json!(i as i64 * 1000)).collect(),
+                (0..len).map(|i| serde_json::json!(if i == 116 { 95.0 } else if i + 1 == len { 25.0 } else { 60.0 })).collect(),
+            ];
+            let mut rc = len;
+            compact_series_preserve_extrema(&mut cols, &defs_single, &mut rc, 3000);
+            assert_eq!(rc, len);
+            assert_eq!(cols[1][116].as_f64(), Some(95.0));
+            assert_eq!(cols[1][len - 1].as_f64(), Some(25.0));
+        }
+
+        // 2600 rows compacted to 1000 keeps idx 0, peak 116 (95.0), and tail 2599 (25.0).
+        let mut cols_2600 = vec![
+            (0..2600).map(|i| serde_json::json!(i as i64)).collect(),
+            (0..2600)
+                .map(|i| serde_json::json!(if i == 116 { 95.0 } else if i == 2599 { 25.0 } else { 60.0 }))
+                .collect(),
+        ];
+        let mut rc_2600 = 2600;
+        compact_series_preserve_extrema(&mut cols_2600, &defs_single, &mut rc_2600, 1000);
+        assert!(rc_2600 <= 1000);
+        assert_eq!(cols_2600[0].first().and_then(|v| v.as_i64()), Some(0));
+        assert_eq!(cols_2600[0].last().and_then(|v| v.as_i64()), Some(2599));
+        assert_eq!(cols_2600[1].last().and_then(|v| v.as_f64()), Some(25.0));
+        assert!(cols_2600[1].iter().any(|v| v.as_f64() == Some(95.0)));
+
+        // 6001 rows, 2 numeric columns with distinct peaks and an interior null gap [2000..2100].
+        let defs_multi = vec![
+            ColumnDef { name: "time".to_owned(), kind: "time".to_owned() },
+            ColumnDef { name: "a".to_owned(), kind: "number".to_owned() },
+            ColumnDef { name: "b".to_owned(), kind: "number".to_owned() },
+        ];
+        let mut col_t = Vec::with_capacity(6001);
+        let mut col_a = Vec::with_capacity(6001);
+        let mut col_b = Vec::with_capacity(6001);
+        for i in 0..6001usize {
+            col_t.push(serde_json::json!(i as i64));
+            if (2000..=2100).contains(&i) {
+                col_a.push(Value::Null);
+                col_b.push(Value::Null);
+            } else {
+                col_a.push(serde_json::json!(if i == 317 { 99.5 } else { 50.0 }));
+                col_b.push(serde_json::json!(if i == 4777 { -42.5 } else { 10.0 }));
+            }
+        }
+        let mut cols_multi = vec![col_t, col_a, col_b];
+        let mut rc_multi = 6001;
+        compact_series_preserve_extrema(&mut cols_multi, &defs_multi, &mut rc_multi, 3000);
+        assert!(rc_multi <= 3000);
+        assert_eq!(cols_multi[0].first().and_then(|v| v.as_i64()), Some(0));
+        assert_eq!(cols_multi[0].last().and_then(|v| v.as_i64()), Some(6000));
+        assert!(cols_multi[1].iter().any(|v| v.as_f64() == Some(99.5)));
+        assert!(cols_multi[2].iter().any(|v| v.as_f64() == Some(-42.5)));
+        assert!(cols_multi[0]
+            .iter()
+            .zip(cols_multi[1].iter())
+            .any(|(t, a)| t.as_i64().is_some_and(|idx| (2000..=2100).contains(&(idx as usize))) && a.is_null()));
+
+        // No numeric columns: still compacts to target_cap keeping first & last.
+        let defs_str = vec![ColumnDef { name: "label".to_owned(), kind: "string".to_owned() }];
+        let mut cols_str = vec![(0..4000).map(|i| serde_json::json!(format!("r{i}"))).collect()];
+        let mut rc_str = 4000;
+        compact_series_preserve_extrema(&mut cols_str, &defs_str, &mut rc_str, 500);
+        assert!(rc_str <= 500);
+        assert_eq!(cols_str[0].first().and_then(|v| v.as_str()), Some("r0"));
+        assert_eq!(cols_str[0].last().and_then(|v| v.as_str()), Some("r3999"));
     }
 }

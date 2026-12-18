@@ -1764,6 +1764,15 @@ html[data-density="large"] {
   gap: 0.9rem;
 }
 
+.tm-bento-scope {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--tm-fs-xs, 11.5px);
+  color: var(--tm-muted);
+  padding-inline: 0.1rem;
+}
+
 .tm-bento-kpis {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2154,6 +2163,12 @@ html[data-density="large"] {
   display: inline-flex;
 }
 
+.tm-range-error {
+  flex-basis: 100%;
+  line-height: 1.3;
+  margin-top: 0.1rem;
+}
+
 .tm-range-custom {
   display: none !important;
   flex-wrap: wrap;
@@ -2261,6 +2276,10 @@ html[data-density="large"] {
 
       .control { flex: 1; }
       .button { width: 100%; border-radius: 6px !important; }
+    }
+
+    .tm-range-error {
+      grid-column: 1 / -1;
     }
   }
 }

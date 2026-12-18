@@ -50,6 +50,10 @@ const ZH_UI: Record<string, string> = {
   'common.drive': '行程',
   'common.charge': '充电',
   'common.disabled': '已停用',
+  'common.retry': '重试',
+  'common.load_failed': '加载失败',
+  'common.query_failed': '查询失败',
+  'common.partial_data': '部分数据加载失败',
 
   // HomeView
   'home.no_cars': '未发现车辆',
@@ -456,6 +460,10 @@ const EN_UI: Record<string, string> = {
   'common.drive': 'Drive',
   'common.charge': 'Charge',
   'common.disabled': 'Disabled',
+  'common.retry': 'Retry',
+  'common.load_failed': 'Failed to load',
+  'common.query_failed': 'Query failed',
+  'common.partial_data': 'Partial data unavailable',
 
   'home.no_cars': 'No Vehicles Found',
   'home.no_cars_sub': 'Sign in with your Tesla API tokens in Settings to start logging vehicles.',

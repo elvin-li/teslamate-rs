@@ -12,7 +12,7 @@ import {
   TableColumn,
   TableRowFrame,
 } from '../../lib/grafanaTransforms';
-import { Lang, translateGrafanaLabel, translatePanelDescription, translateTimeFromBadge } from '../../lib/i18n';
+import { Lang, t, translateGrafanaLabel, translatePanelDescription, translateTimeFromBadge } from '../../lib/i18n';
 import type { ThemeColors } from '../../lib/themeStore';
 
 export const PALETTE = ['#2563eb', '#0d9488', '#64748b', '#6366f1', '#d97706', '#94a3b8'];
@@ -59,6 +59,9 @@ export interface GrafanaPanelProps {
   ) => void;
   onOpenGeofenceLink?: (href: string) => void;
   onHoverTimeMs?: (tsMs: number | null) => void;
+  querying?: boolean;
+  queryErr?: string | null;
+  onRetry?: () => void;
 }
 
 export interface GrafanaPanelBaseContext {
@@ -85,6 +88,9 @@ export interface GrafanaPanelBaseContext {
   infoOpen: boolean;
   popoverAlignLeft: boolean;
   onToggleInfo: () => void;
+  partialError?: string | null;
+  partialRefs?: string[];
+  querying?: boolean;
 }
 
 export function resolvePanelFrames(
@@ -235,6 +241,8 @@ export function PanelHeader({
   infoOpen,
   alignLeft,
   onToggleInfo,
+  warning,
+  warningRefs,
 }: {
   title: string;
   description?: string | null;
@@ -243,17 +251,27 @@ export function PanelHeader({
   infoOpen: boolean;
   alignLeft?: boolean;
   onToggleInfo: () => void;
+  warning?: string | null;
+  warningRefs?: string[];
 }) {
   const translatedDesc = description ? translatePanelDescription(lang, description) : description;
   const hasDesc = Boolean(translatedDesc && translatedDesc.trim().length > 0);
   const badge = translateTimeFromBadge(lang, timeFrom);
-  if (!title && !hasDesc && !badge) return null;
+  if (!title && !hasDesc && !badge && !warning) return null;
+  const warningLabel = warningRefs?.length
+    ? `${t(lang, 'common.partial_data')} (${warningRefs.join(', ')})`
+    : t(lang, 'common.partial_data');
   return (
     <div class="gf-panel-head">
       <div class="gf-panel-title">
         <span>{title}</span>
         {badge && <span class="gf-panel-time-badge">{badge}</span>}
       </div>
+      {warning && (
+        <span class="gf-panel-warn-badge" title={warning} role="status">
+          {warningLabel}
+        </span>
+      )}
       {hasDesc && (
         <button
           type="button"

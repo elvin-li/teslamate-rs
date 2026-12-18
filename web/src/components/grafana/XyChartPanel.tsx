@@ -402,9 +402,11 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         infoOpen={infoOpen}
         alignLeft={popoverAlignLeft}
         onToggleInfo={onToggleInfo}
+        warning={ctx.partialError}
+        warningRefs={ctx.partialRefs}
       />
       {chartOption ? (
-        <LazyEChart height={chartHeight} option={chartOption} />
+        <LazyEChart height={chartHeight} lang={lang} option={chartOption} />
       ) : (
         <div class="is-size-7 has-text-grey has-text-centered py-5">{t(lang, 'common.no_data')}</div>
       )}

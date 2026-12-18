@@ -475,6 +475,27 @@ export function apiUrl(path: string): string {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as any).name === 'AbortError');
+}
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const target = apiUrl(url);
   const method = (init?.method || 'GET').toUpperCase();
@@ -483,8 +504,12 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
   };
   let res = await fetch(target, opts);
-  if ((method === 'GET' || method === 'HEAD') && (res.status === 502 || res.status === 503 || res.status === 504)) {
-    await new Promise((r) => setTimeout(r, 600));
+  if (
+    (method === 'GET' || method === 'HEAD') &&
+    (res.status === 502 || res.status === 503 || res.status === 504) &&
+    !opts.signal?.aborted
+  ) {
+    await waitAbortable(600, opts.signal ?? undefined);
     res = await fetch(target, opts);
   }
   if (!res.ok) {
@@ -526,27 +551,30 @@ export const api = {
   },
   drivesPicker: (
     carId: number,
-    params: { from?: string; to?: string; range?: string }
+    params: { from?: string; to?: string; range?: string },
+    signal?: AbortSignal
   ) => {
     const qs = new URLSearchParams({ car_id: String(carId) });
     if (params.from) qs.set('from', params.from);
     if (params.to) qs.set('to', params.to);
     if (params.range) qs.set('range', params.range);
-    return req<DrivePickerRow[]>(`/api/drives/picker?${qs}`);
+    return req<DrivePickerRow[]>(`/api/drives/picker?${qs}`, { signal });
   },
-  driveDetail: (driveId: number) => req<ColumnarDriveTelemetry>(`/api/drives/${driveId}`),
-  charges: (carId: number, from?: string, to?: string, range?: string) => {
+  driveDetail: (driveId: number, signal?: AbortSignal) =>
+    req<ColumnarDriveTelemetry>(`/api/drives/${driveId}`, { signal }),
+  charges: (carId: number, from?: string, to?: string, range?: string, signal?: AbortSignal) => {
     const qs = new URLSearchParams({ car_id: String(carId) });
     if (from) qs.set('from', from);
     if (to) qs.set('to', to);
     if (range) qs.set('range', range);
-    return req<{ items: ChargeListRow[]; summary: ChargesSummary }>(`/api/charges?${qs}`);
+    return req<{ items: ChargeListRow[]; summary: ChargesSummary }>(`/api/charges?${qs}`, { signal });
   },
-  chargeCurve: (chargeId: number) => req<ColumnarChargeTelemetry>(`/api/charges/${chargeId}/curve`),
+  chargeCurve: (chargeId: number, signal?: AbortSignal) =>
+    req<ColumnarChargeTelemetry>(`/api/charges/${chargeId}/curve`, { signal }),
   patchChargeCost: (chargeId: number, body: { cost?: number; cost_per_kwh?: number }) =>
     req<{ cost: number }>(`/api/charges/${chargeId}`, { method: 'PATCH', body: JSON.stringify(body) }),
   batteryHealth: (carId: number) => req<BatteryHealthReport>(`/api/battery-health?car_id=${carId}`),
-  homeSummary: (carId: number) =>
+  homeSummary: (carId: number, signal?: AbortSignal) =>
     req<{
       incomplete: IncompleteResponse;
       kpi_30d: {
@@ -579,7 +607,7 @@ export const api = {
         charger_type: string;
       }[];
       battery: BatteryHealthReport;
-    }>(`/api/home-summary?car_id=${carId}`),
+    }>(`/api/home-summary?car_id=${carId}`, { signal }),
   createGeofence: (g: Omit<Geofence, 'id'>) =>
     req<Geofence>('/api/geofences', { method: 'POST', body: JSON.stringify(g) }),
   updateGeofence: (id: number, g: Omit<Geofence, 'id'>) =>
@@ -633,37 +661,40 @@ export const accountsApi = {
 export function fetchMonthlyReport(
   carId: number,
   month: string,
-  tzOffsetMins = localTzOffsetMins()
+  tzOffsetMins = localTzOffsetMins(),
+  signal?: AbortSignal
 ): Promise<MonthlyReport> {
   const qs = new URLSearchParams({
     car_id: String(carId),
     month,
     tz_offset: String(tzOffsetMins),
   });
-  return req<MonthlyReport>(`/api/report?${qs}`);
+  return req<MonthlyReport>(`/api/report?${qs}`, { signal });
 }
 
 export function fetchFootprint(
   carId: number,
   month: string,
-  tzOffsetMins = localTzOffsetMins()
+  tzOffsetMins = localTzOffsetMins(),
+  signal?: AbortSignal
 ): Promise<FootprintResponse> {
   const qs = new URLSearchParams({
     car_id: String(carId),
     month,
     tz_offset: String(tzOffsetMins),
   });
-  return req<FootprintResponse>(`/api/footprint?${qs}`);
+  return req<FootprintResponse>(`/api/footprint?${qs}`, { signal });
 }
 
-export function fetchDriveSpeedBands(driveId: number): Promise<DriveSpeedBandsResponse> {
-  return req<DriveSpeedBandsResponse>(`/api/drives/${driveId}/speed-bands`);
+export function fetchDriveSpeedBands(driveId: number, signal?: AbortSignal): Promise<DriveSpeedBandsResponse> {
+  return req<DriveSpeedBandsResponse>(`/api/drives/${driveId}/speed-bands`, { signal });
 }
 
 export function fetchFrequentPlaces(
   carId: number,
   range: '7d' | '30d' | '90d' | '6M' | '1y' | 'all' = 'all',
-  month?: string
+  month?: string,
+  signal?: AbortSignal
 ): Promise<FrequentPlace[]> {
   const qs = new URLSearchParams({
     car_id: String(carId),
@@ -674,7 +705,7 @@ export function fetchFrequentPlaces(
   } else {
     qs.set('range', range);
   }
-  return req<FrequentPlace[]>(`/api/places?${qs}`);
+  return req<FrequentPlace[]>(`/api/places?${qs}`, { signal });
 }
 
 export function fetchImportStatus(): Promise<ImportStatusResponse> {
@@ -1248,7 +1279,8 @@ export interface IncompleteResponse {
 }
 
 export const dashboardsApi = {
-  incomplete: (carId: number) => req<IncompleteResponse>(`/api/incomplete?car_id=${carId}`),
+  incomplete: (carId: number, signal?: AbortSignal) =>
+    req<IncompleteResponse>(`/api/incomplete?car_id=${carId}`, { signal }),
 };
 
 // ============================================================================
@@ -1359,11 +1391,13 @@ export const grafanaApi = {
       vars?: Record<string, string>;
       tz_offset_mins?: number;
       panel_ids?: number[];
-    }
+    },
+    signal?: AbortSignal
   ) =>
     req<GrafanaQueryResponse>(`/api/grafana/dashboards/${encodeURIComponent(uid)}/query`, {
       method: 'POST',
       body: JSON.stringify({ tz_offset_mins: localTzOffsetMins(), ...body }),
+      signal,
     }),
   syncUpstream: () => req<{ synced: number }>('/api/grafana/sync-upstream', { method: 'POST' }),
   importJson: (raw: any) =>

@@ -185,6 +185,8 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         infoOpen={infoOpen}
         alignLeft={popoverAlignLeft}
         onToggleInfo={onToggleInfo}
+        warning={ctx.partialError}
+        warningRefs={ctx.partialRefs}
       />
       {items.length === 0 ? (
         <div class="has-text-centered is-flex-grow-1 is-flex is-align-items-center is-justify-content-center">
@@ -291,9 +293,12 @@ export function GaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         infoOpen={infoOpen}
         alignLeft={popoverAlignLeft}
         onToggleInfo={onToggleInfo}
+        warning={ctx.partialError}
+        warningRefs={ctx.partialRefs}
       />
       <LazyEChart
         height={chartHeight}
+        lang={lang}
         option={{
           tooltip: { show: false },
           series: [
@@ -463,6 +468,8 @@ export function BarGaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         infoOpen={infoOpen}
         alignLeft={popoverAlignLeft}
         onToggleInfo={onToggleInfo}
+        warning={ctx.partialError}
+        warningRefs={ctx.partialRefs}
       />
       <div
         class="gf-table-wrap is-size-7"

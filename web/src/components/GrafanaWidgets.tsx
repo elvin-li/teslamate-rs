@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useId, useMemo, useRef, useState } from 'preact/hooks';
 import L from 'leaflet';
 import type { OverviewStateSpan, TimeRangeQuery, VehicleSummary } from '../lib/api';
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../lib/coords';
@@ -157,11 +157,15 @@ export function StateTimelinePanel({
   spans,
   lang = 'en',
   height = 104,
+  warning,
+  warningRefs,
 }: {
   title?: string;
   spans: OverviewStateSpan[];
   lang?: Lang;
   height?: number;
+  warning?: string | null;
+  warningRefs?: string[];
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [hoverInfo, setHoverInfo] = useState<string | null>(null);
@@ -255,9 +259,16 @@ export function StateTimelinePanel({
 
   return (
     <div class="gf-panel" style={{ height: '100%', minHeight: `${Math.min(96, height)}px`, justifyContent: 'space-between' }}>
-      {title && (
+      {(title || warning) && (
         <div class="gf-panel-head">
           <div class="gf-panel-title">{title}</div>
+          {warning && (
+            <span class="gf-panel-warn-badge" title={warning} role="status">
+              {warningRefs?.length
+                ? `${t(lang, 'common.partial_data')} (${warningRefs.join(', ')})`
+                : t(lang, 'common.partial_data')}
+            </span>
+          )}
         </div>
       )}
       <div style={{ width: '100%' }}>
@@ -307,6 +318,15 @@ function toLocalDatetimeInputValue(raw: string | undefined, endOfDay: boolean): 
   return `${yyyy}-${mm}-${dd}T${hh}:${mi}`;
 }
 
+function isReversedRange(fromStr: string, toStr: string): boolean {
+  const f = fromStr.trim();
+  const t0 = toStr.trim();
+  if (!f || !t0) return false;
+  const fMs = new Date(f).getTime();
+  const tMs = new Date(t0).getTime();
+  return Number.isFinite(fMs) && Number.isFinite(tMs) && fMs > tMs;
+}
+
 export function TimeRangeBar({
   value,
   defaultRangeKey,
@@ -330,27 +350,68 @@ export function TimeRangeBar({
   ];
   const [fromIn, setFromIn] = useState(() => toLocalDatetimeInputValue(value.from, false));
   const [toIn, setToIn] = useState(() => toLocalDatetimeInputValue(value.to, true));
-  const hasCustom = Boolean(fromIn || toIn || value.from || value.to);
-  const [customOpen, setCustomOpen] = useState(() => hasCustom);
+  const hasAppliedCustom = Boolean(value.from || value.to);
+  const [customOpen, setCustomOpen] = useState(() => hasAppliedCustom);
+  const [rangeErr, setRangeErr] = useState<string | null>(null);
+  const errId = useId();
+  const panelId = useId();
+  const fromRef = useRef<HTMLInputElement>(null);
+  const presetsRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setFromIn(toLocalDatetimeInputValue(value.from, false));
     setToIn(toLocalDatetimeInputValue(value.to, true));
+    setRangeErr(null);
   }, [value.from, value.to]);
 
   const activeKey = value.range || defaultRangeKey;
-  const applyCustom = () => {
-    if (fromIn || toIn) {
-      onChange({ from: fromIn || undefined, to: toIn || undefined, nonce: Date.now() });
+
+  useEffect(() => {
+    if (hasAppliedCustom) return;
+    const container = presetsRef.current;
+    if (!container || container.scrollWidth <= container.clientWidth) return;
+    const selected = container.querySelector('.is-selected') as HTMLElement | null;
+    if (!selected) return;
+    const leftEdge = selected.offsetLeft;
+    const rightEdge = leftEdge + selected.offsetWidth;
+    if (leftEdge < container.scrollLeft + 8) {
+      container.scrollLeft = Math.max(0, leftEdge - 8);
+    } else if (rightEdge > container.scrollLeft + container.clientWidth - 8) {
+      container.scrollLeft = Math.max(0, rightEdge - container.clientWidth + 8);
     }
+  }, [activeKey, hasAppliedCustom]);
+
+  const reversedMsg =
+    lang === 'zh'
+      ? '开始时间不能晚于结束时间'
+      : 'Start time must be before end time';
+
+  const validatePair = (nextFrom: string, nextTo: string, showIfInvalid: boolean) => {
+    if (isReversedRange(nextFrom, nextTo)) {
+      if (showIfInvalid) setRangeErr(reversedMsg);
+      return false;
+    }
+    setRangeErr(null);
+    return true;
   };
+
+  const applyCustom = () => {
+    if (!fromIn && !toIn) return;
+    if (!validatePair(fromIn, toIn, true)) {
+      fromRef.current?.focus();
+      return;
+    }
+    onChange({ from: fromIn || undefined, to: toIn || undefined, nonce: Date.now() });
+  };
+
+  const showReset = hasAppliedCustom || Boolean(fromIn || toIn);
 
   return (
     <div class="is-flex is-flex-wrap-wrap is-align-items-center tm-range-bar" style={{ gap: '0.45rem' }}>
       <div class="tm-range-presets-row">
-        <div class="buttons has-addons mb-0 tm-range-presets">
+        <div ref={presetsRef} class="buttons has-addons mb-0 tm-range-presets">
           {presets.map((p) => {
-            const active = activeKey === p.key && !value.from && !value.to;
+            const active = activeKey === p.key && !hasAppliedCustom;
             return (
               <button
                 key={p.key}
@@ -359,6 +420,7 @@ export function TimeRangeBar({
                 onClick={() => {
                   setFromIn('');
                   setToIn('');
+                  setRangeErr(null);
                   setCustomOpen(false);
                   onChange({ range: p.key, nonce: Date.now() });
                 }}
@@ -370,27 +432,42 @@ export function TimeRangeBar({
         </div>
         <button
           type="button"
-          class={`button is-small mb-0 tm-range-custom-toggle ${customOpen || hasCustom ? 'is-link is-light' : ''}`}
-          aria-pressed={customOpen || hasCustom}
-          aria-expanded={customOpen || hasCustom}
+          class={`button is-small mb-0 tm-range-custom-toggle ${customOpen || hasAppliedCustom ? 'is-link is-light' : ''}`}
+          aria-pressed={customOpen}
+          aria-expanded={customOpen}
+          aria-controls={panelId}
           onClick={() => setCustomOpen((v) => !v)}
         >
           <NavIcon name="calendar" size={13} />
           <span>{lang === 'zh' ? '自定义' : 'Custom'}</span>
         </button>
       </div>
-      <div class={`field has-addons mb-0 tm-range-custom ${(customOpen || hasCustom) ? 'is-open' : ''}`}>
+      <div id={panelId} class={`field has-addons mb-0 tm-range-custom ${customOpen ? 'is-open' : ''}`}>
         <div class="control">
           <input
+            ref={fromRef}
             type="datetime-local"
             step={60}
-            class="input is-small tm-range-dt"
+            class={`input is-small tm-range-dt ${rangeErr ? 'is-danger' : ''}`}
             aria-label={lang === 'zh' ? '开始时间' : 'Start time'}
+            aria-invalid={rangeErr ? 'true' : 'false'}
+            aria-describedby={rangeErr ? errId : undefined}
             value={fromIn}
-            onInput={(e) => setFromIn((e.target as HTMLInputElement).value)}
-            onChange={(e) => setFromIn((e.target as HTMLInputElement).value)}
+            onInput={(e) => {
+              const v = (e.target as HTMLInputElement).value;
+              setFromIn(v);
+              if (!isReversedRange(v, toIn)) setRangeErr(null);
+            }}
+            onChange={(e) => {
+              const v = (e.target as HTMLInputElement).value;
+              setFromIn(v);
+              if (!isReversedRange(v, toIn)) setRangeErr(null);
+            }}
+            onBlur={() => {
+              if (fromIn && toIn) validatePair(fromIn, toIn, true);
+            }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') applyCustom();
+              if (e.key === 'Enter' && !e.isComposing) applyCustom();
             }}
           />
         </div>
@@ -398,13 +475,26 @@ export function TimeRangeBar({
           <input
             type="datetime-local"
             step={60}
-            class="input is-small tm-range-dt"
+            class={`input is-small tm-range-dt ${rangeErr ? 'is-danger' : ''}`}
             aria-label={lang === 'zh' ? '结束时间' : 'End time'}
+            aria-invalid={rangeErr ? 'true' : 'false'}
+            aria-describedby={rangeErr ? errId : undefined}
             value={toIn}
-            onInput={(e) => setToIn((e.target as HTMLInputElement).value)}
-            onChange={(e) => setToIn((e.target as HTMLInputElement).value)}
+            onInput={(e) => {
+              const v = (e.target as HTMLInputElement).value;
+              setToIn(v);
+              if (!isReversedRange(fromIn, v)) setRangeErr(null);
+            }}
+            onChange={(e) => {
+              const v = (e.target as HTMLInputElement).value;
+              setToIn(v);
+              if (!isReversedRange(fromIn, v)) setRangeErr(null);
+            }}
+            onBlur={() => {
+              if (fromIn && toIn) validatePair(fromIn, toIn, true);
+            }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') applyCustom();
+              if (e.key === 'Enter' && !e.isComposing) applyCustom();
             }}
           />
         </div>
@@ -419,7 +509,7 @@ export function TimeRangeBar({
               {t(lang, 'common.apply')}
             </button>
           </div>
-          {hasCustom && (
+          {showReset && (
             <div class="control">
               <button
                 type="button"
@@ -428,6 +518,7 @@ export function TimeRangeBar({
                 onClick={() => {
                   setFromIn('');
                   setToIn('');
+                  setRangeErr(null);
                   setCustomOpen(false);
                   onChange({ range: defaultRangeKey || '30d', nonce: Date.now() });
                 }}
@@ -437,6 +528,11 @@ export function TimeRangeBar({
             </div>
           )}
         </div>
+        {rangeErr && (
+          <div id={errId} class="tm-range-error is-size-7 has-text-danger" role="alert">
+            {rangeErr}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -563,20 +659,34 @@ export function OsmMap({
       cancelAnimationFrame(raf);
       window.clearTimeout(mountTimer);
       ro.disconnect();
+      const lg = layerGroupRef.current;
+      const cm = cursorMarkerRef.current;
+      const tl = tileRef.current;
+      const cr = canvasRendererRef.current as any;
       mapRef.current = null;
       tileRef.current = null;
       layerGroupRef.current = null;
       cursorMarkerRef.current = null;
-      const cr = canvasRendererRef.current as any;
       canvasRendererRef.current = null;
       try {
         if (cr?._redrawRequest) {
           L.Util.cancelAnimFrame(cr._redrawRequest);
           cr._redrawRequest = null;
         }
+        if (cr) cr._redrawBounds = null;
+        cm?.remove();
+        lg?.clearLayers();
+        tl?.remove();
         map.stop();
         map.off();
         map.remove();
+        if (cr?._redrawRequest) {
+          L.Util.cancelAnimFrame(cr._redrawRequest);
+          cr._redrawRequest = null;
+        }
+        if (cr && typeof cr._redraw === 'function') {
+          cr._redraw = () => {};
+        }
       } catch {
         // ignore Leaflet animation frame teardown
       }
@@ -709,6 +819,7 @@ export function OsmMap({
     const map = mapRef.current;
     if (!map) return;
     const t = window.setTimeout(() => {
+      if (mapRef.current !== map) return;
       try {
         map.invalidateSize({ animate: false });
       } catch {

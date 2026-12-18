@@ -153,6 +153,8 @@ export function TablePanel({
         infoOpen={infoOpen}
         alignLeft={popoverAlignLeft}
         onToggleInfo={onToggleInfo}
+        warning={ctx.partialError}
+        warningRefs={ctx.partialRefs}
       />
       <div class="gf-table-wrap" tabIndex={0}>
         <table class="table is-narrow is-striped is-hoverable is-fullwidth is-size-7 tm-resp-table">

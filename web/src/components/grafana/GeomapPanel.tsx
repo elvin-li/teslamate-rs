@@ -203,6 +203,8 @@ export function GeomapPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         infoOpen={infoOpen}
         alignLeft={popoverAlignLeft}
         onToggleInfo={onToggleInfo}
+        warning={ctx.partialError}
+        warningRefs={ctx.partialRefs}
       />
       <OsmMap
         pins={pins}

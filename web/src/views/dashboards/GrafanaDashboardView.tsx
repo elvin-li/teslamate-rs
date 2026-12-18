@@ -5,6 +5,7 @@ import {
   GlobalSettings,
   grafanaApi,
   GrafanaQueryResponse,
+  isAbortError,
   NormalizedDashboard,
   NormalizedPanel,
   PanelQueryResult,
@@ -20,6 +21,22 @@ import { GrafanaPanelRenderer } from '../../components/GrafanaPanelRenderer';
 import { MobileSpan, resolvePanelFrames, selectTargetColumns } from '../../components/grafana/utils';
 
 const EMPTY_VAR_TEXTS: Record<string, string> = {};
+
+function stripCarId(obj?: Record<string, string>): Record<string, string> {
+  if (!obj) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k !== 'car_id' && v != null) out[k] = v;
+  }
+  return out;
+}
+
+function stableVarsKey(obj: Record<string, string>): string {
+  const keys = Object.keys(obj).sort();
+  const ordered: Record<string, string> = {};
+  for (const k of keys) ordered[k] = obj[k];
+  return JSON.stringify(ordered);
+}
 
 interface Props {
   uid: string;
@@ -357,13 +374,14 @@ export function GrafanaDashboardView({
   onOpenGeofenceLink,
 }: Props) {
   const [dash, setDash] = useState<NormalizedDashboard | null>(null);
-  const [vars, setVars] = useState<Record<string, string>>(() => ({ ...(initialVars || {}), car_id: String(carId) }));
+  const [vars, setVars] = useState<Record<string, string>>(() => stripCarId(initialVars));
   const [draftVars, setDraftVars] = useState<Record<string, string>>({});
-  const [qres, setQres] = useState<GrafanaQueryResponse | null>(null);
+  const [qState, setQState] = useState<{ key: string; res: GrafanaQueryResponse; clientMs: number } | null>(null);
   const [collapsedRows, setCollapsedRows] = useState<Record<number, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [querying, setQuerying] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [queryNonce, setQueryNonce] = useState(0);
   const isDriveDetail = uid === 'zm7wN6Zgz';
   const isChargeDetail = uid === 'BHhxFeZRz';
   const isDetailDash = isDriveDetail || isChargeDetail;
@@ -372,6 +390,8 @@ export function GrafanaDashboardView({
     : '';
   const [detailOptions, setDetailOptions] = useState<{ id: string; label: string }[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailErr, setDetailErr] = useState<string | null>(null);
+  const [detailNonce, setDetailNonce] = useState(0);
   const [loadedDetailKey, setLoadedDetailKey] = useState<string>('');
   const lastSingleDriveIdRef = useRef<string>('');
   const detailLoaded = !isDetailDash || loadedDetailKey === curDetailKey;
@@ -386,9 +406,10 @@ export function GrafanaDashboardView({
     let alive = true;
     setLoading(true);
     setErr(null);
-    setQres(null);
+    setQState(null);
     setDraftVars({});
     setDetailOptions([]);
+    setDetailErr(null);
     setLoadedDetailKey('');
     grafanaApi
       .get(uid)
@@ -398,7 +419,7 @@ export function GrafanaDashboardView({
         const effDefaultFrom = isDetailDash ? 'now-30d' : d.time_from;
         onDashLoaded?.(effDefaultFrom);
         const initCollapsed: Record<number, boolean> = {};
-        const initVars: Record<string, string> = { car_id: String(carId) };
+        const initVars: Record<string, string> = {};
         for (const p of d.panels) {
           if (p.panel_type === 'row') {
             initCollapsed[p.id] = p.collapsed;
@@ -411,7 +432,7 @@ export function GrafanaDashboardView({
         }
         if (initialVars) {
           for (const [k, v] of Object.entries(initialVars)) {
-            if (v != null && v !== '') initVars[k] = v;
+            if (k !== 'car_id' && v != null && v !== '') initVars[k] = v;
           }
         }
         setCollapsedRows(initCollapsed);
@@ -426,25 +447,24 @@ export function GrafanaDashboardView({
 
   useEffect(() => {
     if (!initialVars) return;
-    setVars((prev) => ({ ...prev, ...initialVars, car_id: String(carId) }));
-  }, [JSON.stringify(initialVars)]);
-
-  useEffect(() => {
-    setVars((prev) => (prev.car_id === String(carId) ? prev : { ...prev, car_id: String(carId) }));
-  }, [carId]);
+    const cleaned = stripCarId(initialVars);
+    setVars((prev) => ({ ...prev, ...cleaned }));
+  }, [JSON.stringify(stripCarId(initialVars))]);
 
   useEffect(() => {
     if (!isDetailDash) {
       setDetailOptions([]);
+      setDetailErr(null);
       setLoadedDetailKey('');
       return;
     }
     if (!dash || dash.uid !== uid) {
       return;
     }
-    let alive = true;
+    const ac = new AbortController();
     const reqKey = curDetailKey;
     setDetailLoading(true);
+    setDetailErr(null);
     const varKey = isDriveDetail ? 'drive_id' : 'charging_process_id';
     const defaultRange = isDetailDash
       ? '30d'
@@ -455,11 +475,15 @@ export function GrafanaDashboardView({
 
     const loader = isDriveDetail
       ? api
-          .drivesPicker(carId, {
-            from: fromArg,
-            to: toArg,
-            range: rangeArg,
-          })
+          .drivesPicker(
+            carId,
+            {
+              from: fromArg,
+              to: toArg,
+              range: rangeArg,
+            },
+            ac.signal
+          )
           .then((rows) =>
             rows.map((d) => {
               const dt = fmtLocalPickerDate(d.start_date);
@@ -475,7 +499,7 @@ export function GrafanaDashboardView({
             })
           )
       : api
-          .charges(carId, fromArg, toArg, rangeArg)
+          .charges(carId, fromArg, toArg, rangeArg, ac.signal)
           .then((res) =>
             (res.items || []).map((c) => {
               const dt = fmtLocalPickerDate(c.start_date);
@@ -488,7 +512,8 @@ export function GrafanaDashboardView({
 
     loader
       .then((items) => {
-        if (!alive) return;
+        if (ac.signal.aborted) return;
+        setDetailErr(null);
         setDetailOptions(items);
         setVars((prev) => {
           const next = { ...prev };
@@ -506,59 +531,74 @@ export function GrafanaDashboardView({
           }
           return next;
         });
-        if (items.length === 0) {
-          setQres(null);
-        }
         setLoadedDetailKey(reqKey);
       })
-      .catch(() => {
-        if (alive) {
-          setDetailOptions([]);
-          setLoadedDetailKey(reqKey);
-        }
+      .catch((e) => {
+        if (ac.signal.aborted || isAbortError(e)) return;
+        setDetailOptions([]);
+        setDetailErr(e?.message || String(e));
+        setLoadedDetailKey(reqKey);
       })
       .finally(() => {
-        if (alive) setDetailLoading(false);
+        if (!ac.signal.aborted) setDetailLoading(false);
       });
 
     return () => {
-      alive = false;
+      ac.abort();
     };
-  }, [uid, dash?.uid, dash?.time_from, carId, timeRange.range, timeRange.from, timeRange.to, timeRange.nonce, settings.unit_of_length, curDetailKey]);
+  }, [uid, dash?.uid, dash?.time_from, carId, timeRange.range, timeRange.from, timeRange.to, timeRange.nonce, settings.unit_of_length, curDetailKey, detailNonce]);
 
   const currentRangeMs = useMemo(
     () => (dash ? resolveRangeMs(timeRange, isDetailDash ? 'now-30d' : dash.time_from) : {}),
     [dash, isDetailDash, timeRange.range, timeRange.from, timeRange.to, timeRange.nonce]
   );
 
+  const varsKey = useMemo(() => stableVarsKey(vars), [vars]);
+  const mergedVars = useMemo(() => {
+    const out: Record<string, string> = { ...vars, car_id: String(carId) };
+    if (isDetailDash) {
+      const varKey = isDriveDetail ? 'drive_id' : 'charging_process_id';
+      if (!out[varKey] && detailOptions[0]) {
+        out[varKey] = detailOptions[0].id;
+      }
+    }
+    return out;
+  }, [varsKey, carId, isDetailDash, isDriveDetail, detailOptions]);
+  const mergedVarsKey = useMemo(() => stableVarsKey(mergedVars), [mergedVars]);
+  const queryKey = `${uid}|${carId}|${currentRangeMs.from_ms ?? ''}|${currentRangeMs.to_ms ?? ''}|${mergedVarsKey}`;
+
   useEffect(() => {
     if (!dash || dash.uid !== uid) return;
-    if (isDetailDash && (loadedDetailKey !== curDetailKey || detailOptions.length === 0)) {
+    if (isDetailDash && (loadedDetailKey !== curDetailKey || Boolean(detailErr) || detailOptions.length === 0)) {
       setQuerying(false);
       return;
     }
-    let alive = true;
+    const ac = new AbortController();
     const { from_ms, to_ms } = currentRangeMs;
-    const mergedVars: Record<string, string> = { ...vars, car_id: String(carId) };
-    if (isDetailDash) {
-      const varKey = isDriveDetail ? 'drive_id' : 'charging_process_id';
-      if (!mergedVars[varKey] && detailOptions[0]) {
-        mergedVars[varKey] = detailOptions[0].id;
-      }
-    }
+    const reqQueryKey = queryKey;
+    const t0 = performance.now();
     setQuerying(true);
+    setErr(null);
     grafanaApi
-      .query(uid, { from_ms, to_ms, vars: mergedVars })
+      .query(uid, { from_ms, to_ms, vars: mergedVars }, ac.signal)
       .then((r) => {
-        if (alive) {
-          setErr(null);
-          setQres(r);
-        }
+        if (ac.signal.aborted) return;
+        setErr(null);
+        setQState({
+          key: reqQueryKey,
+          res: r,
+          clientMs: Math.max(0, Math.round(performance.now() - t0)),
+        });
       })
-      .catch((e) => alive && setErr(String(e)))
-      .finally(() => alive && setQuerying(false));
+      .catch((e) => {
+        if (ac.signal.aborted || isAbortError(e)) return;
+        setErr(e?.message || String(e));
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setQuerying(false);
+      });
     return () => {
-      alive = false;
+      ac.abort();
     };
   }, [
     dash,
@@ -569,8 +609,13 @@ export function GrafanaDashboardView({
     loadedDetailKey,
     curDetailKey,
     detailOptions.length,
-    JSON.stringify(vars),
+    detailErr,
+    mergedVarsKey,
+    queryNonce,
   ]);
+
+  const activeQState = qState && qState.key === queryKey ? qState : null;
+  const activeQres = activeQState?.res ?? null;
 
   const sections = useMemo<VisualSection[]>(() => {
     if (!dash) return [];
@@ -629,18 +674,18 @@ export function GrafanaDashboardView({
 
   const mobSpanById = useMemo(() => {
     const m = new Map<number, MobileSpan>();
-    const activeVars = qres?.resolved_vars || vars;
+    const activeVars = activeQres?.resolved_vars || mergedVars;
     for (const sec of sections) {
       if (sec.collapsed || !sec.panels.length) continue;
       const packed = packMobileSpans(
         sec.panels.map((x) => x.panel),
-        qres?.panels,
+        activeQres?.panels,
         activeVars
       );
       packed.forEach((v, k) => m.set(k, v));
     }
     return m;
-  }, [sections, qres?.panels, qres?.resolved_vars, vars]);
+  }, [sections, activeQres?.panels, activeQres?.resolved_vars, mergedVars]);
 
   const isCsvDash = uid === 'Y8upc6ZRk' || uid === 'TSmNYvRRk';
   const csvHref = useMemo(() => {
@@ -670,6 +715,33 @@ export function GrafanaDashboardView({
   const detailVarKey = isDriveDetail ? 'drive_id' : 'charging_process_id';
   const isAggregateDriveMode = isDriveDetail && vars.drive_id === 'all';
   const curDetailIdx = detailOptions.findIndex((o) => o.id === vars[detailVarKey]);
+  const isPendingQuery =
+    querying ||
+    (isDetailDash && (!detailLoaded || detailLoading)) ||
+    (!activeQres && !err && !detailErr && !(isDetailDash && detailOptions.length === 0));
+
+  const renderStatus = () => {
+    if (querying || (isDetailDash && (!detailLoaded || detailLoading))) {
+      return <span>{t(lang, 'common.querying')}</span>;
+    }
+    if (err || detailErr) {
+      return <span class="has-text-danger">{t(lang, 'common.query_failed')}</span>;
+    }
+    if (activeQres && activeQState) {
+      return (
+        <span>
+          {visiblePanelCount} {t(lang, 'common.panels')} ·{' '}
+          {activeQres.cached
+            ? `${activeQState.clientMs} ms · ${t(lang, 'common.cached')} (${lang === 'zh' ? '原' : 'orig'} ${activeQres.elapsed_ms} ms)`
+            : `${activeQres.elapsed_ms} ms`}
+        </span>
+      );
+    }
+    if (isDetailDash && detailLoaded && detailOptions.length === 0) {
+      return <span>0 {t(lang, 'common.rows')}</span>;
+    }
+    return <span>—</span>;
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
@@ -925,38 +997,42 @@ export function GrafanaDashboardView({
                 <span>CSV</span>
               </a>
             )}
-            {querying || (isDetailDash && (!detailLoaded || detailLoading)) ? (
-              <span>{t(lang, 'common.querying')}</span>
-            ) : qres ? (
-              <span>
-                {visiblePanelCount} {t(lang, 'common.panels')} · {qres.elapsed_ms} ms
-                {qres.cached ? ` · ${t(lang, 'common.cached')}` : ''}
-              </span>
-            ) : isDetailDash && detailLoaded && detailOptions.length === 0 ? (
-              <span>0 {t(lang, 'common.rows')}</span>
-            ) : (
-              <span>{t(lang, 'common.querying')}</span>
-            )}
+            {renderStatus()}
           </div>
         </div>
       ) : (
         <div class="is-flex is-justify-content-flex-end is-size-7 has-text-grey is-tabular px-1">
-          {querying ? (
-            <span>{t(lang, 'common.querying')}</span>
-          ) : qres ? (
-            <span>
-              {visiblePanelCount} {t(lang, 'common.panels')} · {qres.elapsed_ms} ms
-              {qres.cached ? ` · ${t(lang, 'common.cached')}` : ''}
-            </span>
-          ) : (
-            <span>{t(lang, 'common.querying')}</span>
-          )}
+          {renderStatus()}
         </div>
       )}
 
-      {err && <div class="notification is-warning is-light is-size-7 py-2">{err}</div>}
+      {isDetailDash && detailErr && (
+        <div class="notification is-warning is-light is-size-7 py-2 px-3 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
+          <span>{detailErr}</span>
+          <button
+            type="button"
+            class="button is-small is-warning"
+            onClick={() => setDetailNonce((n) => n + 1)}
+          >
+            {t(lang, 'common.retry')}
+          </button>
+        </div>
+      )}
 
-      {isDetailDash && detailLoaded && detailOptions.length === 0 ? (
+      {err && (
+        <div class="notification is-warning is-light is-size-7 py-2 px-3 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
+          <span>{err}</span>
+          <button
+            type="button"
+            class="button is-small is-warning"
+            onClick={() => setQueryNonce((n) => n + 1)}
+          >
+            {t(lang, 'common.retry')}
+          </button>
+        </div>
+      )}
+
+      {isDetailDash && detailLoaded && !detailErr && detailOptions.length === 0 ? (
         <div class="notification is-info is-light is-size-7 py-3">
           {lang === 'zh'
             ? isDriveDetail
@@ -968,7 +1044,7 @@ export function GrafanaDashboardView({
         </div>
       ) : null}
 
-      {!(isDetailDash && detailLoaded && detailOptions.length === 0) &&
+      {!(isDetailDash && detailLoaded && (detailOptions.length === 0 || Boolean(detailErr))) &&
         sections.map((sec) => {
           const rawRow = (sec.rowPanel?.title || '').trim();
           const rowTitle = translateGrafanaLabel(lang, rawRow.replace(/\$\{?car_id\}?/g, carName));
@@ -993,17 +1069,20 @@ export function GrafanaDashboardView({
                     <GrafanaPanelRenderer
                       key={`panel-${panel.id}`}
                       panel={panel}
-                      result={qres?.panels[String(panel.id)]}
-                      allPanelResults={qres?.panels}
+                      result={activeQres?.panels[String(panel.id)]}
+                      allPanelResults={activeQres?.panels}
                       settings={settings}
-                      vars={qres?.resolved_vars || vars}
-                      varTexts={qres?.resolved_var_texts || EMPTY_VAR_TEXTS}
+                      vars={activeQres?.resolved_vars || mergedVars}
+                      varTexts={activeQres?.resolved_var_texts || EMPTY_VAR_TEXTS}
                       timeRangeMs={currentRangeMs}
                       dashUid={uid}
                       lang={lang}
                       gridStyle={gridStyle}
                       panelHeightPx={heightPx}
                       mobSpan={mobSpanById.get(panel.id) ?? 'full'}
+                      querying={isPendingQuery}
+                      queryErr={err}
+                      onRetry={() => setQueryNonce((n) => n + 1)}
                       onOpenDrive={onOpenDrive}
                       onOpenCharge={onOpenCharge}
                       onOpenDashboard={onOpenDashboard}

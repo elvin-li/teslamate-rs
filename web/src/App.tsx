@@ -602,6 +602,7 @@ export function App() {
       {section === 'home' && (
         <HomeView
           bootstrap={boot}
+          carId={activeCarId}
           lang={lang}
           onRefreshBootstrap={refreshBootstrap}
           onOpenDashboard={openDashboard}

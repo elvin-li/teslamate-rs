@@ -9,6 +9,7 @@ import {
   fmtTemp,
   GlobalSettings,
   IncompleteResponse,
+  isAbortError,
   TimeRangeQuery,
 } from '../lib/api';
 import { useLiveCarSummary } from '../lib/liveStore';
@@ -18,6 +19,7 @@ import { Lang, t, translateVehicleState } from '../lib/i18n';
 
 interface Props {
   bootstrap: BootstrapData;
+  carId?: number;
   lang: Lang;
   onRefreshBootstrap: () => Promise<void>;
   onOpenDashboard: (
@@ -386,6 +388,7 @@ function CarCard({
 
 export function HomeView({
   bootstrap,
+  carId,
   lang,
   onRefreshBootstrap,
   onOpenDashboard,
@@ -396,40 +399,65 @@ export function HomeView({
   const [err, setErr] = useState<string | null>(null);
   const [homeData, setHomeData] = useState<Awaited<ReturnType<typeof api.homeSummary>> | null>(null);
   const [homeLoading, setHomeLoading] = useState(true);
+  const [homeErr, setHomeErr] = useState<string | null>(null);
+  const [homeRetryNonce, setHomeRetryNonce] = useState(0);
 
   const activeCars = cars.filter((c) => c.settings.enabled);
-  const primaryCarId = activeCars[0]?.car.id ?? null;
+  const selectedCar =
+    (carId != null ? cars.find((c) => c.car.id === carId) : undefined) ?? activeCars[0] ?? null;
+  const summaryCarId = selectedCar?.car.id ?? null;
 
   useEffect(() => {
+    const ac = new AbortController();
     activeCars
-      .filter((c) => c.car.id !== primaryCarId)
+      .filter((c) => c.car.id !== summaryCarId)
       .forEach((c) => {
         dashboardsApi
-          .incomplete(c.car.id)
-          .then((res) => setIncompleteMap((prev) => ({ ...prev, [c.car.id]: res })))
-          .catch(() => {});
-      });
-  }, [primaryCarId, activeCars.map((c) => c.car.id).join(',')]);
-
-  useEffect(() => {
-    if (primaryCarId == null) return;
-    let cancelled = false;
-    setHomeLoading(true);
-    api
-      .homeSummary(primaryCarId)
-      .then((res) => {
-        if (cancelled) return;
-        setHomeData(res);
-        setIncompleteMap((prev) => ({ ...prev, [primaryCarId]: res.incomplete }));
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setHomeLoading(false);
+          .incomplete(c.car.id, ac.signal)
+          .then((res) => {
+            if (!ac.signal.aborted) {
+              setIncompleteMap((prev) => ({ ...prev, [c.car.id]: res }));
+            }
+          })
+          .catch((e) => {
+            if (isAbortError(e) || ac.signal.aborted) return;
+          });
       });
     return () => {
-      cancelled = true;
+      ac.abort();
     };
-  }, [primaryCarId]);
+  }, [summaryCarId, activeCars.map((c) => c.car.id).join(',')]);
+
+  useEffect(() => {
+    if (summaryCarId == null) {
+      setHomeData(null);
+      setHomeErr(null);
+      setHomeLoading(false);
+      return;
+    }
+    const ac = new AbortController();
+    setHomeData(null);
+    setHomeErr(null);
+    setHomeLoading(true);
+    api
+      .homeSummary(summaryCarId, ac.signal)
+      .then((res) => {
+        if (ac.signal.aborted) return;
+        setHomeErr(null);
+        setHomeData(res);
+        setIncompleteMap((prev) => ({ ...prev, [summaryCarId]: res.incomplete }));
+      })
+      .catch((e) => {
+        if (ac.signal.aborted || isAbortError(e)) return;
+        setHomeErr(e?.message || String(e));
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setHomeLoading(false);
+      });
+    return () => {
+      ac.abort();
+    };
+  }, [summaryCarId, homeRetryNonce]);
 
   async function doSleep(carId: number) {
     setBusyCar(carId);
@@ -523,9 +551,10 @@ export function HomeView({
         />
       ))}
 
-      {primaryCarId != null && (() => {
+      {summaryCarId != null && selectedCar && (() => {
         const isMi = settings.unit_of_length === 'mi';
         const distUnit = isMi ? 'mi' : 'km';
+        const hasSummary = !homeLoading && !homeErr && homeData != null;
 
         const kpi = homeData?.kpi_30d;
         const totalDist = Number(kpi?.total_distance) || 0;
@@ -555,6 +584,7 @@ export function HomeView({
 
         const recentDrives = homeData?.recent_drives ?? [];
         const recentCharges = homeData?.recent_charges ?? [];
+        const summaryCarName = selectedCar.car.name || selectedCar.car.vin || `#${summaryCarId}`;
         const fmtShortDate = (raw: string | number) => {
           let input: string | number = raw;
           if (typeof raw === 'string') {
@@ -575,8 +605,28 @@ export function HomeView({
 
         return (
           <div class="tm-home-bento">
+            {cars.length > 1 && (
+              <div class="tm-bento-scope">
+                <span>
+                  {lang === 'zh' ? '统计车辆' : 'Summary'}: <strong>{summaryCarName}</strong>
+                  {!selectedCar.settings.enabled ? ` (${t(lang, 'common.disabled')})` : ''}
+                </span>
+              </div>
+            )}
+            {homeErr && (
+              <div class="notification is-warning is-light is-size-7 py-2 px-3 mb-0 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
+                <span>{t(lang, 'common.load_failed')}: {homeErr}</span>
+                <button
+                  type="button"
+                  class="button is-small is-warning"
+                  onClick={() => setHomeRetryNonce((n) => n + 1)}
+                >
+                  {t(lang, 'common.retry')}
+                </button>
+              </div>
+            )}
             <div class="tm-bento-kpis">
-              <div class="tm-bento-card" onClick={() => onOpenDashboard('Y8upc6ZRk', primaryCarId)}>
+              <div class="tm-bento-card" onClick={() => onOpenDashboard('Y8upc6ZRk', summaryCarId)}>
                 <div class="tm-bento-head">
                   <div class="tm-bento-label">{t(lang, 'home.kpi_30d_distance')}</div>
                   <span class="tm-bento-icon" aria-hidden="true">
@@ -584,20 +634,32 @@ export function HomeView({
                   </span>
                 </div>
                 <div class="tm-bento-value is-tabular">
-                  {homeLoading ? '…' : Math.round(totalDist).toLocaleString('en-US')}{' '}
-                  <span class="tm-bento-unit">{distUnit}</span>
+                  {homeLoading ? (
+                    '…'
+                  ) : hasSummary ? (
+                    <>
+                      {Math.round(totalDist).toLocaleString('en-US')}{' '}
+                      <span class="tm-bento-unit">{distUnit}</span>
+                    </>
+                  ) : (
+                    '—'
+                  )}
                 </div>
                 <div class="tm-bento-sub is-tabular">
                   {homeLoading
                     ? t(lang, 'common.loading')
-                    : t(lang, 'home.kpi_30d_drives_sub', {
+                    : homeErr
+                    ? t(lang, 'common.load_failed')
+                    : hasSummary
+                    ? t(lang, 'home.kpi_30d_drives_sub', {
                         n: driveCount,
                         h: (totalMin / 60).toFixed(1),
-                      })}
+                      })
+                    : '—'}
                 </div>
               </div>
 
-              <div class="tm-bento-card" onClick={() => onOpenDashboard('fu4SiQgWz', primaryCarId)}>
+              <div class="tm-bento-card" onClick={() => onOpenDashboard('fu4SiQgWz', summaryCarId)}>
                 <div class="tm-bento-head">
                   <div class="tm-bento-label">{t(lang, 'home.kpi_efficiency')}</div>
                   <span class="tm-bento-icon" aria-hidden="true">
@@ -605,15 +667,29 @@ export function HomeView({
                   </span>
                 </div>
                 <div class="tm-bento-value is-tabular">
-                  {homeLoading ? '…' : avgKwhPer100 > 0 ? avgKwhPer100.toFixed(1) : '—'}{' '}
-                  <span class="tm-bento-unit">kWh/100{distUnit}</span>
+                  {homeLoading ? (
+                    '…'
+                  ) : hasSummary && avgKwhPer100 > 0 ? (
+                    <>
+                      {avgKwhPer100.toFixed(1)}{' '}
+                      <span class="tm-bento-unit">kWh/100{distUnit}</span>
+                    </>
+                  ) : (
+                    '—'
+                  )}
                 </div>
                 <div class="tm-bento-sub is-tabular">
-                  {homeLoading ? t(lang, 'common.loading') : t(lang, 'home.kpi_eff_sub', { kwh: totalKwhUsed.toFixed(1) })}
+                  {homeLoading
+                    ? t(lang, 'common.loading')
+                    : homeErr
+                    ? t(lang, 'common.load_failed')
+                    : hasSummary
+                    ? t(lang, 'home.kpi_eff_sub', { kwh: totalKwhUsed.toFixed(1) })
+                    : '—'}
                 </div>
               </div>
 
-              <div class="tm-bento-card" onClick={() => onOpenDashboard('TSmNYvRRk', primaryCarId)}>
+              <div class="tm-bento-card" onClick={() => onOpenDashboard('TSmNYvRRk', summaryCarId)}>
                 <div class="tm-bento-head">
                   <div class="tm-bento-label">{t(lang, 'home.kpi_30d_charge')}</div>
                   <span class="tm-bento-icon" aria-hidden="true">
@@ -621,16 +697,28 @@ export function HomeView({
                   </span>
                 </div>
                 <div class="tm-bento-value is-tabular">
-                  {homeLoading ? '…' : addedKwh.toFixed(1)} <span class="tm-bento-unit">kWh</span>
+                  {homeLoading ? (
+                    '…'
+                  ) : hasSummary ? (
+                    <>
+                      {addedKwh.toFixed(1)} <span class="tm-bento-unit">kWh</span>
+                    </>
+                  ) : (
+                    '—'
+                  )}
                 </div>
                 <div class="tm-bento-sub is-tabular">
                   {homeLoading
                     ? t(lang, 'common.loading')
-                    : t(lang, 'home.kpi_charge_sub', { cost: lang === 'zh' ? `¥ ${totalCost.toFixed(2)}` : totalCost.toFixed(2) })}
+                    : homeErr
+                    ? t(lang, 'common.load_failed')
+                    : hasSummary
+                    ? t(lang, 'home.kpi_charge_sub', { cost: lang === 'zh' ? `¥ ${totalCost.toFixed(2)}` : totalCost.toFixed(2) })
+                    : '—'}
                 </div>
               </div>
 
-              <div class="tm-bento-card" onClick={() => onOpenDashboard('jchmRiqUfXgTM', primaryCarId)}>
+              <div class="tm-bento-card" onClick={() => onOpenDashboard('jchmRiqUfXgTM', summaryCarId)}>
                 <div class="tm-bento-head">
                   <div class="tm-bento-label">{t(lang, 'home.kpi_battery')}</div>
                   <span class="tm-bento-icon" aria-hidden="true">
@@ -638,15 +726,27 @@ export function HomeView({
                   </span>
                 </div>
                 <div class="tm-bento-value is-tabular">
-                  {homeLoading ? '…' : healthPct != null ? healthPct.toFixed(1) : '—'}
-                  {!homeLoading && healthPct != null && <span class="tm-bento-unit">%</span>}
+                  {homeLoading ? (
+                    '…'
+                  ) : hasSummary && healthPct != null ? (
+                    <>
+                      {healthPct.toFixed(1)}
+                      <span class="tm-bento-unit">%</span>
+                    </>
+                  ) : (
+                    '—'
+                  )}
                 </div>
                 <div class="tm-bento-sub is-tabular">
                   {homeLoading
                     ? t(lang, 'common.loading')
-                    : t(lang, 'home.kpi_battery_sub', {
+                    : homeErr
+                    ? t(lang, 'common.load_failed')
+                    : hasSummary
+                    ? t(lang, 'home.kpi_battery_sub', {
                         kwh: usableNow != null ? usableNow.toFixed(1) : '—',
-                      })}
+                      })
+                    : '—'}
                 </div>
               </div>
             </div>
@@ -655,18 +755,21 @@ export function HomeView({
               <div class="tm-bento-panel">
                 <div class="tm-bento-panel-head">
                   <span class="tm-bento-panel-title">
-                    {t(lang, 'home.recent_drives')} ({recentDrives.length})
+                    {t(lang, 'home.recent_drives')}
+                    {hasSummary ? ` (${recentDrives.length})` : ''}
                   </span>
                   <button
                     type="button"
                     class="tm-bento-link"
-                    onClick={() => onOpenDashboard('Y8upc6ZRk', primaryCarId)}
+                    onClick={() => onOpenDashboard('Y8upc6ZRk', summaryCarId)}
                   >
                     {t(lang, 'home.view_all')}
                   </button>
                 </div>
                 {homeLoading ? (
                   <p class="is-size-7 has-text-grey py-3">{t(lang, 'common.loading')}</p>
+                ) : homeErr ? (
+                  <p class="is-size-7 has-text-danger py-3">{t(lang, 'common.load_failed')}</p>
                 ) : recentDrives.length === 0 ? (
                   <p class="is-size-7 has-text-grey py-3">{t(lang, 'home.no_recent')}</p>
                 ) : (
@@ -681,7 +784,7 @@ export function HomeView({
                           type="button"
                           class="tm-activity-row"
                           onClick={() =>
-                            onOpenDashboard('zm7wN6Zgz', primaryCarId, {
+                            onOpenDashboard('zm7wN6Zgz', summaryCarId, {
                               vars: { drive_id: String(d.drive_id) },
                             })
                           }
@@ -714,18 +817,21 @@ export function HomeView({
               <div class="tm-bento-panel">
                 <div class="tm-bento-panel-head">
                   <span class="tm-bento-panel-title">
-                    {t(lang, 'home.recent_charges')} ({recentCharges.length})
+                    {t(lang, 'home.recent_charges')}
+                    {hasSummary ? ` (${recentCharges.length})` : ''}
                   </span>
                   <button
                     type="button"
                     class="tm-bento-link"
-                    onClick={() => onOpenDashboard('TSmNYvRRk', primaryCarId)}
+                    onClick={() => onOpenDashboard('TSmNYvRRk', summaryCarId)}
                   >
                     {t(lang, 'home.view_all')}
                   </button>
                 </div>
                 {homeLoading ? (
                   <p class="is-size-7 has-text-grey py-3">{t(lang, 'common.loading')}</p>
+                ) : homeErr ? (
+                  <p class="is-size-7 has-text-danger py-3">{t(lang, 'common.load_failed')}</p>
                 ) : recentCharges.length === 0 ? (
                   <p class="is-size-7 has-text-grey py-3">{t(lang, 'home.no_recent')}</p>
                 ) : (
@@ -739,7 +845,7 @@ export function HomeView({
                           type="button"
                           class="tm-activity-row"
                           onClick={() =>
-                            onOpenDashboard('BHhxFeZRz', primaryCarId, {
+                            onOpenDashboard('BHhxFeZRz', summaryCarId, {
                               vars: { charging_process_id: String(c.id) },
                             })
                           }

@@ -17,6 +17,7 @@ import {
   LegendComponent,
   VisualMapComponent,
   MarkLineComponent,
+  AxisPointerComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 import { useThemeColors } from '../lib/themeStore';
@@ -36,6 +37,7 @@ echarts.use([
   LegendComponent,
   VisualMapComponent,
   MarkLineComponent,
+  AxisPointerComponent,
   CanvasRenderer,
 ]);
 
@@ -79,18 +81,41 @@ function withThemeTooltip(
 export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const lastSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const resizeRafRef = useRef<number | null>(null);
   const hoverRef = useRef(onHoverTimeMs);
   hoverRef.current = onHoverTimeMs;
   const { isDark, surface, border, text } = useThemeColors();
+
+  const scheduleResize = () => {
+    if (resizeRafRef.current != null) return;
+    resizeRafRef.current = requestAnimationFrame(() => {
+      resizeRafRef.current = null;
+      const el = hostRef.current;
+      const ch = chartRef.current;
+      if (!el || !ch) return;
+      const w = Math.round(el.clientWidth);
+      const h = Math.round(el.clientHeight);
+      if (w <= 0 || h <= 0) {
+        lastSizeRef.current = { w: 0, h: 0 };
+        return;
+      }
+      if (w !== lastSizeRef.current.w || h !== lastSizeRef.current.h) {
+        lastSizeRef.current = { w, h };
+        ch.resize({ width: w, height: h });
+      }
+    });
+  };
 
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;
     const chart = echarts.init(el, undefined, { renderer: 'canvas' });
     chartRef.current = chart;
-    const raf = requestAnimationFrame(() => {
-      if (chartRef.current === chart) chart.resize();
-    });
+    lastSizeRef.current = {
+      w: Math.round(el.clientWidth),
+      h: Math.round(el.clientHeight),
+    };
 
     chart.on('updateAxisPointer', (ev: any) => {
       if (!hoverRef.current) return;
@@ -104,15 +129,19 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
     });
 
     const ro = new ResizeObserver(() => {
-      chartRef.current?.resize();
+      scheduleResize();
     });
     ro.observe(el);
 
     return () => {
-      cancelAnimationFrame(raf);
+      if (resizeRafRef.current != null) {
+        cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
       ro.disconnect();
       chartRef.current?.dispose();
       chartRef.current = null;
+      lastSizeRef.current = { w: 0, h: 0 };
     };
   }, []);
 
@@ -132,6 +161,10 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
         chart.dispose();
         const rebuilt = echarts.init(el, undefined, { renderer: 'canvas' });
         chartRef.current = rebuilt;
+        lastSizeRef.current = {
+          w: Math.round(el.clientWidth),
+          h: Math.round(el.clientHeight),
+        };
         rebuilt.on('updateAxisPointer', (ev: any) => {
           if (!hoverRef.current) return;
           const val = ev?.axesInfo?.[0]?.value;
@@ -151,7 +184,7 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
 
   useEffect(() => {
     if (chartRef.current) {
-      chartRef.current.resize();
+      scheduleResize();
     }
   }, [height]);
 

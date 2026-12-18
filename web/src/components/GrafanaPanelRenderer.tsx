@@ -66,6 +66,9 @@ export function GrafanaPanelRenderer({
   onOpenDashboard,
   onOpenGeofenceLink,
   onHoverTimeMs,
+  querying,
+  queryErr,
+  onRetry,
 }: GrafanaPanelProps) {
   const [infoOpen, setInfoOpen] = useState(false);
   const theme = useThemeColors();
@@ -78,9 +81,37 @@ export function GrafanaPanelRenderer({
     return () => document.removeEventListener('click', close);
   }, [infoOpen]);
 
-  const { table, dynamicConfig, dataFrames } = useMemo(() => {
-    const frames = resolvePanelFrames(result, allPanelResults);
-    return applyGrafanaTransformations(frames, panel.transformations, vars);
+  const {
+    table,
+    dynamicConfig,
+    dataFrames,
+    combinedError,
+    partialError,
+    partialRefs,
+  } = useMemo(() => {
+    const rawFrames = resolvePanelFrames(result, allPanelResults);
+    const sharedErr =
+      result?.shared_from_panel_id != null
+        ? allPanelResults?.[String(result.shared_from_panel_id)]?.error
+        : null;
+    const failedFrames = rawFrames.filter((f) => Boolean(f.error));
+    const okFrames = rawFrames.filter((f) => !f.error);
+    const parts: string[] = [];
+    if (result?.error) parts.push(result.error);
+    else if (sharedErr) parts.push(sharedErr);
+    for (const f of failedFrames) {
+      if (f.error) parts.push(`${f.ref_id}: ${f.error}`);
+    }
+    const uniqueParts = Array.from(new Set(parts));
+    const errText = uniqueParts.length > 0 ? uniqueParts.join('; ') : null;
+    const refs = failedFrames.map((f) => f.ref_id).filter(Boolean);
+    const transformed = applyGrafanaTransformations(okFrames, panel.transformations, vars);
+    return {
+      ...transformed,
+      combinedError: errText,
+      partialError: errText,
+      partialRefs: refs,
+    };
   }, [result, allPanelResults, panel.transformations, vars]);
 
   const colConfigs = useMemo(
@@ -183,10 +214,7 @@ export function GrafanaPanelRenderer({
     );
   }
 
-  if (result?.error && (!dataFrames || dataFrames.every((f) => f.row_count === 0))) {
-    const msg = result.error.includes('pg_stat_statements')
-      ? t(lang, 'dash.pg_stat_missing')
-      : result.error;
+  if (!result && querying) {
     return (
       <div class={panelCls} style={gridStyle}>
         <PanelHeader
@@ -198,7 +226,51 @@ export function GrafanaPanelRenderer({
           alignLeft={popoverAlignLeft}
           onToggleInfo={toggleInfo}
         />
-        <div class="is-size-7 has-text-grey has-text-centered p-3">{msg}</div>
+        <div class="is-size-7 has-text-grey has-text-centered py-5">{t(lang, 'common.loading')}</div>
+      </div>
+    );
+  }
+
+  if (!result && queryErr) {
+    return (
+      <div class={panelCls} style={gridStyle}>
+        <PanelHeader
+          title={title}
+          description={panel.description}
+          timeFrom={panel.time_from}
+          lang={lang}
+          infoOpen={infoOpen}
+          alignLeft={popoverAlignLeft}
+          onToggleInfo={toggleInfo}
+        />
+        <div class="is-size-7 has-text-danger has-text-centered py-4">
+          <div>{t(lang, 'common.query_failed')}</div>
+          {onRetry && (
+            <button type="button" class="button is-small is-light mt-2" onClick={onRetry}>
+              {t(lang, 'common.retry')}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (combinedError && dataFrames.every((f) => f.row_count === 0)) {
+    const msg = combinedError.includes('pg_stat_statements')
+      ? t(lang, 'dash.pg_stat_missing')
+      : combinedError;
+    return (
+      <div class={panelCls} style={gridStyle}>
+        <PanelHeader
+          title={title}
+          description={panel.description}
+          timeFrom={panel.time_from}
+          lang={lang}
+          infoOpen={infoOpen}
+          alignLeft={popoverAlignLeft}
+          onToggleInfo={toggleInfo}
+        />
+        <div class="is-size-7 has-text-danger has-text-centered p-3">{msg}</div>
       </div>
     );
   }
@@ -227,6 +299,9 @@ export function GrafanaPanelRenderer({
     infoOpen,
     popoverAlignLeft,
     onToggleInfo: toggleInfo,
+    partialError,
+    partialRefs,
+    querying,
   };
 
   if (panel.panel_type === 'stat') return <StatPanel ctx={ctx} />;
@@ -261,7 +336,14 @@ export function GrafanaPanelRenderer({
     }
     return (
       <div class="gf-mob-full" style={gridStyle}>
-        <StateTimelinePanel title={title} spans={spans} lang={lang} height={approxH} />
+        <StateTimelinePanel
+          title={title}
+          spans={spans}
+          lang={lang}
+          height={approxH}
+          warning={partialError}
+          warningRefs={partialRefs}
+        />
       </div>
     );
   }
@@ -316,10 +398,13 @@ export function GrafanaPanelRenderer({
           infoOpen={infoOpen}
           alignLeft={popoverAlignLeft}
           onToggleInfo={toggleInfo}
+          warning={partialError}
+          warningRefs={partialRefs}
         />
         <div class="gf-pie-wrap">
           <LazyEChart
             height={pieChartH}
+            lang={lang}
             option={{
               color: chartPalette,
               tooltip: {
@@ -451,9 +536,12 @@ export function GrafanaPanelRenderer({
           infoOpen={infoOpen}
           alignLeft={popoverAlignLeft}
           onToggleInfo={toggleInfo}
+          warning={partialError}
+          warningRefs={partialRefs}
         />
         <LazyEChart
           height={chartHeight}
+          lang={lang}
           option={{
             tooltip: {
               position: 'top',
@@ -543,9 +631,12 @@ export function GrafanaPanelRenderer({
           infoOpen={infoOpen}
           alignLeft={popoverAlignLeft}
           onToggleInfo={toggleInfo}
+          warning={partialError}
+          warningRefs={partialRefs}
         />
         <LazyEChart
           height={chartHeight}
+          lang={lang}
           option={{
             tooltip: {
               trigger: 'axis',

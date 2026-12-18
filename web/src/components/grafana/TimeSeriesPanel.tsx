@@ -1,19 +1,52 @@
-import { useMemo } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   formatGrafanaValue,
   mapGrafanaColorName,
   ResolvedFieldConfig,
   resolveFieldConfig,
 } from '../../lib/grafanaTransforms';
+import {
+  MAX_FRONTEND_SERIES_ROWS,
+  selectSeriesIndices,
+  shortenLegendLabel,
+} from '../../lib/downsample';
 import { t, translateGrafanaLabel } from '../../lib/i18n';
 import { LazyEChart } from '../LazyEChart';
 import { escHtml, GrafanaPanelBaseContext, PanelHeader, resolveColLabel, trimTrailingComma } from './utils';
 
 interface SeriesCandidate {
   name: string;
+  rawName: string;
+  fullName: string;
   fc: ResolvedFieldConfig;
   points: any[];
   isTimeX: boolean;
+}
+
+let measureCtx: CanvasRenderingContext2D | null | undefined;
+function measureTextPx(text: string, fontSize: number): number {
+  if (typeof document !== 'undefined' && measureCtx === undefined) {
+    try {
+      measureCtx = document.createElement('canvas').getContext('2d');
+    } catch {
+      measureCtx = null;
+    }
+  }
+  if (measureCtx) {
+    measureCtx.font = `${fontSize}px system-ui, -apple-system, sans-serif`;
+    return measureCtx.measureText(text).width;
+  }
+  let w = 0;
+  for (let i = 0; i < text.length; i++) {
+    w += text.charCodeAt(i) > 255 ? fontSize : fontSize * 0.62;
+  }
+  return w;
+}
+
+function toFiniteOrNull(v: unknown): number | null {
+  if (v == null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
 }
 
 function seriesHasNegative(pts: any[]): boolean {
@@ -53,7 +86,28 @@ export function TimeSeriesPanel({
     onToggleInfo,
   } = ctx;
 
-  const { option, hasTimeX } = useMemo(() => {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [containerW, setContainerW] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1024
+  );
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const syncWidth = () => {
+      const w = Math.round(el.clientWidth);
+      if (w > 0) {
+        setContainerW((prev) => (Math.abs(w - prev) >= 8 ? w : prev));
+      }
+    };
+    syncWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const { option, hasTimeX, effectiveChartHeight } = useMemo(() => {
     const trIds = new Set((panel.transformations || []).map((tr: any) => tr?.id));
     const useMergedTable =
       dataFrames.length <= 1 ||
@@ -66,6 +120,11 @@ export function TimeSeriesPanel({
     const chartType =
       panel.panel_type === 'barchart' || panel.panel_type === 'histogram' ? 'bar' : 'line';
 
+    const pixelCap = Math.max(
+      800,
+      Math.min(MAX_FRONTEND_SERIES_ROWS, Math.round(Math.max(300, containerW - 48) * 2))
+    );
+
     const candidates: SeriesCandidate[] = [];
     let anyTimeX = false;
     let catLabels: string[] = [];
@@ -77,19 +136,32 @@ export function TimeSeriesPanel({
       const catIdx = timeIdx >= 0 ? timeIdx : xFieldIdx >= 0 ? xFieldIdx : 0;
       const isTimeX = timeIdx >= 0;
       anyTimeX = isTimeX;
-      const stride = table.rows.length > 2500 ? Math.ceil(table.rows.length / 2500) : 1;
-      const sampledRows = stride > 1 ? table.rows.filter((_, idx) => idx % stride === 0) : table.rows;
+      const valCols = table.columns
+        .map((c, idx) => ({ ...c, idx, fc: colConfigs[idx] }))
+        .filter((c) => c.idx !== catIdx && c.kind === 'number' && !c.fc.hidden);
+      const sampledIndices =
+        isTimeX && table.rows.length > MAX_FRONTEND_SERIES_ROWS
+          ? selectSeriesIndices(
+              table.rows.length,
+              (ci, ri) => toFiniteOrNull(table.rows[ri][valCols[ci].idx]),
+              valCols.length,
+              pixelCap
+            )
+          : null;
+      const sampledRows = sampledIndices
+        ? sampledIndices.map((ri) => table.rows[ri])
+        : table.rows;
       if (!isTimeX) {
         catLabels = sampledRows.map((r) =>
           trimTrailingComma(translateGrafanaLabel(lang, String(r[catIdx] ?? '')))
         );
       }
-      const valCols = table.columns
-        .map((c, idx) => ({ ...c, idx, fc: colConfigs[idx] }))
-        .filter((c) => c.idx !== catIdx && c.kind === 'number' && !c.fc.hidden);
       for (const vc of valCols) {
+        const fullName = resolveColLabel(vc.fc, vc.name, lang);
         candidates.push({
-          name: resolveColLabel(vc.fc, vc.name, lang),
+          name: fullName,
+          rawName: vc.name,
+          fullName,
           fc: vc.fc,
           isTimeX,
           points: isTimeX
@@ -113,19 +185,43 @@ export function TimeSeriesPanel({
             );
           }
         }
-        const stride = f.row_count > 2500 ? Math.ceil(f.row_count / 2500) : 1;
+        const visibleCols: { ci: number; col: (typeof f.columns)[number]; fc: ResolvedFieldConfig }[] = [];
         for (let ci = 0; ci < f.columns.length; ci++) {
           if (ci === xIdx) continue;
           const col = f.columns[ci];
           if (col.kind !== 'number') continue;
           const fc = resolveFieldConfig(panel, { ...col, refId: f.ref_id }, vars, dynamicConfig, varTexts);
           if (fc.hidden) continue;
+          visibleCols.push({ ci, col, fc });
+        }
+        if (visibleCols.length === 0) continue;
+
+        const rowIndices =
+          isTimeX && f.row_count > MAX_FRONTEND_SERIES_ROWS
+            ? selectSeriesIndices(
+                f.row_count,
+                (vi, ri) => toFiniteOrNull(f.cols[visibleCols[vi].ci]?.[ri]),
+                visibleCols.length,
+                pixelCap
+              )
+            : null;
+
+        for (const { ci, col, fc } of visibleCols) {
+          const fullName = resolveColLabel(fc, col.name, lang);
           const points: any[] = [];
-          for (let r = 0; r < f.row_count; r += stride) {
-            points.push(isTimeX ? [f.cols[xIdx]?.[r], f.cols[ci]?.[r]] : f.cols[ci]?.[r]);
+          if (rowIndices) {
+            for (const r of rowIndices) {
+              points.push(isTimeX ? [f.cols[xIdx]?.[r], f.cols[ci]?.[r]] : f.cols[ci]?.[r]);
+            }
+          } else {
+            for (let r = 0; r < f.row_count; r++) {
+              points.push(isTimeX ? [f.cols[xIdx]?.[r], f.cols[ci]?.[r]] : f.cols[ci]?.[r]);
+            }
           }
           candidates.push({
-            name: resolveColLabel(fc, col.name, lang),
+            name: fullName,
+            rawName: col.name,
+            fullName,
             fc,
             isTimeX,
             points,
@@ -141,7 +237,7 @@ export function TimeSeriesPanel({
       })
     );
     if (candidates.length === 0 || !hasNonNullPoint) {
-      return { option: null, hasTimeX: false };
+      return { option: null, hasTimeX: false, effectiveChartHeight: chartHeight };
     }
 
     const explicitLeft = candidates.some(
@@ -172,12 +268,18 @@ export function TimeSeriesPanel({
     ) => {
       const sampleFc = sampleCand?.fc;
       const unsignedNonNeg = sampleCand ? !seriesHasNegative(sampleCand.points) : false;
+      const rawAxisTitle = show && sampleFc?.axisLabel ? translateGrafanaLabel(lang, sampleFc.axisLabel) : undefined;
+      const normTitle = (s: string) => s.trim().toLowerCase();
+      const axisName =
+        rawAxisTitle && title && normTitle(rawAxisTitle) === normTitle(title)
+          ? undefined
+          : rawAxisTitle;
       const axisObj: any = {
         type: 'value',
         show,
         position,
         scale: true,
-        name: show && sampleFc?.axisLabel ? translateGrafanaLabel(lang, sampleFc.axisLabel) : undefined,
+        name: axisName,
         nameGap: 8,
         nameTextStyle: { color: theme.muted, fontSize: 10 },
         axisLine: { show: false },
@@ -243,11 +345,18 @@ export function TimeSeriesPanel({
     }
     const hiddenAxisIdx = new Map<string, number>();
 
+    const hideAlignedThresholdLabel = (val: unknown) =>
+      yAxes[0].show !== false &&
+      leftCand?.fc.unit === 'percent' &&
+      Number.isFinite(Number(val)) &&
+      Number(val) % 10 === 0;
+
     const markLineData = (dynamicConfig.thresholds?.steps || [])
       .filter((s) => s.value != null)
       .map((s) => ({
         yAxis: s.value,
         lineStyle: { color: mapGrafanaColorName(s.color) || '#d97706', type: 'dashed', width: 1 },
+        label: { show: !hideAlignedThresholdLabel(s.value) },
       }));
 
     const unifyManySeries = candidates.length >= 4;
@@ -273,31 +382,53 @@ export function TimeSeriesPanel({
         yAxisIndex = 1;
       }
 
-      const isEnvelope = /percentile|分位/i.test(cand.name);
-      const isMedian = /median|中位/i.test(cand.name);
-      const isPower = /^power$|功率/i.test(cand.name);
-      const isAvg = /average|均线|平均/i.test(cand.name);
-      const isHeater = /heater|加热/i.test(cand.name);
-      const isSecondary = /est\.|预估|usable|可用|heater|加热|setpoint|设定|fan|风扇|range\s*\(|续航/i.test(
-        cand.name
-      );
+      const isBatteryPrimary = /^battery[_\s-]?level$/i.test(cand.rawName);
+      const isUsableBattery = /^usable[_\s-]?battery[_\s-]?level$/i.test(cand.rawName);
+      const isEnvelope = /percentile/i.test(cand.rawName) || /percentile|分位/i.test(cand.fullName);
+      const isMedian = /median/i.test(cand.rawName) || /median|中位/i.test(cand.fullName);
+      const isPower = /^power$/i.test(cand.rawName) || /^power$|功率/i.test(cand.fullName);
+      const isAvg =
+        /\b(average|avg|mean)\b/i.test(cand.rawName) || /average|均线|平均/i.test(cand.fullName);
+      const isHeater = /heater/i.test(cand.rawName) || /heater|加热/i.test(cand.fullName);
+      const isSecondary =
+        isUsableBattery ||
+        /\b(est|usable|heater|setpoint|fan)\b/i.test(cand.rawName) ||
+        /est\.|预估|usable|可用|heater|加热|setpoint|设定|fan|风扇|range\s*\(|续航/i.test(
+          cand.fullName
+        );
 
       let lineColor: string;
       if (unifyManySeries) {
-        if (isEnvelope) lineColor = theme.isDark ? 'rgba(148,163,184,0.72)' : 'rgba(100,116,139,0.72)';
-        else if (isMedian) lineColor = theme.isDark ? '#f87171' : '#e11d48';
-        else if (isPower) lineColor = chartPalette[1];
-        else if (isAvg) lineColor = chartPalette[3];
-        else if (isHeater) lineColor = chartPalette[4];
-        else if (si === 0) lineColor = chartPalette[0];
-        else lineColor = chartPalette[Math.min(chartPalette.length - 1, si % chartPalette.length)];
+        if (isEnvelope) {
+          lineColor = theme.isDark ? 'rgba(148,163,184,0.68)' : 'rgba(100,116,139,0.68)';
+        } else if (isBatteryPrimary) {
+          lineColor = chartPalette[0];
+        } else if (isUsableBattery) {
+          lineColor = chartPalette[1];
+        } else if (isMedian) {
+          lineColor = chartPalette[4] || '#d97706';
+        } else if (isPower) {
+          lineColor = chartPalette[1];
+        } else if (isAvg) {
+          lineColor = chartPalette[3];
+        } else if (isHeater) {
+          lineColor = chartPalette[4];
+        } else if (si === 0) {
+          lineColor = chartPalette[0];
+        } else {
+          lineColor = chartPalette[Math.min(chartPalette.length - 1, si % chartPalette.length)];
+        }
       } else {
         lineColor = cand.fc.color || chartPalette[si % chartPalette.length];
       }
 
       const sType = cand.fc.drawStyle === 'bars' ? 'bar' : chartType;
       const dashType =
-        isEnvelope || (unifyManySeries && /est\.|预估|usable|可用/i.test(cand.name))
+        isEnvelope ||
+        (unifyManySeries &&
+          (isUsableBattery ||
+            /\b(est|usable)\b/i.test(cand.rawName) ||
+            /est\.|预估|usable|可用/i.test(cand.fullName)))
           ? 'dashed'
           : cand.fc.lineStyle === 'dash' || cand.fc.lineStyle === 'dashed'
           ? 'dashed'
@@ -308,18 +439,35 @@ export function TimeSeriesPanel({
       const areaOpacity =
         candidates.length >= 3 ? 0 : rawFill > 0 ? Math.min(0.18, rawFill / 100) : 0;
       const lineWidth = isEnvelope
-        ? 1.15
+        ? 1.1
+        : isBatteryPrimary && unifyManySeries
+        ? 1.9
+        : isMedian && unifyManySeries
+        ? 1.35
+        : isAvg && unifyManySeries
+        ? 1.25
         : unifyManySeries && isSecondary
         ? 1.25
         : cand.fc.lineWidth != null
         ? Math.max(1.5, Math.min(2.2, cand.fc.lineWidth))
         : 1.6;
-      const lineOpacity = isEnvelope ? 0.65 : unifyManySeries && isSecondary ? 0.65 : 0.95;
+      const lineOpacity = isEnvelope
+        ? 0.65
+        : isBatteryPrimary && unifyManySeries
+        ? 0.98
+        : isMedian && unifyManySeries
+        ? 0.78
+        : isAvg && unifyManySeries
+        ? 0.72
+        : unifyManySeries && isSecondary
+        ? 0.65
+        : 0.95;
 
       return {
         name: cand.name,
         type: sType,
         yAxisIndex,
+        z: isBatteryPrimary ? 5 : isEnvelope ? 1 : 2,
         connectNulls: cand.fc.spanNulls !== false,
         showSymbol: cand.fc.showPoints === 'always',
         symbolSize: cand.fc.showPoints === 'always' ? 4 : 3,
@@ -382,14 +530,47 @@ export function TimeSeriesPanel({
       if (yAxes[0].axisLabel) yAxes[0].axisLabel.show = false;
     }
 
-    const isNarrowViewport = typeof window !== 'undefined' && window.innerWidth < 640;
-    const itemsPerLegendRow = isNarrowViewport ? 4 : panelW <= 12 ? 6 : 8;
-    const legendRows =
-      candidates.length > 1 ? Math.max(1, Math.ceil(candidates.length / itemsPerLegendRow)) : 0;
-    const bottomSpace = candidates.length > 1 ? 14 + legendRows * 20 : 18;
+    const shortPairs = candidates.map((c) => ({
+      full: c.fullName,
+      short: shortenLegendLabel(c.rawName, c.fullName, lang),
+    }));
+    const shortCounts = new Map<string, number>();
+    for (const p of shortPairs) {
+      shortCounts.set(p.short, (shortCounts.get(p.short) || 0) + 1);
+    }
+    const legendLabelByName = new Map<string, string>();
+    for (const p of shortPairs) {
+      legendLabelByName.set(p.full, (shortCounts.get(p.short) || 0) > 1 ? p.full : p.short);
+    }
+
+    const isNarrowViewport = containerW < 640;
+    const legendFontSize = isNarrowViewport ? 10 : 11;
+    const itemGap = isNarrowViewport ? 10 : 14;
+    const availLegendW = Math.max(180, containerW - 32);
+
+    let legendRows = 0;
+    if (candidates.length > 1) {
+      legendRows = 1;
+      let curRowW = 0;
+      for (const c of candidates) {
+        const lbl = legendLabelByName.get(c.fullName) ?? c.fullName;
+        const itemW = 10 + 5 + Math.ceil(measureTextPx(lbl, legendFontSize)) + 4;
+        if (curRowW > 0 && curRowW + itemGap + itemW > availLegendW) {
+          legendRows += 1;
+          curRowW = itemW;
+        } else {
+          curRowW = curRowW === 0 ? itemW : curRowW + itemGap + itemW;
+        }
+      }
+    }
+
+    const rowH = legendFontSize + 10;
+    const bottomSpace = candidates.length > 1 ? 14 + legendRows * rowH : 10;
+    const effectiveH = chartHeight + (legendRows > 1 ? (legendRows - 1) * rowH : 0);
 
     return {
       hasTimeX: anyTimeX,
+      effectiveChartHeight: effectiveH,
       option: {
         tooltip: {
           trigger: 'axis',
@@ -404,7 +585,8 @@ export function TimeSeriesPanel({
               const txt = cand
                 ? formatGrafanaValue(rawY, cand.fc.unit, cand.fc.decimals, settings, cand.fc.mappings, lang)
                 : String(rawY ?? '—');
-              return `<div style="display:flex;justify-content:space-between;gap:12px"><span>${it.marker}${escHtml(it.seriesName)}</span><strong>${escHtml(txt)}</strong></div>`;
+              const tipName = cand?.fullName ?? it.seriesName;
+              return `<div style="display:flex;justify-content:space-between;gap:12px"><span>${it.marker}${escHtml(tipName)}</span><strong>${escHtml(txt)}</strong></div>`;
             });
             return `<div style="font-weight:600;margin-bottom:4px">${head}</div>${lines.join('')}`;
           },
@@ -412,12 +594,15 @@ export function TimeSeriesPanel({
         legend: {
           show: candidates.length > 1,
           type: 'plain',
+          left: 'center',
           bottom: 0,
+          width: availLegendW,
           icon: 'roundRect',
           itemWidth: 10,
           itemHeight: 3,
-          itemGap: isNarrowViewport ? 8 : 12,
-          textStyle: { color: theme.muted, fontSize: isNarrowViewport ? 10 : 11 },
+          itemGap,
+          formatter: (name: string) => legendLabelByName.get(name) ?? name,
+          textStyle: { color: theme.muted, fontSize: legendFontSize },
         },
         grid: {
           left: 6,
@@ -447,6 +632,7 @@ export function TimeSeriesPanel({
     };
   }, [
     panel,
+    title,
     table,
     colConfigs,
     dynamicConfig,
@@ -458,10 +644,12 @@ export function TimeSeriesPanel({
     theme,
     chartPalette,
     panelW,
+    containerW,
+    chartHeight,
   ]);
 
   return (
-    <div class={panelCls} style={gridStyle}>
+    <div ref={wrapRef} class={panelCls} style={gridStyle}>
       <PanelHeader
         title={title}
         description={panel.description}
@@ -470,10 +658,13 @@ export function TimeSeriesPanel({
         infoOpen={infoOpen}
         alignLeft={popoverAlignLeft}
         onToggleInfo={onToggleInfo}
+        warning={ctx.partialError}
+        warningRefs={ctx.partialRefs}
       />
       {option ? (
         <LazyEChart
-          height={chartHeight}
+          height={effectiveChartHeight}
+          lang={lang}
           onHoverTimeMs={hasTimeX ? onHoverTimeMs : undefined}
           option={option}
         />

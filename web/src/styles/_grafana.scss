@@ -114,6 +114,23 @@
   background: var(--tm-surface-2, rgba(140, 152, 175, 0.14));
 }
 
+.gf-panel-warn-badge {
+  display: inline-block;
+  flex-shrink: 0;
+  padding: 0.05rem 0.4rem;
+  border-radius: 4px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  white-space: nowrap;
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.16);
+}
+
+html:not([data-theme="light"]) .gf-panel-warn-badge {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.18);
+}
+
 .gf-bargauge-track {
   width: 100%;
   height: 7px;
