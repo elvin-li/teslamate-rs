@@ -5,10 +5,11 @@ import {
   apiUrl,
   ColumnarChargeTelemetry,
   ColumnarDriveTelemetry,
+  DEFAULT_FEATURE_PREFS,
   DriveSpeedBandsResponse,
+  FeaturePrefs,
   fetchDriveSpeedBands,
   fetchFootprint,
-  fetchFrequentPlaces,
   fetchMonthlyReport,
   fmtLen,
   fmtPress,
@@ -18,10 +19,15 @@ import {
   GlobalSettings,
   isAbortError,
   MonthlyReport,
+  placesApi,
+  weatherApi,
+  WeatherPoint,
 } from '../../lib/api';
 import { findNearestTimestampIndex } from '../../lib/downsample';
 import { useThemeColors } from '../../lib/themeStore';
 import { OsmMap, StatPanel } from '../../components/GrafanaWidgets';
+import { ShareCardModal } from '../../components/ShareCardModal';
+import { ShareCardData } from '../../lib/shareCard';
 import { TpmsChassisWidget } from '../../components/TeslaIcons';
 import { Lang, t } from '../../lib/i18n';
 
@@ -35,11 +41,15 @@ const toTemp = (c: number | null | undefined, u: 'C' | 'F') =>
 export function DriveDetailPanel({
   driveId,
   settings,
+  prefs = DEFAULT_FEATURE_PREFS,
+  carName = '',
   lang = 'en',
   onClose,
 }: {
   driveId: number;
   settings: GlobalSettings;
+  prefs?: FeaturePrefs;
+  carName?: string;
   lang?: Lang;
   onClose?: () => void;
 }) {
@@ -49,6 +59,8 @@ export function DriveDetailPanel({
   const [bandsErr, setBandsErr] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const [cursorTsMs, setCursorTsMs] = useState<number | null>(null);
+  const [weather, setWeather] = useState<WeatherPoint | null>(null);
+  const [shareOpen, setShareOpen] = useState(false);
   const hoverRafRef = useRef<number | null>(null);
   const pendingTsRef = useRef<number | null>(null);
   const c = useThemeColors();
@@ -80,10 +92,26 @@ export function DriveDetailPanel({
         if (ac.signal.aborted || isAbortError(e)) return;
         setBandsErr(e?.message || String(e));
       });
+    setWeather(null);
     return () => {
       ac.abort();
     };
   }, [driveId, retryNonce]);
+
+  useEffect(() => {
+    if (!detail || !prefs.weather_enabled || !detail.ts.length || !detail.lat.length) return;
+    const la = detail.lat.find((x) => Number.isFinite(x));
+    const lo = detail.lon.find((x) => Number.isFinite(x));
+    if (la == null || lo == null) return;
+    const ac = new AbortController();
+    weatherApi
+      .lookup(la, lo, detail.ts[0], ac.signal)
+      .then((w) => {
+        if (!ac.signal.aborted) setWeather(w);
+      })
+      .catch(() => {});
+    return () => ac.abort();
+  }, [detail, prefs.weather_enabled]);
 
   useEffect(() => {
     return () => {
@@ -335,7 +363,18 @@ export function DriveDetailPanel({
               : ''}
           </p>
         </div>
-        <div class="is-flex is-align-items-center" style={{ gap: '0.4rem' }}>
+        <div class="is-flex is-align-items-center is-flex-wrap-wrap" style={{ gap: '0.4rem' }}>
+          {weather?.temp_c != null && (
+            <span class="tm-weather-pill is-tabular">
+              {fmtTemp(weather.temp_c, uTemp)} · {weather.condition}
+              {weather.wind_kmh != null ? ` · ${Math.round(weather.wind_kmh)} km/h` : ''}
+            </span>
+          )}
+          {prefs.share_cards_enabled && (
+            <button type="button" class="button is-small is-light" onClick={() => setShareOpen(true)}>
+              {t(lang, 'share.btn')}
+            </button>
+          )}
           <a
             class="button is-small"
             href={apiUrl(`/api/drives/${detail.drive_id}/gpx`)}
@@ -465,6 +504,34 @@ export function DriveDetailPanel({
           {lang === 'zh' ? '累计爬升 / 下降' : 'Elevation'}: ↑{detail.ascent ?? 0}m ↓{detail.descent ?? 0}m
         </div>
       </div>
+
+      {shareOpen && (
+        <ShareCardModal
+          data={{
+            eyebrow: lang === 'zh' ? `行程战报 #${detail.drive_id}` : `Drive #${detail.drive_id}`,
+            title: carName || `Car #${detail.drive_id}`,
+            subtitle:
+              detail.start_km != null && detail.end_km != null
+                ? `${fmtLen(detail.start_km, uLen, 0)} → ${fmtLen(detail.end_km, uLen, 0)}`
+                : undefined,
+            badge: weather?.temp_c != null ? fmtTemp(weather.temp_c, uTemp) : undefined,
+            routeSegments: polyData.poly.length >= 2 ? [polyData.poly] : undefined,
+            stats: [
+              { label: t(lang, 'report.distance'), value: fmtLen(detail.distance_km, uLen, 1), accent: true },
+              { label: lang === 'zh' ? '时长' : 'Duration', value: detail.duration_min != null ? `${detail.duration_min} min` : '—' },
+              { label: lang === 'zh' ? '耗电量' : 'Consumed', value: detail.energy_consumed_kwh != null ? `${detail.energy_consumed_kwh.toFixed(2)} kWh` : '—' },
+              { label: lang === 'zh' ? '均速' : 'Avg Speed', value: detail.avg_speed_kmh != null ? `${fmtLen(detail.avg_speed_kmh, uLen, 0)}/h` : '—' },
+              { label: lang === 'zh' ? '极速' : 'Max Speed', value: detail.speed_max != null ? `${fmtLen(detail.speed_max, uLen, 0)}/h` : '—' },
+              { label: lang === 'zh' ? '回收电量' : 'Regen', value: detail.energy_recovered_kwh != null ? `${detail.energy_recovered_kwh.toFixed(2)} kWh` : '—' },
+            ],
+            footerLeft: 'TeslaMate-RS',
+            footerRight: detail.ts[0] ? new Date(detail.ts[0]).toISOString().slice(0, 10) : '',
+          }}
+          filename={`drive-${detail.drive_id}.png`}
+          lang={lang}
+          onClose={() => setShareOpen(false)}
+        />
+      )}
     </div>
   );
 }
@@ -859,7 +926,19 @@ export function ChargeDetailPanel({
   );
 }
 
-export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { carId: number; settings: GlobalSettings; lang?: Lang }) {
+export function MonthlyReportDashboardView({
+  carId,
+  carName = '',
+  settings,
+  prefs = DEFAULT_FEATURE_PREFS,
+  lang = 'en',
+}: {
+  carId: number;
+  carName?: string;
+  settings: GlobalSettings;
+  prefs?: FeaturePrefs;
+  lang?: Lang;
+}) {
   const [month, setMonth] = useState(() => {
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
@@ -868,6 +947,11 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
   const [fp, setFp] = useState<FootprintResponse | null>(null);
   const [places, setPlaces] = useState<FrequentPlace[]>([]);
   const [placesLoaded, setPlacesLoaded] = useState(false);
+  const [showHiddenPlaces, setShowHiddenPlaces] = useState(false);
+  const [editingPlace, setEditingPlace] = useState<FrequentPlace | null>(null);
+  const [placeAlias, setPlaceAlias] = useState('');
+  const [placeCat, setPlaceCat] = useState<'auto' | 'home' | 'supercharger' | 'other'>('auto');
+  const [shareOpen, setShareOpen] = useState(false);
   const [loading, setLoading] = useState({ rep: true, fp: true, places: true });
   const [errs, setErrs] = useState<{ rep: string | null; fp: string | null; places: string | null }>({
     rep: null,
@@ -926,7 +1010,8 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
         }
       });
 
-    fetchFrequentPlaces(carId, '30d', month, ac.signal)
+    placesApi
+      .list(carId, { range: '30d', month, includeHidden: showHiddenPlaces }, ac.signal)
       .then((res) => {
         if (ac.signal.aborted || reqSeqRef.current !== seq) return;
         setPlaces(res);
@@ -945,7 +1030,7 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
     return () => {
       ac.abort();
     };
-  }, [carId, month, validMonth, retryNonce]);
+  }, [carId, month, validMonth, retryNonce, showHiddenPlaces]);
 
   const dailyChartOption = useMemo(() => {
     if (!rep) return {};
@@ -987,13 +1072,20 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', maxWidth: '100%', overflowX: 'hidden' }}>
       <div class="box py-2 px-4 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-0" style={{ gap: '0.5rem' }}>
         <span class="has-text-weight-semibold">{t(lang, 'report.title')}</span>
-        <input
-          type="month"
-          class="input is-small"
-          style={{ width: '160px' }}
-          value={month}
-          onInput={(e) => setMonth((e.target as HTMLInputElement).value)}
-        />
+        <div class="is-flex is-align-items-center" style={{ gap: '0.5rem' }}>
+          <input
+            type="month"
+            class="input is-small"
+            style={{ width: '160px' }}
+            value={month}
+            onInput={(e) => setMonth((e.target as HTMLInputElement).value)}
+          />
+          {prefs.share_cards_enabled && rep && (
+            <button type="button" class="button is-small is-light" onClick={() => setShareOpen(true)}>
+              {t(lang, 'share.btn')}
+            </button>
+          )}
+        </div>
       </div>
 
       {!validMonth ? (
@@ -1094,7 +1186,19 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
             </div>
           ) : places.length > 0 ? (
             <div class="box gf-table-wrap">
-              <h3 class="title is-6 mb-2">{t(lang, 'report.freq_places')}</h3>
+              <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-2" style={{ gap: '0.5rem' }}>
+                <h3 class="title is-6 mb-0">{t(lang, 'report.freq_places')}</h3>
+                {prefs.places_custom_enabled && (
+                  <label class="checkbox is-size-7 is-flex is-align-items-center" style={{ gap: '0.35rem' }}>
+                    <input
+                      type="checkbox"
+                      checked={showHiddenPlaces}
+                      onChange={(e) => setShowHiddenPlaces((e.target as HTMLInputElement).checked)}
+                    />
+                    {t(lang, 'place.show_hidden')}
+                  </label>
+                )}
+              </div>
               <table class="table is-narrow is-striped is-fullwidth is-size-7 tm-resp-table">
                 <thead>
                   <tr>
@@ -1103,22 +1207,160 @@ export function MonthlyReportDashboardView({ carId, settings, lang = 'en' }: { c
                     <th>{lang === 'zh' ? '累计停留' : 'Total Stay'}</th>
                     <th>{lang === 'zh' ? '充电次数' : 'Charges'}</th>
                     <th>{lang === 'zh' ? '累计充入' : 'Energy'}</th>
+                    {prefs.places_custom_enabled && <th class="has-text-right">{lang === 'zh' ? '操作' : 'Actions'}</th>}
                   </tr>
                 </thead>
                 <tbody>
-                  {places.slice(0, 12).map((p, i) => (
-                    <tr key={i}>
-                      <td data-label={lang === 'zh' ? '地点' : 'Place'}>{p.name}</td>
+                  {places.slice(0, 16).map((p, i) => (
+                    <tr key={p.loc_key || i} style={{ opacity: p.hidden ? 0.55 : 1 }}>
+                      <td data-label={lang === 'zh' ? '地点' : 'Place'}>
+                        {p.pinned_home && (
+                          <span class="tag is-link is-light is-small mr-1">{t(lang, 'place.home_badge')}</span>
+                        )}
+                        {p.charge_category && p.charge_category !== 'auto' && (
+                          <span class="tag is-info is-light is-small mr-1">{p.charge_category}</span>
+                        )}
+                        {p.name}
+                      </td>
                       <td data-label={lang === 'zh' ? '到达次数' : 'Arrivals'}>{p.arrivals}</td>
                       <td data-label={lang === 'zh' ? '累计停留' : 'Total Stay'} class="is-tabular">{p.total_stay_hours.toFixed(1)} h</td>
                       <td data-label={lang === 'zh' ? '充电次数' : 'Charges'}>{p.charge_count}</td>
                       <td data-label={lang === 'zh' ? '累计充入' : 'Energy'} class="is-tabular">{p.charge_energy_kwh.toFixed(1)} kWh</td>
+                      {prefs.places_custom_enabled && p.loc_key && (
+                        <td data-label={lang === 'zh' ? '操作' : 'Actions'} class="has-text-right" style={{ whiteSpace: 'nowrap' }}>
+                          <button
+                            type="button"
+                            class="button is-small is-light mr-1"
+                            onClick={async () => {
+                              await placesApi.saveOverride({
+                                loc_key: p.loc_key!,
+                                custom_name: p.custom_name ?? null,
+                                pinned_home: !p.pinned_home,
+                                hidden: Boolean(p.hidden),
+                                charge_category: (p.charge_category as any) || 'auto',
+                              });
+                              setRetryNonce((n) => n + 1);
+                            }}
+                          >
+                            {p.pinned_home ? t(lang, 'place.unpin_home') : t(lang, 'place.pin_home')}
+                          </button>
+                          <button
+                            type="button"
+                            class="button is-small is-light mr-1"
+                            onClick={() => {
+                              setEditingPlace(p);
+                              setPlaceAlias(p.custom_name || '');
+                              setPlaceCat(((p.charge_category as any) || 'auto'));
+                            }}
+                          >
+                            {t(lang, 'common.edit')}
+                          </button>
+                          <button
+                            type="button"
+                            class="button is-small is-light"
+                            onClick={async () => {
+                              await placesApi.saveOverride({
+                                loc_key: p.loc_key!,
+                                custom_name: p.custom_name ?? null,
+                                pinned_home: Boolean(p.pinned_home),
+                                hidden: !p.hidden,
+                                charge_category: (p.charge_category as any) || 'auto',
+                              });
+                              setRetryNonce((n) => n + 1);
+                            }}
+                          >
+                            {p.hidden ? t(lang, 'place.unhide') : t(lang, 'place.hide')}
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
               </table>
+              {editingPlace?.loc_key && (
+                <div class="modal is-active">
+                  <div class="modal-background" onClick={() => setEditingPlace(null)} />
+                  <div class="modal-card" style={{ maxWidth: '420px' }}>
+                    <header class="modal-card-head py-3">
+                      <p class="modal-card-title is-size-6">{editingPlace.name}</p>
+                      <button type="button" class="delete" onClick={() => setEditingPlace(null)} />
+                    </header>
+                    <section class="modal-card-body">
+                      <div class="field">
+                        <label class="label is-small">{t(lang, 'place.alias_ph')}</label>
+                        <input
+                          type="text"
+                          class="input is-small"
+                          placeholder={t(lang, 'place.alias_ph')}
+                          value={placeAlias}
+                          onInput={(e) => setPlaceAlias((e.target as HTMLInputElement).value)}
+                        />
+                      </div>
+                      <div class="field">
+                        <label class="label is-small">{lang === 'zh' ? '充电分类覆盖' : 'Charge Category'}</label>
+                        <div class="select is-small is-fullwidth">
+                          <select value={placeCat} onChange={(e) => setPlaceCat((e.target as HTMLSelectElement).value as any)}>
+                            <option value="auto">auto</option>
+                            <option value="home">home</option>
+                            <option value="supercharger">supercharger</option>
+                            <option value="other">other</option>
+                          </select>
+                        </div>
+                      </div>
+                    </section>
+                    <footer class="modal-card-foot py-2 is-justify-content-flex-end" style={{ gap: '0.5rem' }}>
+                      <button type="button" class="button is-small" onClick={() => setEditingPlace(null)}>
+                        {t(lang, 'common.cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        class="button is-small is-link"
+                        onClick={async () => {
+                          await placesApi.saveOverride({
+                            loc_key: editingPlace.loc_key!,
+                            custom_name: placeAlias.trim() || null,
+                            pinned_home: Boolean(editingPlace.pinned_home),
+                            hidden: Boolean(editingPlace.hidden),
+                            charge_category: placeCat,
+                          });
+                          setEditingPlace(null);
+                          setRetryNonce((n) => n + 1);
+                        }}
+                      >
+                        {t(lang, 'common.save')}
+                      </button>
+                    </footer>
+                  </div>
+                </div>
+              )}
             </div>
           ) : null}
+          {shareOpen && rep && (
+            <ShareCardModal
+              data={{
+                eyebrow: lang === 'zh' ? `${month} 月度报告` : `${month} Monthly Recap`,
+                title: carName || `Car #${carId}`,
+                subtitle: `${rep.overview.drive_count} ${lang === 'zh' ? '次行程' : 'drives'} · ${rep.overview.charge_count} ${lang === 'zh' ? '次充电' : 'charges'}`,
+                badge: month,
+                routeSegments: fp?.segments,
+                bars: rep.daily.map((d) => ({
+                  label: d.date.slice(8),
+                  value: uLen === 'mi' ? d.distance_km / 1.609344 : d.distance_km,
+                })),
+                stats: [
+                  { label: t(lang, 'report.distance'), value: fmtLen(rep.overview.distance_km, uLen, 0), accent: true },
+                  { label: t(lang, 'report.energy'), value: `${(uLen === 'mi' ? rep.overview.efficiency_wh_km * 1.609344 : rep.overview.efficiency_wh_km).toFixed(0)} Wh/${uLen}` },
+                  { label: t(lang, 'report.added'), value: `${rep.overview.energy_added_kwh.toFixed(1)} kWh` },
+                  { label: t(lang, 'report.cost'), value: rep.overview.total_cost.toFixed(2) },
+                ],
+                footerLeft: 'TeslaMate-RS',
+                footerRight: month,
+              }}
+              filename={`report-${month}.png`}
+              lang={lang}
+              onClose={() => setShareOpen(false)}
+            />
+          )}
         </>
       )}
     </div>

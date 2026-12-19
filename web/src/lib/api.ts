@@ -247,6 +247,10 @@ export interface BatteryHealthReport {
   loss_pct_per_year?: number | null;
   loss_pct_per_10k_km?: number | null;
   projected_80pct_km?: number | null;
+  projected_100k_km_kwh?: number | null;
+  projected_100k_km_pct?: number | null;
+  projected_200k_km_kwh?: number | null;
+  projected_200k_km_pct?: number | null;
 }
 
 export interface TimelineSegment {
@@ -345,7 +349,13 @@ export interface DriveSpeedBandsResponse {
 }
 
 export interface FrequentPlace {
+  loc_key?: string;
+  source_keys?: string[];
   name: string;
+  custom_name?: string | null;
+  pinned_home?: boolean;
+  hidden?: boolean;
+  charge_category?: 'auto' | 'home' | 'supercharger' | 'other' | string;
   arrivals: number;
   total_stay_hours: number;
   charge_count: number;
@@ -460,6 +470,54 @@ export interface TariffRuleInput {
   days_mask?: number;
 }
 
+export interface FeaturePrefs {
+  repark_collapse_enabled: boolean;
+  repark_max_gap_min: number;
+  repark_max_distance_km: number;
+  mcp_enabled: boolean;
+  mcp_require_token: boolean;
+  web_push_enabled: boolean;
+  push_on_drive_end: boolean;
+  push_on_monthly_report: boolean;
+  push_on_parking_drain: boolean;
+  push_parking_drain_pct: number;
+  weather_enabled: boolean;
+  journeys_enabled: boolean;
+  year_review_enabled: boolean;
+  places_custom_enabled: boolean;
+  device_tokens_enabled: boolean;
+  home_day_timeline_enabled: boolean;
+  home_temp_card_enabled: boolean;
+  home_tpms_alert_enabled: boolean;
+  home_tpms_low_bar: number;
+  home_card_order: string[];
+  share_cards_enabled: boolean;
+}
+
+export const DEFAULT_FEATURE_PREFS: FeaturePrefs = {
+  repark_collapse_enabled: true,
+  repark_max_gap_min: 10,
+  repark_max_distance_km: 1.0,
+  mcp_enabled: false,
+  mcp_require_token: true,
+  web_push_enabled: false,
+  push_on_drive_end: true,
+  push_on_monthly_report: true,
+  push_on_parking_drain: false,
+  push_parking_drain_pct: 3.0,
+  weather_enabled: true,
+  journeys_enabled: true,
+  year_review_enabled: true,
+  places_custom_enabled: true,
+  device_tokens_enabled: true,
+  home_day_timeline_enabled: true,
+  home_temp_card_enabled: true,
+  home_tpms_alert_enabled: true,
+  home_tpms_low_bar: 2.6,
+  home_card_order: ['kpis', 'temp_efficiency', 'activity'],
+  share_cards_enabled: true,
+};
+
 export interface BootstrapData {
   settings: GlobalSettings;
   cars: CarInfo[];
@@ -468,6 +526,8 @@ export interface BootstrapData {
   token_status: TokenStatus;
   accounts?: TeslaAccountSummary[];
   mqtt_status?: MqttStatus;
+  feature_prefs?: FeaturePrefs;
+  auth_role?: 'admin' | 'readonly';
 }
 
 export function apiUrl(path: string): string {
@@ -598,6 +658,8 @@ export const api = {
         consumption_kwh: number | null;
         start_address: string | null;
         end_address: string | null;
+        collapsed_count?: number;
+        collapsed_drive_ids?: number[];
       }[];
       recent_charges: {
         id: number;
@@ -1491,4 +1553,264 @@ export const cloudBackupApi = {
     req<{ deleted_chunks: number; kept_chunks: number }>('/api/cloud-backup/prune', {
       method: 'POST',
     }),
+};
+
+// ---------------------------------------------------------------------------
+// Feature Preferences, Day Timeline, Temp Efficiency, Journeys, Year Review,
+// Places Overrides, Cached Weather, Device Tokens & Web Push
+// ---------------------------------------------------------------------------
+
+export const featureApi = {
+  getPrefs: () => req<FeaturePrefs>('/api/feature-prefs'),
+  patchPrefs: (patch: Partial<FeaturePrefs>) =>
+    req<FeaturePrefs>('/api/feature-prefs', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  dayTimeline: (carId: number, date?: string, tzOffset?: number, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ car_id: String(carId) });
+    if (date) qs.set('date', date);
+    if (tzOffset != null) qs.set('tz_offset', String(tzOffset));
+    return req<DayTimeline>(`/api/timeline?${qs}`, { signal });
+  },
+  efficiencyByTemp: (carId: number, range = '90d', signal?: AbortSignal) =>
+    req<EfficiencyTempBin[]>(`/api/efficiency-temp?car_id=${carId}&range=${encodeURIComponent(range)}`, { signal }),
+};
+
+export interface JourneyLeg {
+  drive_id: number;
+  start_date: string;
+  end_date: string | null;
+  duration_min: number;
+  distance: number;
+  consumption_kwh: number;
+  start_address: string | null;
+  end_address: string | null;
+}
+
+export interface JourneySummary {
+  id: number;
+  car_id: number;
+  title: string;
+  notes: string;
+  drive_count: number;
+  drive_ids: number[];
+  start_date: string | null;
+  end_date: string | null;
+  start_date_ts_ms: number | null;
+  start_address: string | null;
+  end_address: string | null;
+  start_lat: number | null;
+  start_lon: number | null;
+  distance: number;
+  duration_min: number;
+  consumption_kwh: number;
+  efficiency_wh_per_dist: number;
+  charge_count: number;
+  charge_energy_kwh: number;
+  legs: JourneyLeg[];
+}
+
+export interface JourneySuggestion {
+  suggested_title: string;
+  drive_ids: number[];
+  start_date: string;
+  end_date: string;
+  distance_km: number;
+  duration_min: number;
+  start_address: string | null;
+  end_address: string | null;
+}
+
+export interface JourneyRoute {
+  journey_id: number;
+  segments: [number, number][][];
+  stops: [number, number][];
+}
+
+export const journeysApi = {
+  list: (carId: number, signal?: AbortSignal) =>
+    req<JourneySummary[]>(`/api/journeys?car_id=${carId}`, { signal }),
+  suggestions: (carId: number, maxGapHours = 6, minTotalKm = 20, signal?: AbortSignal) =>
+    req<JourneySuggestion[]>(
+      `/api/journeys/suggestions?car_id=${carId}&max_gap_hours=${maxGapHours}&min_total_km=${minTotalKm}`,
+      { signal }
+    ),
+  create: (body: { car_id: number; title: string; notes?: string; drive_ids: number[] }) =>
+    req<{ id: number }>('/api/journeys', { method: 'POST', body: JSON.stringify(body) }),
+  update: (id: number, patch: { title?: string; notes?: string; drive_ids?: number[] }) =>
+    req<{ ok: boolean }>(`/api/journeys/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  remove: (id: number) => req<{ ok: boolean }>(`/api/journeys/${id}`, { method: 'DELETE' }),
+  route: (id: number, signal?: AbortSignal) =>
+    req<JourneyRoute>(`/api/journeys/${id}/route`, { signal }),
+};
+
+export interface YearReviewReport {
+  year: number;
+  available_years: number[];
+  overview: {
+    distance_km: number;
+    drive_count: number;
+    drive_duration_min: number;
+    energy_used_kwh: number;
+    efficiency_wh_km: number;
+    active_days: number;
+    longest_streak_days: number;
+    charge_count: number;
+    energy_added_kwh: number;
+    total_cost: number;
+    cost_per_kwh: number;
+  };
+  charge_split: MonthlySplitBucket[];
+  monthly: {
+    month: string;
+    distance_km: number;
+    energy_used_kwh: number;
+    energy_added_kwh: number;
+    cost: number;
+    efficiency_wh_km: number;
+  }[];
+  records: {
+    longest_drive_id: number | null;
+    longest_drive_km: number | null;
+    busiest_month: string | null;
+    busiest_month_km: number | null;
+    busiest_day: string | null;
+    busiest_day_km: number | null;
+    top_speed_kmh: number | null;
+    fastest_charge_kw: number | null;
+    coldest_temp_c: number | null;
+    hottest_temp_c: number | null;
+  };
+  top_places: FrequentPlace[];
+  battery_snapshot: {
+    start_kwh: number | null;
+    end_kwh: number | null;
+    health_pct: number | null;
+    loss_pct_per_year: number | null;
+    loss_pct_per_10k_km: number | null;
+    projected_100k_km_pct: number | null;
+    projected_200k_km_pct: number | null;
+    projected_80pct_km: number | null;
+  };
+}
+
+export const yearReviewApi = {
+  get: (carId: number, year?: number, tzOffset?: number, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ car_id: String(carId) });
+    if (year != null) qs.set('year', String(year));
+    if (tzOffset != null) qs.set('tz_offset', String(tzOffset));
+    return req<YearReviewReport>(`/api/year-review?${qs}`, { signal });
+  },
+};
+
+export interface WeatherPoint {
+  grid_lat: number;
+  grid_lon: number;
+  hour_utc: string;
+  temp_c: number | null;
+  weather_code: number | null;
+  precip_mm: number | null;
+  wind_kmh: number | null;
+  condition: string;
+}
+
+export const weatherApi = {
+  lookup: (lat: number, lon: number, tsMs: number, signal?: AbortSignal) =>
+    req<WeatherPoint | null>(
+      `/api/weather?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&ts_ms=${Math.round(tsMs)}`,
+      { signal }
+    ),
+};
+
+export const placesApi = {
+  list: (
+    carId: number,
+    opts?: { range?: string; month?: string; limit?: number; includeHidden?: boolean },
+    signal?: AbortSignal
+  ) => {
+    const qs = new URLSearchParams({
+      car_id: String(carId),
+      tz_offset: String(localTzOffsetMins()),
+    });
+    if (opts?.range) qs.set('range', opts.range);
+    if (opts?.month) qs.set('month', opts.month);
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    if (opts?.includeHidden) qs.set('include_hidden', 'true');
+    return req<FrequentPlace[]>(`/api/places?${qs}`, { signal });
+  },
+  saveOverride: (input: {
+    loc_key: string;
+    custom_name?: string | null;
+    pinned_home?: boolean;
+    hidden?: boolean;
+    charge_category?: 'auto' | 'home' | 'supercharger' | 'other';
+  }) =>
+    req<any>('/api/places/override', { method: 'PUT', body: JSON.stringify(input) }),
+  resetOverride: (locKey: string) =>
+    req<{ ok: boolean }>(`/api/places/override/${encodeURIComponent(locKey)}`, { method: 'DELETE' }),
+};
+
+export interface DeviceTokenSummary {
+  id: number;
+  label: string;
+  token_prefix: string;
+  scope: 'readonly' | 'mcp' | string;
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface PairingCodeSummary {
+  id: number;
+  label: string;
+  scope: 'readonly' | 'mcp' | string;
+  expires_at: string;
+  redeemed_at: string | null;
+  created_at: string;
+}
+
+export const deviceTokensApi = {
+  list: () =>
+    req<{ tokens: DeviceTokenSummary[]; pairing_codes: PairingCodeSummary[] }>('/api/device-tokens'),
+  createToken: (body: { label: string; scope: 'readonly' | 'mcp'; expires_days?: number | null }) =>
+    req<{ token: string; meta: DeviceTokenSummary }>('/api/device-tokens', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  revokeToken: (id: number) =>
+    req<{ ok: boolean }>(`/api/device-tokens/${id}`, { method: 'DELETE' }),
+  createPairingCode: (body: { label: string; scope: 'readonly' | 'mcp'; ttl_minutes?: number }) =>
+    req<{ code: string; meta: PairingCodeSummary }>('/api/device-tokens/pairing-codes', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deletePairingCode: (id: number) =>
+    req<{ ok: boolean }>(`/api/device-tokens/pairing-codes/${id}`, { method: 'DELETE' }),
+};
+
+export interface PushSubSummary {
+  id: number;
+  endpoint_host: string;
+  label: string;
+  car_id: number | null;
+  enabled: boolean;
+  created_at: string;
+  last_sent_at: string | null;
+  last_error: string | null;
+}
+
+export const pushApi = {
+  getConfig: () =>
+    req<{ vapid_public_key: string; subscriptions: PushSubSummary[] }>('/api/push/config'),
+  subscribe: (body: {
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    label?: string;
+    car_id?: number | null;
+  }) => req<{ id: number; ok: boolean }>('/api/push/subscribe', { method: 'POST', body: JSON.stringify(body) }),
+  deleteSub: (id: number) => req<{ ok: boolean }>(`/api/push/subscriptions/${id}`, { method: 'DELETE' }),
+  sendTest: () => req<{ results: { sub_id: number; ok: boolean; status?: number; error?: string }[] }>('/api/push/test', { method: 'POST' }),
 };

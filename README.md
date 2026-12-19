@@ -39,11 +39,11 @@
 
 ---
 
-## Official TeslaMate vs. TeslaMate-RS (`v0.8.2`)
+## Official TeslaMate vs. TeslaMate-RS (`v0.9.0`)
 
 Verified against a production PostgreSQL database (`11.18M+` rows in `positions`, `4.4M+` rows in a 1-year window):
 
-| Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.8.2`) |
+| Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.9.0`) |
 | --- | --- | --- |
 | **Runtime & Binary** | Elixir BEAM VM + Phoenix + external Grafana container | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** static Linux binary (`rustls`, zero OpenSSL, 2-worker Tokio w/ `512 KiB` stack) |
 | **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9** SPA (**`420.2 KB`**, `430,313 bytes`, strict lazy ECharts) |
@@ -52,7 +52,7 @@ Verified against a production PostgreSQL database (`11.18M+` rows in `positions`
 | **Disk Write IOPS** | Per-frame `positions` inserts | `PositionBatcher` **`UNNEST` micro-batches** (15 frames / 5s / state change / `SIGTERM` → **`85%+` fewer write txns**) |
 | **1-Year Analytics Speed** | Grafana panel-by-panel SQL (`12,358 ms` on 1y Drive Details) | Built-in `BEGIN TRANSACTION READ ONLY` + `ETag`/gzip engine (`124 ms` 1y `Drive Details`, `135 ms` `Drive Stats`, `136 ms` `Projected Range`, **`1.1 ms`** cached) |
 | **PostgreSQL & Schema** | PG 15–17 (`public.schema_migrations` + `AES.GCM.V1`) | **PG 15–19** (`109` Ecto migrations directly, zero `_sqlx_migrations`, `3` small additive `tm_*` tables only; zero re-login) |
-| **UI, Themes & Tariffs** | English-only Grafana UI, flat geofence pricing | **English / 简体中文**, **6 Light + Dark themes**, **3 density modes** (`Compact` / `Comfortable` / `Large Text`), **TOU tariffs**, **live MQTT/HA status**, **GPX/CSV export** |
+| **UI, Themes & Tariffs** | English-only Grafana UI, flat geofence pricing | **English / 简体中文**, **6 Light + Dark themes**, **3 density modes** (`Compact` / `Comfortable` / `Large Text`), **TOU tariffs**, **live MQTT/HA status**, **GPX/CSV export**, **toggleable Feature Modules** (24h Timeline, Journeys, Year in Review, PNG Share Cards, Re-park Collapsing, Read-Only MCP, Pure-Rust Web Push, Multi-Device Tokens) |
 
 ### Why It's So Fast
 

@@ -4,6 +4,10 @@ import {
   BootstrapData,
   CarInfo,
   dashboardsApi,
+  DEFAULT_FEATURE_PREFS,
+  EfficiencyTempBin,
+  featureApi,
+  FeaturePrefs,
   fmtLen,
   fmtPress,
   fmtTemp,
@@ -14,6 +18,9 @@ import {
 } from '../lib/api';
 import { useLiveCarSummary } from '../lib/liveStore';
 import { CarStatusIcons, OsmMap } from '../components/GrafanaWidgets';
+import { useThemeColors } from '../lib/themeStore';
+import { LazyEChart } from '../components/LazyEChart';
+import { DayTimelineDrawer } from '../components/DayTimelineDrawer';
 import { formatTeslaModelLabel, NavIcon, TeslaVehicleSvg, TpmsChassisWidget } from '../components/TeslaIcons';
 import { Lang, t, translateVehicleState } from '../lib/i18n';
 
@@ -57,20 +64,24 @@ function fmtDurationHours(hours: number | null, lang: Lang): string {
 interface CarCardProps {
   info: CarInfo;
   settings: GlobalSettings;
+  prefs: FeaturePrefs;
   lang: Lang;
   busy: boolean;
   onSleep: (id: number) => void;
   onResume: (id: number) => void;
+  onOpenTimeline: (id: number, name: string) => void;
   onOpenDashboard: Props['onOpenDashboard'];
 }
 
 function CarCard({
   info,
   settings,
+  prefs,
   lang,
   busy,
   onSleep,
   onResume,
+  onOpenTimeline,
   onOpenDashboard,
 }: CarCardProps) {
   const id = info.car.id;
@@ -96,6 +107,18 @@ function CarCard({
       summary.tpms_pressure_fr != null ||
       summary.tpms_pressure_rl != null ||
       summary.tpms_pressure_rr != null);
+
+  const lowTpmsWheels =
+    prefs.home_tpms_alert_enabled && summary
+      ? (
+          [
+            ['FL', summary.tpms_pressure_fl],
+            ['FR', summary.tpms_pressure_fr],
+            ['RL', summary.tpms_pressure_rl],
+            ['RR', summary.tpms_pressure_rr],
+          ] as const
+        ).filter(([, p]) => p != null && p > 0 && p < prefs.home_tpms_low_bar)
+      : [];
 
   const canSleep =
     summary?.state === 'online' &&
@@ -160,10 +183,34 @@ function CarCard({
                 <tr>
                   <th>{t(lang, 'home.status')}</th>
                   <td>
-                    <span class={`tm-state-badge is-${st.tone}`}>
-                      <span class={`tm-state-dot is-${st.tone}`} aria-hidden="true" />
-                      <span>{st.label}</span>
-                    </span>
+                    {prefs.home_day_timeline_enabled ? (
+                      <button
+                        type="button"
+                        class={`tm-state-badge is-${st.tone}`}
+                        style={{ cursor: 'pointer', border: 'none' }}
+                        title={t(lang, 'tl.title')}
+                        onClick={() => onOpenTimeline(id, carName)}
+                      >
+                        <span class={`tm-state-dot is-${st.tone}`} aria-hidden="true" />
+                        <span>{st.label}</span>
+                        <span class="is-size-7 ml-1" style={{ opacity: 0.72 }}>24h</span>
+                      </button>
+                    ) : (
+                      <span class={`tm-state-badge is-${st.tone}`}>
+                        <span class={`tm-state-dot is-${st.tone}`} aria-hidden="true" />
+                        <span>{st.label}</span>
+                      </span>
+                    )}
+                    {lowTpmsWheels.length > 0 && (
+                      <span
+                        class="tm-tpms-alert-badge ml-2"
+                        title={lowTpmsWheels
+                          .map(([w, p]) => `${w}: ${fmtPress(p, settings.unit_of_pressure)}`)
+                          .join(' · ')}
+                      >
+                        ⚠ {t(lang, 'home.tpms_low_alert')} ({lowTpmsWheels.map(([w]) => w).join('/')})
+                      </span>
+                    )}
                     {summary.since_unix_ms > 0 && (
                       <span class="ml-2 is-size-7 has-text-grey">
                         {t(lang, 'home.for_duration')} {fmtStateDuration(summary.since_unix_ms, lang)}
@@ -334,6 +381,24 @@ function CarCard({
                   lang={lang}
                   compact
                 />
+                {prefs.home_tpms_alert_enabled && (
+                  <div class="tm-tpms-shortcuts">
+                    {(['7d', '30d', '90d'] as const).map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        class="button is-small is-light"
+                        onClick={() =>
+                          onOpenDashboard('teslamate-tire-pressure', id, {
+                            timeRange: { range: r },
+                          })
+                        }
+                      >
+                        {r}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
             </div>
@@ -394,6 +459,8 @@ export function HomeView({
   onOpenDashboard,
 }: Props) {
   const { settings, cars } = bootstrap;
+  const prefs = bootstrap.feature_prefs || DEFAULT_FEATURE_PREFS;
+  const c = useThemeColors();
   const [busyCar, setBusyCar] = useState<number | null>(null);
   const [incompleteMap, setIncompleteMap] = useState<Record<number, IncompleteResponse>>({});
   const [err, setErr] = useState<string | null>(null);
@@ -401,6 +468,16 @@ export function HomeView({
   const [homeLoading, setHomeLoading] = useState(true);
   const [homeErr, setHomeErr] = useState<string | null>(null);
   const [homeRetryNonce, setHomeRetryNonce] = useState(0);
+  const [timelineCar, setTimelineCar] = useState<{ id: number; name: string } | null>(null);
+  const [tempBins, setTempBins] = useState<EfficiencyTempBin[]>([]);
+  const [reordering, setReordering] = useState(false);
+  const [localOrder, setLocalOrder] = useState<string[]>(
+    prefs.home_card_order || DEFAULT_FEATURE_PREFS.home_card_order
+  );
+
+  useEffect(() => {
+    setLocalOrder(prefs.home_card_order || DEFAULT_FEATURE_PREFS.home_card_order);
+  }, [prefs.home_card_order?.join(',')]);
 
   const activeCars = cars.filter((c) => c.settings.enabled);
   const selectedCar =
@@ -458,6 +535,47 @@ export function HomeView({
       ac.abort();
     };
   }, [summaryCarId, homeRetryNonce]);
+
+  useEffect(() => {
+    if (summaryCarId == null || !prefs.home_temp_card_enabled) {
+      setTempBins([]);
+      return;
+    }
+    const ac = new AbortController();
+    featureApi
+      .efficiencyByTemp(summaryCarId, '90d', ac.signal)
+      .then((res) => {
+        if (!ac.signal.aborted) setTempBins(res);
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) setTempBins([]);
+      });
+    return () => ac.abort();
+  }, [summaryCarId, prefs.home_temp_card_enabled]);
+
+  const visibleOrder = localOrder.filter(
+    (id) => id !== 'temp_efficiency' || prefs.home_temp_card_enabled
+  );
+
+  async function moveHomeSection(visIdx: number, delta: number) {
+    const targetVisIdx = visIdx + delta;
+    if (targetVisIdx < 0 || targetVisIdx >= visibleOrder.length) return;
+    const idA = visibleOrder[visIdx];
+    const idB = visibleOrder[targetVisIdx];
+    const idxA = localOrder.indexOf(idA);
+    const idxB = localOrder.indexOf(idB);
+    if (idxA < 0 || idxB < 0) return;
+    const next = [...localOrder];
+    [next[idxA], next[idxB]] = [next[idxB], next[idxA]];
+    setLocalOrder(next);
+    try {
+      await featureApi.patchPrefs({ home_card_order: next });
+      await onRefreshBootstrap();
+    } catch {
+      // Revert silently on error
+      setLocalOrder(prefs.home_card_order || DEFAULT_FEATURE_PREFS.home_card_order);
+    }
+  }
 
   async function doSleep(carId: number) {
     setBusyCar(carId);
@@ -543,10 +661,12 @@ export function HomeView({
           key={info.car.id}
           info={info}
           settings={settings}
+          prefs={prefs}
           lang={lang}
           busy={busyCar === info.car.id}
           onSleep={doSleep}
           onResume={doResume}
+          onOpenTimeline={(cid, name) => setTimelineCar({ id: cid, name })}
           onOpenDashboard={onOpenDashboard}
         />
       ))}
@@ -605,14 +725,23 @@ export function HomeView({
 
         return (
           <div class="tm-home-bento">
-            {cars.length > 1 && (
-              <div class="tm-bento-scope">
-                <span>
-                  {lang === 'zh' ? '统计车辆' : 'Summary'}: <strong>{summaryCarName}</strong>
-                  {!selectedCar.settings.enabled ? ` (${t(lang, 'common.disabled')})` : ''}
-                </span>
-              </div>
-            )}
+            <div class="tm-bento-scope">
+              <span>
+                {cars.length > 1 && (
+                  <>
+                    {lang === 'zh' ? '统计车辆' : 'Summary'}: <strong>{summaryCarName}</strong>
+                    {!selectedCar.settings.enabled ? ` (${t(lang, 'common.disabled')})` : ''}
+                  </>
+                )}
+              </span>
+              <button
+                type="button"
+                class="button is-small is-light"
+                onClick={() => setReordering((v) => !v)}
+              >
+                {reordering ? t(lang, 'home.done') : t(lang, 'home.customize')}
+              </button>
+            </div>
             {homeErr && (
               <div class="notification is-warning is-light is-size-7 py-2 px-3 mb-0 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
                 <span>{t(lang, 'common.load_failed')}: {homeErr}</span>
@@ -625,7 +754,23 @@ export function HomeView({
                 </button>
               </div>
             )}
-            <div class="tm-bento-kpis">
+            {visibleOrder.map((secId, secIdx) => {
+              const orderCtrl = reordering ? (
+                <div class="tm-bento-order-bar">
+                  <button type="button" class="button is-small" disabled={secIdx === 0} onClick={() => moveHomeSection(secIdx, -1)}>
+                    ↑
+                  </button>
+                  <button type="button" class="button is-small" disabled={secIdx === visibleOrder.length - 1} onClick={() => moveHomeSection(secIdx, 1)}>
+                    ↓
+                  </button>
+                </div>
+              ) : null;
+
+              if (secId === 'kpis') {
+                return (
+                  <div key="kpis">
+                    {orderCtrl}
+                    <div class="tm-bento-kpis">
               <div class="tm-bento-card" onClick={() => onOpenDashboard('Y8upc6ZRk', summaryCarId)}>
                 <div class="tm-bento-head">
                   <div class="tm-bento-label">{t(lang, 'home.kpi_30d_distance')}</div>
@@ -750,7 +895,78 @@ export function HomeView({
                 </div>
               </div>
             </div>
+                  </div>
+                );
+              }
 
+              if (secId === 'temp_efficiency') {
+                if (!prefs.home_temp_card_enabled) return null;
+                const best = tempBins.reduce<EfficiencyTempBin | null>(
+                  (acc, b) => (!acc || b.wh_per_km < acc.wh_per_km ? b : acc),
+                  null
+                );
+                const tempChartOpt = {
+                  tooltip: { trigger: 'axis' },
+                  grid: { left: 8, right: 8, top: 18, bottom: 20, containLabel: true },
+                  xAxis: {
+                    type: 'category',
+                    data: tempBins.map((b) =>
+                      settings.unit_of_temperature === 'F'
+                        ? `${Math.round((b.temp_c * 9) / 5 + 32)}°F`
+                        : `${b.temp_c}°C`
+                    ),
+                    axisLabel: { color: c.muted, fontSize: 10 },
+                  },
+                  yAxis: {
+                    type: 'value',
+                    name: `Wh/${distUnit}`,
+                    axisLabel: { color: c.muted, fontSize: 10 },
+                    splitLine: { lineStyle: { color: c.grid } },
+                  },
+                  series: [
+                    {
+                      type: 'bar',
+                      itemStyle: { color: c.palette[0], borderRadius: [3, 3, 0, 0] },
+                      data: tempBins.map((b) =>
+                        Number((isMi ? b.wh_per_km * 1.609344 : b.wh_per_km).toFixed(0))
+                      ),
+                    },
+                  ],
+                };
+                return (
+                  <div key="temp_efficiency">
+                    {orderCtrl}
+                    <div class="tm-bento-panel">
+                      <div class="tm-bento-panel-head">
+                        <span class="tm-bento-panel-title">{t(lang, 'home.temp_card_title')}</span>
+                        <div class="is-flex is-align-items-center" style={{ gap: '0.5rem' }}>
+                          {best && (
+                            <span class="is-size-7 has-text-grey is-tabular">
+                              {lang === 'zh' ? '最佳区间' : 'Sweet spot'}: {fmtTemp(best.temp_c, settings.unit_of_temperature)} · {(isMi ? best.wh_per_km * 1.609344 : best.wh_per_km).toFixed(0)} Wh/{distUnit}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            class="tm-bento-link"
+                            onClick={() => onOpenDashboard('fu4SiQgWz', summaryCarId)}
+                          >
+                            {t(lang, 'home.view_all')}
+                          </button>
+                        </div>
+                      </div>
+                      {tempBins.length === 0 ? (
+                        <p class="is-size-7 has-text-grey py-3">{t(lang, 'common.no_data')}</p>
+                      ) : (
+                        <LazyEChart height={175} lang={lang} option={tempChartOpt} />
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div key="activity">
+                  {orderCtrl}
             <div class="tm-bento-activity">
               <div class="tm-bento-panel">
                 <div class="tm-bento-panel-head">
@@ -798,6 +1014,11 @@ export function HomeView({
                             </span>
                             <span class="tm-activity-meta is-tabular">
                               {fmtShortDate(d.start_date || d.start_date_ts)} · {d.duration_min ?? 0} min
+                              {(d.collapsed_count ?? 0) > 0 && (
+                                <span class="tag is-light is-small ml-1" title={lang === 'zh' ? '已折叠短距离挪车' : 'Short reposition drives folded'}>
+                                  +{d.collapsed_count}
+                                </span>
+                              )}
                             </span>
                           </div>
                           <div class="tm-activity-right is-tabular">
@@ -883,9 +1104,29 @@ export function HomeView({
                 )}
               </div>
             </div>
+                </div>
+              );
+            })}
           </div>
         );
       })()}
+
+      {timelineCar && (
+        <DayTimelineDrawer
+          carId={timelineCar.id}
+          carName={timelineCar.name}
+          lang={lang}
+          onClose={() => setTimelineCar(null)}
+          onOpenDrive={(did) =>
+            onOpenDashboard('zm7wN6Zgz', timelineCar.id, { vars: { drive_id: String(did) } })
+          }
+          onOpenCharge={(cid) =>
+            onOpenDashboard('BHhxFeZRz', timelineCar.id, {
+              vars: { charging_process_id: String(cid) },
+            })
+          }
+        />
+      )}
     </div>
   );
 }

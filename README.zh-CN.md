@@ -39,11 +39,11 @@
 
 ---
 
-## 官方原版 vs. TeslaMate-RS（`v0.8.2`）
+## 官方原版 vs. TeslaMate-RS（`v0.9.0`）
 
 基于真实生产级 PostgreSQL 数据库实测（`positions` 表 **`1,118 万+`** 行，1 年跨度 **`440 万+`** 行）：
 
-| 对比维度 | 官方原版 (Elixir + Grafana) | TeslaMate-RS（`v0.8.2`） |
+| 对比维度 | 官方原版 (Elixir + Grafana) | TeslaMate-RS（`v0.9.0`） |
 | --- | --- | --- |
 | **二进制与技术栈** | Elixir BEAM + Phoenix + 独立 Grafana 容器 | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** 静态 Linux 单文件（纯 `rustls` 零 OpenSSL，2 线程 Tokio 运行时，`512 KiB` 栈） |
 | **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9**（**`420.2 KB`**，ECharts 纯按需异步加载） |
@@ -52,7 +52,7 @@
 | **磁盘写事务次数** | 逐帧写入 `positions` | `PositionBatcher` **`UNNEST` 微批原子写入**（满 15 帧 / 5 秒 / 状态切换 / `SIGTERM` 强制落盘，减少 **`85%+`** 写事务） |
 | **1 年跨度分析耗时** | Grafana 逐面板串行 SQL（1y `行程详情` `12,358 ms`） | 内置只读事务 + `ETag`/gzip 缓存引擎（1y `行程详情` **`124 ms`**、`行程统计` **`135 ms`**、`满电续航估算` **`136 ms`**，缓存命中 **`1.1 ms`**） |
 | **PostgreSQL 与结构** | PG 15–17（`public.schema_migrations` + `AES.GCM.V1`） | 支持 **PG 15–19**（直接执行 `109` 条 Ecto 迁移，不建 `_sqlx_migrations`，仅增 `3` 张 `tm_*` 辅助表，原库零改动、免重登） |
-| **界面、主题与电价** | 仅英文界面、单一固定围栏电价 | **简体中文 / English**、**6 套明暗双色主题**、**3 档字号密度**（标准 / 紧凑 / 大字护眼）、**峰谷分时电价**、**MQTT/HA 实时状态**、**GPX/CSV 导出** |
+| **界面、主题与电价** | 仅英文界面、单一固定围栏电价 | **简体中文 / English**、**6 套明暗双色主题**、**3 档字号密度**（标准 / 紧凑 / 大字护眼）、**峰谷分时电价**、**MQTT/HA 实时状态**、**GPX/CSV 导出**、**全模块化独立开关**（24h 时间轴、多段旅程、年度回顾、PNG 战报卡、挪车折叠、只读 MCP、纯 Rust Web Push、多设备只读令牌） |
 
 ### 为什么这么快
 

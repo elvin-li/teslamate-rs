@@ -3,8 +3,12 @@ mod assets;
 mod backup;
 mod cloud_backup;
 mod config;
+mod device_auth;
 mod grafana_store;
+mod mcp;
+mod weather;
 mod web;
+mod web_push;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -61,6 +65,10 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     run_migrations(&pool).await?;
     ensure_multi_account_schema(&pool).await?;
     tm_db::tariffs::ensure_tou_tariff_schema(&pool).await?;
+    tm_db::extensions::ensure_extensions_schema(&pool).await?;
+    let initial_feature_prefs = tm_db::extensions::get_feature_prefs(&pool)
+        .await
+        .unwrap_or_default();
 
     let vault = cfg
         .encryption_key
@@ -177,6 +185,10 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         backup_message: Arc::new(RwLock::new(None)),
         cloud_progress: Arc::new(RwLock::new(CloudBackupProgress::default())),
         grafana: Arc::new(GrafanaStore::load(grafana_dir)),
+        feature_prefs: Arc::new(RwLock::new(initial_feature_prefs)),
+        pair_limiter: Arc::new(tokio::sync::Mutex::new(
+            device_auth::PairingRateLimiter::default(),
+        )),
     });
 
     let terrain_handle = if !cfg.disable_terrain && cfg.srtm_cache_dir.is_some() {
@@ -223,6 +235,61 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ = tokio::time::sleep(Duration::from_secs(60)) => {
                     hk_state.grafana.evict_expired().await;
+                    let prefs = hk_state.feature_prefs.read().await.clone();
+                    if prefs.web_push_enabled && prefs.push_on_monthly_report {
+                        use chrono::Datelike;
+                        let now_local = chrono::Utc::now().naive_utc() + chrono::Duration::hours(8);
+                        if now_local.day() == 1 {
+                            let (py, pm) = if now_local.month() == 1 {
+                                (now_local.year() - 1, 12)
+                            } else {
+                                (now_local.year(), now_local.month() - 1)
+                            };
+                            let prev_ym = format!("{py:04}-{pm:02}");
+                            let cars = tm_db::queries::list_cars_with_settings(&hk_state.pool)
+                                .await
+                                .unwrap_or_default();
+                            for c in cars {
+                                if !c.settings.enabled {
+                                    continue;
+                                }
+                                let dedup = format!("monthly:{prev_ym}:{}", c.car.id);
+                                if tm_db::extensions::claim_push_dedup(&hk_state.pool, &dedup)
+                                    .await
+                                    .unwrap_or(false)
+                                    && let Ok(rep) = tm_db::analytics::get_monthly_report_ext(
+                                        &hk_state.pool,
+                                        c.car.id,
+                                        &prev_ym,
+                                        480,
+                                        prefs.repark_params(),
+                                        prefs.places_custom_enabled,
+                                    )
+                                    .await
+                                {
+                                    let car_label = c.car.name.unwrap_or_else(|| format!("Car #{}", c.car.id));
+                                    let payload = web_push::PushPayload {
+                                        title: format!("{car_label} · {prev_ym} Report Ready"),
+                                        body: format!(
+                                            "{:.0} km · {} drives · {:.1} kWh added",
+                                            rep.overview.distance_km,
+                                            rep.overview.drive_count,
+                                            rep.overview.energy_added_kwh
+                                        ),
+                                        url: "/#/dashboards/monthly-report".to_owned(),
+                                        tag: format!("monthly-{prev_ym}-{}", c.car.id),
+                                    };
+                                    let _ = web_push::send_push_to_all(
+                                        &hk_state,
+                                        Some(c.car.id),
+                                        &payload,
+                                        false,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

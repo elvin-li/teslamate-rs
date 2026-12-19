@@ -529,6 +529,12 @@ pub struct DriveListRow {
     pub efficiency: Option<f64>,
     pub consumption_kwh: Option<f64>,
     pub consumption_wh_per_distance: Option<f64>,
+    #[sqlx(default)]
+    #[serde(default)]
+    pub collapsed_count: i32,
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_drive_ids: Vec<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
@@ -832,6 +838,10 @@ pub struct BatteryHealthReport {
     pub loss_pct_per_year: Option<f64>,
     pub loss_pct_per_10k_km: Option<f64>,
     pub projected_80pct_km: Option<f64>,
+    pub projected_100k_km_kwh: Option<f64>,
+    pub projected_100k_km_pct: Option<f64>,
+    pub projected_200k_km_kwh: Option<f64>,
+    pub projected_200k_km_pct: Option<f64>,
 }
 
 pub async fn get_battery_health(
@@ -1011,6 +1021,34 @@ async fn get_battery_health_with_range(
         _ => None,
     };
 
+    let valid_odo: Vec<f64> = points
+        .iter()
+        .map(|p| p.odometer_km)
+        .filter(|&o| o > 0.0 && o.is_finite())
+        .collect();
+    let odo_span = if valid_odo.len() >= 3 {
+        let min_o = valid_odo.iter().copied().reduce(f64::min).unwrap_or(0.0);
+        let max_o = valid_odo.iter().copied().reduce(f64::max).unwrap_or(0.0);
+        max_o - min_o
+    } else {
+        0.0
+    };
+    let project_at = |km: f64| -> (Option<f64>, Option<f64>) {
+        if odo_span < 1000.0 {
+            return (None, None);
+        }
+        match (odo_slope, odo_intercept, usable_capacity_new_kwh) {
+            (Some(s), Some(b), Some(cap)) if cap > 0.0 && s.is_finite() && b.is_finite() => {
+                let raw_kwh = (s * km + b).max(0.0);
+                let pct = ((raw_kwh / cap) * 100.0).clamp(0.0, 100.0);
+                (Some(round2(raw_kwh)), Some(round1(pct)))
+            }
+            _ => (None, None),
+        }
+    };
+    let (projected_100k_km_kwh, projected_100k_km_pct) = project_at(100_000.0);
+    let (projected_200k_km_kwh, projected_200k_km_pct) = project_at(200_000.0);
+
     Ok(BatteryHealthReport {
         points,
         regression_slope_kwh_per_day: slope,
@@ -1030,6 +1068,10 @@ async fn get_battery_health_with_range(
         loss_pct_per_year,
         loss_pct_per_10k_km,
         projected_80pct_km,
+        projected_100k_km_kwh,
+        projected_100k_km_pct,
+        projected_200k_km_kwh,
+        projected_200k_km_pct,
     })
 }
 
@@ -1714,6 +1756,17 @@ pub async fn get_monthly_report(
     month: &str,
     tz_offset_mins: i32,
 ) -> Result<MonthlyReport> {
+    get_monthly_report_ext(pool, car_id, month, tz_offset_mins, None, false).await
+}
+
+pub async fn get_monthly_report_ext(
+    pool: &PgPool,
+    car_id: i16,
+    month: &str,
+    tz_offset_mins: i32,
+    repark: Option<(u32, f64)>,
+    apply_place_overrides: bool,
+) -> Result<MonthlyReport> {
     let local_start_date = parse_year_month(month)?;
     let next_month_date = shift_months(local_start_date, 1);
     let prev_month_date = shift_months(local_start_date, -1);
@@ -1751,8 +1804,8 @@ pub async fn get_monthly_report(
     );
 
     let (
-        overview,
-        prev_overview,
+        mut overview,
+        mut prev_overview,
         split_rows,
         daily_drives,
         daily_charges,
@@ -1762,7 +1815,29 @@ pub async fn get_monthly_report(
         fetch_month_overview(pool, car_id, utc_start, utc_end, range_diff_sql),
         fetch_month_overview(pool, car_id, prev_utc_start, utc_start, range_diff_sql),
         async {
-            sqlx::query_as::<_, MonthlySplitBucket>(
+            let split_sql = if apply_place_overrides {
+                "SELECT
+                    CASE
+                        WHEN ov.charge_category IS NOT NULL AND ov.charge_category <> 'auto' THEN ov.charge_category
+                        WHEN EXISTS (
+                            SELECT 1 FROM public.charges ch
+                            WHERE ch.charging_process_id = cp.id
+                              AND (ch.fast_charger_brand = 'Tesla' OR ch.fast_charger_type LIKE 'Tesla%')
+                        ) THEN 'supercharger'
+                        WHEN cp.geofence_id IS NOT NULL THEN 'home'
+                        ELSE 'other'
+                    END AS kind,
+                    count(*)::bigint AS count,
+                    COALESCE(sum(cp.charge_energy_added), 0.0)::float8 AS energy_kwh,
+                    COALESCE(sum(cp.cost), 0.0)::float8 AS cost
+                 FROM public.charging_processes cp
+                 LEFT JOIN public.tm_place_overrides ov
+                   ON ov.loc_key = CASE WHEN cp.geofence_id IS NOT NULL THEN 'gf:' || cp.geofence_id::text ELSE 'addr:' || cp.address_id::text END
+                 WHERE cp.car_id = $1
+                   AND cp.start_date >= $2
+                   AND cp.start_date < $3
+                 GROUP BY 1"
+            } else {
                 "SELECT
                     CASE
                         WHEN EXISTS (
@@ -1780,8 +1855,9 @@ pub async fn get_monthly_report(
                  WHERE cp.car_id = $1
                    AND cp.start_date >= $2
                    AND cp.start_date < $3
-                 GROUP BY 1",
-            )
+                 GROUP BY 1"
+            };
+            sqlx::query_as::<_, MonthlySplitBucket>(split_sql)
             .bind(car_id)
             .bind(utc_start)
             .bind(utc_end)
@@ -1852,6 +1928,33 @@ pub async fn get_monthly_report(
             .map_err(DbError::from)
         }
     )?;
+
+    if let Some((gap_min, max_km)) = repark {
+        if let Ok(folded_cur) = crate::extensions::fetch_repark_drive_ids_in_range(
+            pool,
+            car_id,
+            Some(utc_start),
+            Some(utc_end),
+            gap_min,
+            max_km,
+        )
+        .await
+        {
+            overview.drive_count = (overview.drive_count - folded_cur.len() as i64).max(0);
+        }
+        if let Ok(folded_prev) = crate::extensions::fetch_repark_drive_ids_in_range(
+            pool,
+            car_id,
+            Some(prev_utc_start),
+            Some(utc_start),
+            gap_min,
+            max_km,
+        )
+        .await
+        {
+            prev_overview.drive_count = (prev_overview.drive_count - folded_prev.len() as i64).max(0);
+        }
+    }
 
     let previous = if prev_overview.drive_count == 0 && prev_overview.charge_count == 0 {
         None
@@ -2180,6 +2283,10 @@ pub struct HomeRecentDrive {
     pub consumption_kwh: Option<f64>,
     pub start_address: Option<String>,
     pub end_address: Option<String>,
+    #[serde(default)]
+    pub collapsed_count: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_drive_ids: Vec<i32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
@@ -2222,6 +2329,18 @@ pub async fn get_home_summary(
     length_unit: LengthUnit,
     preferred_range: PreferredRange,
 ) -> Result<HomeSummaryResponse> {
+    get_home_summary_ext(pool, car_id, from, to, length_unit, preferred_range, None).await
+}
+
+pub async fn get_home_summary_ext(
+    pool: &PgPool,
+    car_id: i16,
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+    length_unit: LengthUnit,
+    preferred_range: PreferredRange,
+    repark: Option<(u32, f64)>,
+) -> Result<HomeSummaryResponse> {
     #[derive(sqlx::FromRow)]
     struct DriveAgg {
         drive_count: i64,
@@ -2238,8 +2357,10 @@ pub async fn get_home_summary(
     struct RecentDriveRow {
         drive_id: i32,
         start_date: NaiveDateTime,
+        end_date: Option<NaiveDateTime>,
         duration_min: Option<i16>,
         distance: f64,
+        distance_km: f64,
         consumption_kwh: Option<f64>,
         start_address: Option<String>,
         end_address: Option<String>,
@@ -2292,8 +2413,10 @@ pub async fn get_home_summary(
             "SELECT
                 d.id AS drive_id,
                 d.start_date,
+                d.end_date,
                 d.duration_min,
                 COALESCE(public.convert_km(d.distance::numeric, $4::unit_of_length::text)::float8, 0.0) AS distance,
+                COALESCE(d.distance::float8, 0.0) AS distance_km,
                 ((CASE $5::preferred_range
                     WHEN 'ideal' THEN d.start_ideal_range_km - d.end_ideal_range_km
                     WHEN 'rated' THEN d.start_rated_range_km - d.end_rated_range_km
@@ -2308,7 +2431,7 @@ pub async fn get_home_summary(
              LEFT JOIN public.geofences eg ON d.end_geofence_id = eg.id
              WHERE d.car_id = $1 AND d.start_date BETWEEN $2 AND $3 AND d.end_date IS NOT NULL AND d.distance IS NOT NULL
              ORDER BY d.start_date DESC
-             LIMIT 5",
+             LIMIT 25",
         )
         .bind(car_id)
         .bind(from)
@@ -2356,7 +2479,7 @@ pub async fn get_home_summary(
     let inc_fut = list_incomplete_records(pool, car_id);
     let bat_fut = get_battery_health_with_range(pool, car_id, preferred_range);
 
-    let (d_agg, c_agg, r_drives, r_charges, (inc_drives, inc_charges), battery) = tokio::try_join!(
+    let (d_agg, c_agg, mut r_drives, r_charges, (inc_drives, inc_charges), battery) = tokio::try_join!(
         drive_agg_fut,
         charge_agg_fut,
         recent_drives_fut,
@@ -2365,19 +2488,86 @@ pub async fn get_home_summary(
         bat_fut,
     )?;
 
-    let recent_drives = r_drives
-        .into_iter()
-        .map(|r| HomeRecentDrive {
-            drive_id: r.drive_id,
-            start_date_ts: r.start_date.and_utc().timestamp_millis(),
-            start_date: r.start_date,
-            duration_min: r.duration_min,
-            distance: r.distance,
-            consumption_kwh: r.consumption_kwh,
-            start_address: r.start_address,
-            end_address: r.end_address,
-        })
-        .collect();
+    let mut collapsed_kpi_count = d_agg.drive_count;
+    let recent_drives = if let Some((gap_min, max_km)) = repark {
+        if let Ok(folded) = crate::extensions::fetch_repark_drive_ids_in_range(
+            pool,
+            car_id,
+            Some(from),
+            Some(to),
+            gap_min,
+            max_km,
+        )
+        .await
+        {
+            collapsed_kpi_count = (d_agg.drive_count - folded.len() as i64).max(0);
+        }
+        r_drives.sort_by_key(|r| (r.start_date, r.drive_id));
+        let max_gap_ms = i64::from(gap_min) * 60_000;
+        let mut merged: Vec<(HomeRecentDrive, i64)> = Vec::with_capacity(r_drives.len());
+        for r in r_drives {
+            let start_ms = r.start_date.and_utc().timestamp_millis();
+            let end_ms = r.end_date.unwrap_or(r.start_date).and_utc().timestamp_millis();
+            let should_fold = merged.last().is_some_and(|(_, prev_end_ms)| {
+                let gap = start_ms - *prev_end_ms;
+                (0..=max_gap_ms).contains(&gap) && r.distance_km <= max_km
+            });
+            if should_fold {
+                if let Some((prev, prev_end_ms)) = merged.last_mut() {
+                    prev.distance += r.distance;
+                    prev.duration_min = Some(prev.duration_min.unwrap_or(0).saturating_add(r.duration_min.unwrap_or(0)));
+                    prev.consumption_kwh = match (prev.consumption_kwh, r.consumption_kwh) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    if r.end_address.is_some() {
+                        prev.end_address = r.end_address;
+                    }
+                    prev.collapsed_count = prev.collapsed_count.saturating_add(1);
+                    prev.collapsed_drive_ids.push(r.drive_id);
+                    if end_ms > *prev_end_ms {
+                        *prev_end_ms = end_ms;
+                    }
+                }
+            } else {
+                merged.push((
+                    HomeRecentDrive {
+                        drive_id: r.drive_id,
+                        start_date_ts: start_ms,
+                        start_date: r.start_date,
+                        duration_min: r.duration_min,
+                        distance: r.distance,
+                        consumption_kwh: r.consumption_kwh,
+                        start_address: r.start_address,
+                        end_address: r.end_address,
+                        collapsed_count: 0,
+                        collapsed_drive_ids: Vec::new(),
+                    },
+                    end_ms,
+                ));
+            }
+        }
+        merged.into_iter().rev().take(5).map(|(d, _)| d).collect()
+    } else {
+        r_drives
+            .into_iter()
+            .take(5)
+            .map(|r| HomeRecentDrive {
+                drive_id: r.drive_id,
+                start_date_ts: r.start_date.and_utc().timestamp_millis(),
+                start_date: r.start_date,
+                duration_min: r.duration_min,
+                distance: r.distance,
+                consumption_kwh: r.consumption_kwh,
+                start_address: r.start_address,
+                end_address: r.end_address,
+                collapsed_count: 0,
+                collapsed_drive_ids: Vec::new(),
+            })
+            .collect()
+    };
 
     Ok(HomeSummaryResponse {
         incomplete: HomeIncomplete {
@@ -2385,7 +2575,7 @@ pub async fn get_home_summary(
             charges: inc_charges,
         },
         kpi_30d: HomeKpi30d {
-            drive_count: d_agg.drive_count,
+            drive_count: collapsed_kpi_count,
             total_distance: d_agg.total_distance,
             total_duration_min: d_agg.total_duration_min,
             total_consumption_kwh: d_agg.total_consumption_kwh,
@@ -2569,7 +2759,19 @@ pub async fn get_drive_speed_bands(pool: &PgPool, drive_id: i32) -> Result<Speed
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FrequentPlace {
+    #[serde(default)]
+    pub loc_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_keys: Vec<String>,
     pub name: String,
+    #[serde(default)]
+    pub custom_name: Option<String>,
+    #[serde(default)]
+    pub pinned_home: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default = "default_place_charge_cat")]
+    pub charge_category: String,
     pub arrivals: i64,
     pub total_stay_hours: f64,
     pub charge_count: i64,
@@ -2577,6 +2779,10 @@ pub struct FrequentPlace {
     pub charge_cost: f64,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+}
+
+fn default_place_charge_cat() -> String {
+    "auto".to_owned()
 }
 
 #[derive(sqlx::FromRow)]
@@ -2606,13 +2812,39 @@ pub async fn get_frequent_places(
     since: Option<NaiveDateTime>,
     limit: i64,
 ) -> Result<Vec<FrequentPlace>> {
+    get_frequent_places_ext(pool, car_id, since, None, limit, None, false, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn get_frequent_places_ext(
+    pool: &PgPool,
+    car_id: i16,
+    since: Option<NaiveDateTime>,
+    until: Option<NaiveDateTime>,
+    limit: i64,
+    repark: Option<(u32, f64)>,
+    apply_overrides: bool,
+    include_hidden: bool,
+) -> Result<Vec<FrequentPlace>> {
     if limit <= 0 {
         return Ok(Vec::new());
     }
 
+    let repark_ids: Vec<i32> = if let Some((gap_min, max_km)) = repark {
+        crate::extensions::fetch_repark_drive_ids_in_range(
+            pool, car_id, since, until, gap_min, max_km,
+        )
+        .await
+        .map(|s| s.into_iter().collect())
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let arrivals_rows: Vec<PlaceArrivalAggRow> = sqlx::query_as(
         "WITH ordered_drives AS (
             SELECT
+                d.id,
                 d.end_date,
                 d.end_geofence_id,
                 d.end_address_id,
@@ -2647,11 +2879,15 @@ pub async fn get_frequent_places(
          LEFT JOIN public.geofences g ON g.id = od.end_geofence_id
          LEFT JOIN public.addresses a ON a.id = od.end_address_id
          WHERE ($2::timestamp IS NULL OR od.end_date >= $2)
+           AND ($3::timestamp IS NULL OR od.end_date < $3)
+           AND NOT (od.id = ANY($4))
            AND (od.end_geofence_id IS NOT NULL OR od.end_address_id IS NOT NULL)
          GROUP BY 1, 2, 5, 6",
     )
     .bind(car_id)
     .bind(since)
+    .bind(until)
+    .bind(&repark_ids)
     .fetch_all(pool)
     .await?;
 
@@ -2679,20 +2915,29 @@ pub async fn get_frequent_places(
          LEFT JOIN public.addresses a ON a.id = cp.address_id
          WHERE cp.car_id = $1
            AND ($2::timestamp IS NULL OR cp.start_date >= $2)
+           AND ($3::timestamp IS NULL OR cp.start_date < $3)
            AND (cp.geofence_id IS NOT NULL OR cp.address_id IS NOT NULL)
          GROUP BY 1, 2, 6, 7",
     )
     .bind(car_id)
     .bind(since)
+    .bind(until)
     .fetch_all(pool)
     .await?;
 
     let mut places: HashMap<String, FrequentPlace> = HashMap::new();
     for r in arrivals_rows {
+        let k = r.loc_key.clone();
         places.insert(
             r.loc_key,
             FrequentPlace {
+                loc_key: k.clone(),
+                source_keys: vec![k],
                 name: r.name,
+                custom_name: None,
+                pinned_home: false,
+                hidden: false,
+                charge_category: "auto".to_owned(),
                 arrivals: r.arrivals,
                 total_stay_hours: round1(r.total_stay_hours),
                 charge_count: 0,
@@ -2705,6 +2950,7 @@ pub async fn get_frequent_places(
     }
 
     for c in charge_rows {
+        let k = c.loc_key.clone();
         places
             .entry(c.loc_key)
             .and_modify(|p| {
@@ -2719,7 +2965,13 @@ pub async fn get_frequent_places(
                 }
             })
             .or_insert(FrequentPlace {
+                loc_key: k.clone(),
+                source_keys: vec![k],
                 name: c.name,
+                custom_name: None,
+                pinned_home: false,
+                hidden: false,
+                charge_category: "auto".to_owned(),
                 arrivals: 0,
                 total_stay_hours: 0.0,
                 charge_count: c.charge_count,
@@ -2730,10 +2982,74 @@ pub async fn get_frequent_places(
             });
     }
 
-    let mut out: Vec<FrequentPlace> = places.into_values().collect();
+    let mut out: Vec<FrequentPlace> = if apply_overrides {
+        let overrides = crate::extensions::list_place_overrides(pool)
+            .await
+            .unwrap_or_default();
+        let ov_map: HashMap<String, crate::extensions::PlaceOverride> = overrides
+            .into_iter()
+            .map(|o| (o.loc_key.clone(), o))
+            .collect();
+
+        let mut merged: HashMap<String, FrequentPlace> = HashMap::new();
+        for mut p in places.into_values() {
+            if let Some(ov) = ov_map.get(&p.loc_key) {
+                p.custom_name = ov.custom_name.clone();
+                if let Some(ref cn) = ov.custom_name
+                    && !cn.trim().is_empty()
+                {
+                    p.name = cn.trim().to_owned();
+                }
+                p.pinned_home = ov.pinned_home;
+                p.hidden = ov.hidden;
+                p.charge_category = ov.charge_category.clone();
+            }
+            if p.hidden && !include_hidden {
+                continue;
+            }
+            let merge_key = if let Some(ref cn) = p.custom_name
+                && !cn.trim().is_empty()
+            {
+                format!("alias:{}", cn.trim().to_lowercase())
+            } else {
+                p.loc_key.clone()
+            };
+            merged
+                .entry(merge_key)
+                .and_modify(|existing| {
+                    existing.arrivals += p.arrivals;
+                    existing.total_stay_hours = round1(existing.total_stay_hours + p.total_stay_hours);
+                    existing.charge_count += p.charge_count;
+                    existing.charge_energy_kwh = round2(existing.charge_energy_kwh + p.charge_energy_kwh);
+                    existing.charge_cost = round2(existing.charge_cost + p.charge_cost);
+                    existing.pinned_home |= p.pinned_home;
+                    existing.hidden &= p.hidden;
+                    if existing.charge_category == "auto" && p.charge_category != "auto" {
+                        existing.charge_category = p.charge_category.clone();
+                    }
+                    for sk in &p.source_keys {
+                        if !existing.source_keys.contains(sk) {
+                            existing.source_keys.push(sk.clone());
+                        }
+                    }
+                    if existing.latitude.is_none() {
+                        existing.latitude = p.latitude;
+                    }
+                    if existing.longitude.is_none() {
+                        existing.longitude = p.longitude;
+                    }
+                })
+                .or_insert(p);
+        }
+        merged.into_values().collect()
+    } else {
+        places.into_values().collect()
+    };
+
     out.sort_by(|a, b| {
-        b.arrivals
-            .cmp(&a.arrivals)
+        b.pinned_home
+            .cmp(&a.pinned_home)
+            .then_with(|| b.arrivals.cmp(&a.arrivals))
             .then_with(|| b.charge_count.cmp(&a.charge_count))
             .then_with(|| b.total_stay_hours.total_cmp(&a.total_stay_hours))
             .then_with(|| a.name.cmp(&b.name))

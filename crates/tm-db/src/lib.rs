@@ -3,6 +3,7 @@ pub mod analytics;
 pub mod batcher;
 pub mod close_drive;
 pub mod error;
+pub mod extensions;
 pub mod grafana_engine;
 pub mod maintenance;
 pub mod migrate;

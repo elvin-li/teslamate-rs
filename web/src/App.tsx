@@ -592,6 +592,10 @@ export function App() {
       : section === 'dashboards'
       ? dashUid === 'monthly-report'
         ? t(lang, 'nav.monthly_report')
+        : dashUid === 'journeys'
+        ? t(lang, 'nav.journeys')
+        : dashUid === 'year-review'
+        ? t(lang, 'nav.year_review')
         : translateDashboardTitle(lang, dashByUid.get(dashUid)?.title || dashUid)
       : section === 'geofences'
       ? t(lang, 'nav.geofences')
@@ -616,6 +620,7 @@ export function App() {
           carId={activeCarId}
           cars={boot.cars}
           settings={boot.settings}
+          prefs={boot.feature_prefs}
           lang={lang}
           showDashboardSelect={navLayout === 'classic'}
           initialVars={dashInit?.uid === dashUid ? dashInit.vars : undefined}
@@ -719,6 +724,26 @@ export function App() {
                       >
                         {t(lang, 'nav.monthly_report')}
                       </a>
+                      {boot.feature_prefs?.journeys_enabled !== false && (
+                        <a
+                          class={`navbar-item ${
+                            section === 'dashboards' && dashUid === 'journeys' ? 'is-active' : ''
+                          }`}
+                          onClick={() => openDashboard('journeys')}
+                        >
+                          {t(lang, 'nav.journeys')}
+                        </a>
+                      )}
+                      {boot.feature_prefs?.year_review_enabled !== false && (
+                        <a
+                          class={`navbar-item ${
+                            section === 'dashboards' && dashUid === 'year-review' ? 'is-active' : ''
+                          }`}
+                          onClick={() => openDashboard('year-review')}
+                        >
+                          {t(lang, 'nav.year_review')}
+                        </a>
+                      )}
                       <hr class="navbar-divider" />
                       {sidebarDashboards.map((d) => (
                         <a
@@ -888,6 +913,28 @@ export function App() {
               <NavIcon name="report" size={16} />
               <span class="tm-nav-label">{t(lang, 'nav.monthly_report')}</span>
             </button>
+            {boot.feature_prefs?.journeys_enabled !== false && (
+              <button
+                type="button"
+                class={`tm-nav-item ${section === 'dashboards' && dashUid === 'journeys' ? 'is-active' : ''}`}
+                title={t(lang, 'nav.journeys')}
+                onClick={() => openDashboard('journeys')}
+              >
+                <NavIcon name="map" size={16} />
+                <span class="tm-nav-label">{t(lang, 'nav.journeys')}</span>
+              </button>
+            )}
+            {boot.feature_prefs?.year_review_enabled !== false && (
+              <button
+                type="button"
+                class={`tm-nav-item ${section === 'dashboards' && dashUid === 'year-review' ? 'is-active' : ''}`}
+                title={t(lang, 'nav.year_review')}
+                onClick={() => openDashboard('year-review')}
+              >
+                <NavIcon name="calendar" size={16} />
+                <span class="tm-nav-label">{t(lang, 'nav.year_review')}</span>
+              </button>
+            )}
           </div>
 
           <div class="tm-nav-group">

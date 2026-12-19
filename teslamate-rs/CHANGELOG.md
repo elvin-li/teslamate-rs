@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.0
+
+- **Modular Feature Suite (All Independently Toggleable in Settings → Features)**:
+  - **Persisted Feature Flags (`public.tm_feature_prefs`)**: Every optional module can be toggled on or off live from PostgreSQL with no restart required. Security-sensitive services (`mcp_enabled`, `web_push_enabled`) default to `false` (OFF).
+  - **Re-Park / Reposition Drive Collapsing**: Fold short moves occurring shortly after parking (configurable gap minutes & max distance km) into the preceding drive/arrival count across Home, Drives list, Monthly Report, Year in Review, and Frequent Places while preserving exact totals for distance, duration, and energy.
+  - **Home Cockpit Enhancements**: Interactive 24h Day Timeline drawer (state bar, wakeup counts, clickable drive/charge segments), 90-day Temperature & Efficiency summary card, TPMS low-pressure alert badge with `7d`/`30d`/`90d` history shortcuts, and customizable Bento card ordering (`↑`/`↓`).
+  - **Multi-Leg Journeys & Auto-Suggestions**: Group consecutive drives into named journeys (`tm_journeys` / `tm_journey_drives`) with aggregated stats, charging totals, route map preview, edit/delete, and automatic multi-leg trip suggestions.
+  - **Year in Review & Battery Degradation Forecast**: Annual recap view with active days, longest streak, 12-month charts, charging split, records, top places, and annual battery snapshot; Battery Health dashboard forecast strip showing `%/year`, `%/10k km`, 100k/200k km capacity projections, and 80% SoH estimate.
+  - **Frequent Places Customizations**: Pin Home at top, hide places, rename/merge places by custom alias, and override charging category (`auto`/`home`/`supercharger`/`other`) across Monthly Report and Year in Review (`tm_place_overrides`).
+  - **Cached Weather (`Open-Meteo` ~0.1° Grid)**: Fetches and caches hourly weather per rounded grid cell (`tm_weather_cache`) without sending exact coordinates.
+  - **Portrait PNG Share Cards**: Pure HTML5 Canvas (`1080 × 1620`) recap cards with route silhouettes and mini bar charts for Drive Details, Journeys, Monthly Report, and Year in Review, supporting download and Web Share API.
+  - **Read-Only MCP Server (`POST /mcp`)**: Stateless JSON-RPC 2.0 Streamable HTTP endpoint (default OFF) with 8 read-only tools, strict Bearer token / Basic Auth enforcement, automatic VIN and GPS coordinate stripping, and 50-item list caps.
+  - **Pure-Rust Web Push Notifications**: Zero-OpenSSL VAPID ES256 + RFC 8291 `aes128gcm` push encryption (`ring 0.17`) with HTTPS/SSRF endpoint validation, minimal `sw.js` service worker, event-driven drive completion summaries, monthly report reminders on the 1st, and optional parking drain alerts.
+  - **Multi-Device Read-Only Tokens & One-Time Pairing Codes**: SHA-256 hashed scoped tokens (`readonly` / `mcp`) with per-device revocation, least-privilege route enforcement, and rate-limited expiring pairing codes (`POST /api/auth/pair/redeem`).
+  - **Collapsible Settings Sections**: Persistent expand/collapse state across General, Account, Features, and Advanced settings tabs.
+- **API & Deployment**:
+  - Serialized `rust_decimal::Decimal` API fields as JSON numbers (`serde-float`) with defensive frontend numeric coercion.
+  - Added optional `--http-unix-socket` / `HTTP_UNIX_SOCKET` listener support for reverse-proxy deployments without opening a local TCP port.
+
 ## 0.8.2
 
 - **Core & Data Integrity (`system-review.md` 10 Fixes)**:

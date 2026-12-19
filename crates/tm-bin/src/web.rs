@@ -27,10 +27,18 @@ use tm_db::accounts::{
 };
 use tm_db::analytics::{
     DrivesFilter, HomeSummaryResponse, fetch_drive_gpx_page, get_battery_health_v2,
-    get_charge_telemetry, get_drive_gpx_meta, get_drive_speed_bands, get_drive_telemetry,
-    get_footprint, get_frequent_places, get_home_summary, get_monthly_report, list_charges,
-    list_drives, list_drives_picker, list_incomplete_records, summarize_charge_rows,
-    update_charge_cost,
+    get_charge_telemetry, get_day_timeline, get_drive_gpx_meta, get_drive_speed_bands,
+    get_drive_telemetry, get_efficiency_by_temp_range, get_footprint, get_frequent_places_ext,
+    get_home_summary_ext, get_monthly_report_ext, list_charges, list_drives, list_drives_picker,
+    list_incomplete_records, summarize_charge_rows, update_charge_cost,
+};
+use tm_db::extensions::{
+    FeaturePrefs, FeaturePrefsPatch, JourneyPatch, PlaceOverrideInput,
+    collapse_repark_drive_rows, create_device_token, create_journey, create_pairing_code,
+    delete_journey, delete_pairing_code, delete_place_override, delete_push_sub,
+    get_journey_route, get_year_review, list_device_tokens, list_journeys, list_pairing_codes,
+    list_push_subs, patch_feature_prefs, redeem_pairing_code, revoke_device_token,
+    suggest_journeys, update_journey, upsert_place_override, upsert_push_sub,
 };
 use tm_db::maintenance::{
     MaintenanceReport, MergeCarsResult, MergeChargesResult, MergeDrivesResult, delete_charges,
@@ -132,6 +140,39 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/cloud-backup/snapshots/{id}/download", get(cloud_snapshot_download))
         .route("/api/cloud-backup/snapshots/{id}", delete(cloud_snapshot_delete))
         .route("/api/cloud-backup/prune", post(cloud_prune))
+        .route("/api/feature-prefs", get(feature_prefs_get).patch(feature_prefs_patch))
+        .route("/api/timeline", get(day_timeline))
+        .route("/api/efficiency-temp", get(efficiency_temp))
+        .route("/api/year-review", get(year_review))
+        .route("/api/journeys", get(journeys_list).post(journeys_create))
+        .route("/api/journeys/suggestions", get(journeys_suggestions))
+        .route(
+            "/api/journeys/{id}",
+            patch(journeys_update).delete(journeys_delete),
+        )
+        .route("/api/journeys/{id}/route", get(journeys_route))
+        .route("/api/places/override", put(places_override_put))
+        .route("/api/places/override/{loc_key}", delete(places_override_delete))
+        .route("/api/weather", get(weather_lookup))
+        .route(
+            "/api/device-tokens",
+            get(device_tokens_list).post(device_tokens_create),
+        )
+        .route("/api/device-tokens/{id}", delete(device_tokens_revoke))
+        .route("/api/device-tokens/pairing-codes", post(pairing_codes_create))
+        .route(
+            "/api/device-tokens/pairing-codes/{id}",
+            delete(pairing_codes_delete),
+        )
+        .route("/api/auth/pair/redeem", post(pairing_redeem))
+        .route("/api/push/config", get(push_config_get))
+        .route("/api/push/subscribe", post(push_subscribe))
+        .route("/api/push/subscriptions/{id}", delete(push_sub_delete))
+        .route("/api/push/test", post(push_send_test))
+        .route(
+            "/mcp",
+            post(crate::mcp::mcp_handler).get(crate::mcp::mcp_method_not_allowed),
+        )
         .route("/ws/live", get(ws_live))
         .fallback(assets::serve_static)
         .layer(middleware::from_fn(compress_api_json))
@@ -232,31 +273,71 @@ fn unauthorized_response() -> Response {
 
 async fn optional_basic_auth(
     State(state): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
+    let path = req.uri().path().to_owned();
+    let method = req.method().clone();
+    if matches!(
+        path.as_str(),
+        "/health"
+            | "/health/ready"
+            | "/api/health"
+            | "/api/health/ready"
+            | "/api/auth/pair/redeem"
+            | "/mcp"
+            | "/sw.js"
+    ) {
+        return next.run(req).await;
+    }
+
+    // Check Bearer device token first (enforced even if Basic Auth is unset)
+    let auth_hdr = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if let Some(ref raw_hdr) = auth_hdr
+        && let Some(bearer) = crate::device_auth::extract_bearer_token(raw_hdr)
+    {
+        let prefs = state.feature_prefs.read().await.clone();
+        if !prefs.device_tokens_enabled {
+            return (StatusCode::FORBIDDEN, "Device tokens disabled").into_response();
+        }
+        let hash = crate::device_auth::sha256_hex(bearer.as_bytes());
+        match tm_db::extensions::verify_device_token_hash(&state.pool, &hash).await {
+            Ok(Some((token_id, _, scope))) => {
+                if !crate::device_auth::is_allowed_for_token(
+                    &method,
+                    &path,
+                    &scope,
+                    prefs.mcp_enabled,
+                ) {
+                    return (StatusCode::FORBIDDEN, "Token scope denied").into_response();
+                }
+                req.extensions_mut()
+                    .insert(crate::device_auth::AuthPrincipal::ReadOnlyToken {
+                        token_id,
+                        scope,
+                    });
+                return next.run(req).await;
+            }
+            _ => return unauthorized_response(),
+        }
+    }
+
     let Some(expected_pass) = state
         .config
         .auth_password
         .as_deref()
         .filter(|s| !s.is_empty())
     else {
+        req.extensions_mut()
+            .insert(crate::device_auth::AuthPrincipal::Admin);
         return next.run(req).await;
     };
 
-    let path = req.uri().path();
-    if matches!(
-        path,
-        "/health" | "/health/ready" | "/api/health" | "/api/health/ready"
-    ) {
-        return next.run(req).await;
-    }
-
-    let Some(auth_val) = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
+    let Some(auth_val) = auth_hdr.as_deref() else {
         return unauthorized_response();
     };
     if auth_val.len() < 6 || !auth_val.as_bytes()[..6].eq_ignore_ascii_case(b"basic ") {
@@ -282,6 +363,8 @@ async fn optional_basic_auth(
     let user_ok = ct_eq(user, expected_user.as_bytes());
     let pass_ok = ct_eq(pass, expected_pass.as_bytes());
     if user_ok & pass_ok {
+        req.extensions_mut()
+            .insert(crate::device_auth::AuthPrincipal::Admin);
         next.run(req).await
     } else {
         unauthorized_response()
@@ -507,7 +590,14 @@ async fn build_account_summaries(state: &AppState) -> Vec<AccountSummary> {
     out
 }
 
-async fn bootstrap(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
+async fn bootstrap(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> ApiRes<serde_json::Value> {
+    let is_readonly = matches!(
+        req.extensions().get::<crate::device_auth::AuthPrincipal>(),
+        Some(crate::device_auth::AuthPrincipal::ReadOnlyToken { .. })
+    );
     let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
     let cars = list_cars_with_settings(&state.pool).await.map_err(db_err)?;
     let geofences = list_geofences(&state.pool).await.map_err(db_err)?;
@@ -516,9 +606,26 @@ async fn bootstrap(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Val
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
-    let token_status = build_token_status(&state).await;
-    let accounts = build_account_summaries(&state).await;
     let mqtt_status = state.mqtt_status.snapshot().await;
+    let feature_prefs = state.feature_prefs.read().await.clone();
+    let (token_status, accounts, auth_role) = if is_readonly {
+        (
+            serde_json::json!({
+                "has_tokens": false,
+                "encryption_configured": false,
+                "access_expires_unix": null,
+                "updated_at": null
+            }),
+            serde_json::json!([]),
+            "readonly",
+        )
+    } else {
+        (
+            serde_json::to_value(build_token_status(&state).await).unwrap_or_default(),
+            serde_json::to_value(build_account_summaries(&state).await).unwrap_or_default(),
+            "admin",
+        )
+    };
 
     Ok(Json(serde_json::json!({
         "settings": settings,
@@ -528,6 +635,8 @@ async fn bootstrap(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Val
         "token_status": token_status,
         "accounts": accounts,
         "mqtt_status": mqtt_status,
+        "feature_prefs": feature_prefs,
+        "auth_role": auth_role,
     })))
 }
 
@@ -602,6 +711,7 @@ struct DrivesQuery {
     min_speed: Option<Decimal>,
     efficiency: Option<String>,
     include_reduced_range: Option<bool>,
+    collapse_reparks: Option<bool>,
 }
 
 fn parse_csv_i32_list(single: Option<i32>, multi: Option<&str>) -> Option<Vec<i32>> {
@@ -704,7 +814,7 @@ async fn fetch_drives_rows(
 ) -> Result<Vec<tm_db::analytics::DriveListRow>, (StatusCode, String)> {
     let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
     let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
-    list_drives(
+    let rows = list_drives(
         &state.pool,
         &DrivesFilter {
             car_id: q.car_id,
@@ -733,7 +843,21 @@ async fn fetch_drives_rows(
         },
     )
     .await
-    .map_err(db_err)
+    .map_err(db_err)?;
+
+    let prefs = state.feature_prefs.read().await.clone();
+    if q.collapse_reparks != Some(false)
+        && let Some((gap, km)) = prefs.repark_params()
+    {
+        Ok(collapse_repark_drive_rows(
+            rows,
+            gap,
+            km,
+            settings.unit_of_length,
+        ))
+    } else {
+        Ok(rows)
+    }
 }
 
 async fn drives_list(
@@ -1286,14 +1410,16 @@ async fn home_summary(
     Query(q): Query<CarIdQuery>,
 ) -> ApiRes<HomeSummaryResponse> {
     let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let prefs = state.feature_prefs.read().await.clone();
     let (from, to) = parse_list_bounds(None, None, Some("30d"));
-    let summary = get_home_summary(
+    let summary = get_home_summary_ext(
         &state.pool,
         q.car_id,
         from,
         to,
         settings.unit_of_length,
         settings.preferred_range,
+        prefs.repark_params(),
     )
     .await
     .map_err(db_err)?;
@@ -1340,10 +1466,18 @@ async fn monthly_report(
     Query(q): Query<ReportQuery>,
 ) -> ApiRes<tm_db::analytics::MonthlyReport> {
     let tz_offset = q.tz_offset.unwrap_or(0);
+    let prefs = state.feature_prefs.read().await.clone();
     let (month, _, _) = resolve_month_bounds(q.month.as_deref(), tz_offset);
-    let res = get_monthly_report(&state.pool, q.car_id, &month, tz_offset)
-        .await
-        .map_err(db_err)?;
+    let res = get_monthly_report_ext(
+        &state.pool,
+        q.car_id,
+        &month,
+        tz_offset,
+        prefs.repark_params(),
+        prefs.places_custom_enabled,
+    )
+    .await
+    .map_err(db_err)?;
     Ok(Json(res))
 }
 
@@ -1376,12 +1510,14 @@ struct PlacesQuery {
     month: Option<String>,
     tz_offset: Option<i32>,
     limit: Option<usize>,
+    include_hidden: Option<bool>,
 }
 
 async fn frequent_places(
     State(state): State<Arc<AppState>>,
     Query(q): Query<PlacesQuery>,
 ) -> ApiRes<Vec<tm_db::analytics::FrequentPlace>> {
+    let prefs = state.feature_prefs.read().await.clone();
     let now = Utc::now().naive_utc();
     let since = if q.month.as_deref().is_some_and(|m| !m.trim().is_empty()) {
         let (_, from_utc, _) = resolve_month_bounds(q.month.as_deref(), q.tz_offset.unwrap_or(0));
@@ -1397,10 +1533,457 @@ async fn frequent_places(
         }
     };
     let lim = q.limit.unwrap_or(25).clamp(1, 200) as i64;
-    let rows = get_frequent_places(&state.pool, q.car_id, since, lim)
+    let rows = get_frequent_places_ext(
+        &state.pool,
+        q.car_id,
+        since,
+        None,
+        lim,
+        prefs.repark_params(),
+        prefs.places_custom_enabled,
+        q.include_hidden.unwrap_or(false),
+    )
+    .await
+    .map_err(db_err)?;
+    Ok(Json(rows))
+}
+
+// ---------------------------------------------------------------------------
+// Feature Prefs, Day Timeline, Temp Efficiency, Year Review, Journeys,
+// Places Overrides, Weather, Device Tokens & Web Push Handlers
+// ---------------------------------------------------------------------------
+
+async fn feature_prefs_get(State(state): State<Arc<AppState>>) -> ApiRes<FeaturePrefs> {
+    let cur = state.feature_prefs.read().await.clone();
+    Ok(Json(cur))
+}
+
+async fn feature_prefs_patch(
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<FeaturePrefsPatch>,
+) -> ApiRes<FeaturePrefs> {
+    let updated = patch_feature_prefs(&state.pool, &patch)
         .await
         .map_err(db_err)?;
-    Ok(Json(rows))
+    *state.feature_prefs.write().await = updated.clone();
+    Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+struct TimelineQuery {
+    car_id: i16,
+    date: Option<String>,
+    tz_offset: Option<i32>,
+}
+
+async fn day_timeline(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<TimelineQuery>,
+) -> ApiRes<tm_db::analytics::DayTimeline> {
+    if !state.feature_prefs.read().await.home_day_timeline_enabled {
+        return Err((StatusCode::NOT_FOUND, "Day timeline is disabled".to_owned()));
+    }
+    let tz = q.tz_offset.unwrap_or(0);
+    let local_today = (Utc::now().naive_utc() + chrono::Duration::minutes(i64::from(tz))).date();
+    let date = q
+        .date
+        .as_deref()
+        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+        .unwrap_or(local_today);
+    let tl = get_day_timeline(&state.pool, q.car_id, date, tz)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(tl))
+}
+
+#[derive(Deserialize)]
+struct EffTempQuery {
+    car_id: i16,
+    range: Option<String>,
+}
+
+async fn efficiency_temp(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<EffTempQuery>,
+) -> ApiRes<Vec<tm_db::analytics::EfficiencyTempBin>> {
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let bounds = if q.range.as_deref().is_some_and(|r| r != "all") {
+        Some(parse_list_bounds(None, None, q.range.as_deref()))
+    } else {
+        None
+    };
+    let bins = get_efficiency_by_temp_range(&state.pool, q.car_id, settings.preferred_range, bounds)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(bins))
+}
+
+#[derive(Deserialize)]
+struct YearReviewQuery {
+    car_id: i16,
+    year: Option<i32>,
+    tz_offset: Option<i32>,
+}
+
+async fn year_review(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<YearReviewQuery>,
+) -> ApiRes<tm_db::extensions::YearReviewReport> {
+    let prefs = state.feature_prefs.read().await.clone();
+    if !prefs.year_review_enabled {
+        return Err((StatusCode::NOT_FOUND, "Year in Review is disabled".to_owned()));
+    }
+    let rep = get_year_review(
+        &state.pool,
+        q.car_id,
+        q.year,
+        q.tz_offset.unwrap_or(0),
+        prefs.repark_params(),
+        prefs.places_custom_enabled,
+    )
+    .await
+    .map_err(db_err)?;
+    Ok(Json(rep))
+}
+
+async fn journeys_list(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CarIdQuery>,
+) -> ApiRes<Vec<tm_db::extensions::JourneySummary>> {
+    if !state.feature_prefs.read().await.journeys_enabled {
+        return Err((StatusCode::NOT_FOUND, "Journeys feature is disabled".to_owned()));
+    }
+    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let list = list_journeys(
+        &state.pool,
+        q.car_id,
+        settings.unit_of_length,
+        settings.preferred_range,
+    )
+    .await
+    .map_err(db_err)?;
+    Ok(Json(list))
+}
+
+#[derive(Deserialize)]
+struct JourneySuggestQuery {
+    car_id: i16,
+    max_gap_hours: Option<u32>,
+    min_total_km: Option<f64>,
+}
+
+async fn journeys_suggestions(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<JourneySuggestQuery>,
+) -> ApiRes<Vec<tm_db::extensions::JourneySuggestion>> {
+    if !state.feature_prefs.read().await.journeys_enabled {
+        return Err((StatusCode::NOT_FOUND, "Journeys feature is disabled".to_owned()));
+    }
+    let list = suggest_journeys(
+        &state.pool,
+        q.car_id,
+        q.max_gap_hours.unwrap_or(6),
+        q.min_total_km.unwrap_or(20.0),
+    )
+    .await
+    .map_err(db_err)?;
+    Ok(Json(list))
+}
+
+#[derive(Deserialize)]
+struct CreateJourneyBody {
+    car_id: i16,
+    title: String,
+    #[serde(default)]
+    notes: String,
+    drive_ids: Vec<i32>,
+}
+
+async fn journeys_create(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CreateJourneyBody>,
+) -> ApiRes<serde_json::Value> {
+    if !state.feature_prefs.read().await.journeys_enabled {
+        return Err((StatusCode::NOT_FOUND, "Journeys feature is disabled".to_owned()));
+    }
+    let id = create_journey(&state.pool, body.car_id, &body.title, &body.notes, &body.drive_ids)
+        .await
+        .map_err(|e| match e {
+            tm_db::DbError::Config(m) => (StatusCode::BAD_REQUEST, m),
+            other => db_err(other),
+        })?;
+    Ok(Json(serde_json::json!({ "id": id })))
+}
+
+async fn journeys_update(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+    Json(patch): Json<JourneyPatch>,
+) -> ApiRes<serde_json::Value> {
+    if !state.feature_prefs.read().await.journeys_enabled {
+        return Err((StatusCode::NOT_FOUND, "Journeys feature is disabled".to_owned()));
+    }
+    let ok = update_journey(&state.pool, id, &patch).await.map_err(|e| match e {
+        tm_db::DbError::Config(m) => (StatusCode::BAD_REQUEST, m),
+        other => db_err(other),
+    })?;
+    if !ok {
+        return Err((StatusCode::NOT_FOUND, "Journey not found".to_owned()));
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn journeys_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> ApiRes<serde_json::Value> {
+    let ok = delete_journey(&state.pool, id).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+async fn journeys_route(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> ApiRes<tm_db::extensions::JourneyRoute> {
+    let route = get_journey_route(&state.pool, id).await.map_err(db_err)?;
+    Ok(Json(route))
+}
+
+async fn places_override_put(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<PlaceOverrideInput>,
+) -> ApiRes<tm_db::extensions::PlaceOverride> {
+    if !state.feature_prefs.read().await.places_custom_enabled {
+        return Err((StatusCode::NOT_FOUND, "Place customization is disabled".to_owned()));
+    }
+    let row = upsert_place_override(&state.pool, &input)
+        .await
+        .map_err(|e| match e {
+            tm_db::DbError::Config(m) => (StatusCode::BAD_REQUEST, m),
+            other => db_err(other),
+        })?;
+    Ok(Json(row))
+}
+
+async fn places_override_delete(
+    State(state): State<Arc<AppState>>,
+    Path(loc_key): Path<String>,
+) -> ApiRes<serde_json::Value> {
+    let ok = delete_place_override(&state.pool, &loc_key)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+#[derive(Deserialize)]
+struct WeatherQuery {
+    lat: f64,
+    lon: f64,
+    ts_ms: i64,
+}
+
+async fn weather_lookup(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<WeatherQuery>,
+) -> ApiRes<Option<tm_db::extensions::WeatherPoint>> {
+    let point = crate::weather::fetch_or_get_weather(&state, q.lat, q.lon, q.ts_ms).await;
+    Ok(Json(point))
+}
+
+async fn device_tokens_list(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
+    let tokens = list_device_tokens(&state.pool).await.map_err(db_err)?;
+    let pairing_codes = list_pairing_codes(&state.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({
+        "tokens": tokens,
+        "pairing_codes": pairing_codes,
+    })))
+}
+
+#[derive(Deserialize)]
+struct CreateDeviceTokenBody {
+    label: String,
+    #[serde(default = "default_readonly_scope")]
+    scope: String,
+    expires_days: Option<i64>,
+}
+
+fn default_readonly_scope() -> String {
+    "readonly".to_owned()
+}
+
+async fn device_tokens_create(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CreateDeviceTokenBody>,
+) -> ApiRes<serde_json::Value> {
+    if !state.feature_prefs.read().await.device_tokens_enabled {
+        return Err((StatusCode::FORBIDDEN, "Device tokens are disabled".to_owned()));
+    }
+    let (plain, prefix, hash) = crate::device_auth::generate_device_token();
+    let expires_at = body
+        .expires_days
+        .filter(|&d| d > 0 && d <= 3650)
+        .map(|d| Utc::now().naive_utc() + chrono::Duration::days(d));
+    let summary = create_device_token(&state.pool, &body.label, &body.scope, &prefix, &hash, expires_at)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(serde_json::json!({
+        "token": plain,
+        "meta": summary,
+    })))
+}
+
+async fn device_tokens_revoke(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> ApiRes<serde_json::Value> {
+    let ok = revoke_device_token(&state.pool, id).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+#[derive(Deserialize)]
+struct CreatePairingCodeBody {
+    label: String,
+    #[serde(default = "default_readonly_scope")]
+    scope: String,
+    ttl_minutes: Option<i64>,
+}
+
+async fn pairing_codes_create(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CreatePairingCodeBody>,
+) -> ApiRes<serde_json::Value> {
+    if !state.feature_prefs.read().await.device_tokens_enabled {
+        return Err((StatusCode::FORBIDDEN, "Device tokens are disabled".to_owned()));
+    }
+    let (code, hash) = crate::device_auth::generate_pairing_code();
+    let ttl = body.ttl_minutes.unwrap_or(15).clamp(1, 1440);
+    let expires_at = Utc::now().naive_utc() + chrono::Duration::minutes(ttl);
+    let meta = create_pairing_code(&state.pool, &body.label, &body.scope, &hash, expires_at)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(serde_json::json!({
+        "code": code,
+        "meta": meta,
+    })))
+}
+
+async fn pairing_codes_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> ApiRes<serde_json::Value> {
+    let ok = delete_pairing_code(&state.pool, id).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+#[derive(Deserialize)]
+struct RedeemPairingBody {
+    code: String,
+}
+
+async fn pairing_redeem(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RedeemPairingBody>,
+) -> ApiRes<serde_json::Value> {
+    if !state.feature_prefs.read().await.device_tokens_enabled {
+        return Err((StatusCode::FORBIDDEN, "Device pairing is disabled".to_owned()));
+    }
+    if !state.pair_limiter.lock().await.allow() {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "Too many pairing attempts".to_owned()));
+    }
+    let norm = crate::device_auth::normalize_pairing_code(&body.code);
+    if norm.len() != 8 {
+        return Err((StatusCode::BAD_REQUEST, "Invalid pairing code format".to_owned()));
+    }
+    let chash = crate::device_auth::sha256_hex(norm.as_bytes());
+    let (plain, prefix, thash) = crate::device_auth::generate_device_token();
+    let Some(meta) = redeem_pairing_code(&state.pool, &chash, &prefix, &thash)
+        .await
+        .map_err(db_err)?
+    else {
+        return Err((StatusCode::UNAUTHORIZED, "Pairing code invalid or expired".to_owned()));
+    };
+    Ok(Json(serde_json::json!({
+        "token": plain,
+        "meta": meta,
+    })))
+}
+
+async fn push_config_get(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
+    let pub_key = crate::web_push::ensure_vapid_public_key(&state)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let subs = list_push_subs(&state.pool).await.map_err(db_err)?;
+    let safe_subs: Vec<serde_json::Value> = subs
+        .into_iter()
+        .map(|s| {
+            let host = url::Url::parse(&s.endpoint)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned());
+            serde_json::json!({
+                "id": s.id,
+                "endpoint_host": host,
+                "label": s.label,
+                "car_id": s.car_id,
+                "enabled": s.enabled,
+                "created_at": s.created_at,
+                "last_sent_at": s.last_sent_at,
+                "last_error": s.last_error,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "vapid_public_key": pub_key,
+        "subscriptions": safe_subs,
+    })))
+}
+
+#[derive(Deserialize)]
+struct PushSubscribeBody {
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+    #[serde(default)]
+    label: String,
+    car_id: Option<i16>,
+}
+
+async fn push_subscribe(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PushSubscribeBody>,
+) -> ApiRes<serde_json::Value> {
+    crate::web_push::validate_push_endpoint(&body.endpoint)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let row = upsert_push_sub(
+        &state.pool,
+        &body.endpoint,
+        &body.p256dh,
+        &body.auth,
+        &body.label,
+        body.car_id,
+    )
+    .await
+    .map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "id": row.id, "ok": true })))
+}
+
+async fn push_sub_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> ApiRes<serde_json::Value> {
+    let ok = delete_push_sub(&state.pool, id).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+async fn push_send_test(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
+    let payload = crate::web_push::PushPayload {
+        title: "TeslaMate-RS".to_owned(),
+        body: "Test Web Push notification succeeded.".to_owned(),
+        url: "/#/".to_owned(),
+        tag: "test-push".to_owned(),
+    };
+    let results = crate::web_push::send_push_to_all(&state, None, &payload, true).await;
+    Ok(Json(serde_json::json!({ "results": results })))
 }
 
 #[derive(Serialize)]
@@ -2929,6 +3512,10 @@ mod tests {
             backup_message: Arc::new(RwLock::new(None)),
             cloud_progress: Arc::new(RwLock::new(CloudBackupProgress::default())),
             grafana: Arc::new(GrafanaStore::load(None)),
+            feature_prefs: Arc::new(RwLock::new(FeaturePrefs::default())),
+            pair_limiter: Arc::new(tokio::sync::Mutex::new(
+                crate::device_auth::PairingRateLimiter::default(),
+            )),
         });
 
         build_router(state)
@@ -3229,5 +3816,18 @@ mod tests {
         assert_eq!(query.0.car_id, 1);
         assert_eq!(query.0.min_dist, Some(Decimal::new(55, 1)));
         assert_eq!(query.0.min_speed, Some(Decimal::from(30)));
+    }
+
+    #[tokio::test]
+    async fn mcp_endpoint_returns_404_when_disabled() {
+        let app = make_test_router();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 }

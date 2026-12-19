@@ -1924,3 +1924,245 @@ async fn system_review_regressions_hold() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn v09_extensions_feature_prefs_journeys_places_tokens_and_year_review() {
+    use chrono::Datelike;
+    use rust_decimal::prelude::FromPrimitive;
+    use tm_db::analytics::{get_frequent_places_ext, get_home_summary_ext, get_monthly_report_ext};
+    use tm_db::extensions::{
+        FeaturePrefsPatch, PlaceOverrideInput, WeatherCacheRow, create_journey,
+        create_pairing_code, delete_journey, delete_place_override, ensure_extensions_schema,
+        get_cached_weather, get_feature_prefs, get_journey_route, get_year_review, list_journeys,
+        patch_feature_prefs, redeem_pairing_code, revoke_device_token, suggest_journeys,
+        update_journey, upsert_place_override, upsert_weather_batch, verify_device_token_hash,
+    };
+
+    let pool = reset_test_db().await;
+    run_migrations(&pool).await.expect("migrations");
+    let before_migs: (i64,) = sqlx::query_as("SELECT count(*) FROM public.schema_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Idempotent schema init never touches public.schema_migrations
+    ensure_extensions_schema(&pool).await.expect("ext schema 1");
+    ensure_extensions_schema(&pool).await.expect("ext schema 2");
+    let after_migs: (i64,) = sqlx::query_as("SELECT count(*) FROM public.schema_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(before_migs.0, after_migs.0);
+
+    // Feature prefs defaults & sanitization
+    let defaults = get_feature_prefs(&pool).await.unwrap();
+    assert!(!defaults.mcp_enabled);
+    assert!(!defaults.web_push_enabled);
+    assert!(defaults.repark_collapse_enabled);
+    let patched = patch_feature_prefs(
+        &pool,
+        &FeaturePrefsPatch {
+            mcp_enabled: Some(true),
+            repark_max_gap_min: Some(99),
+            home_card_order: Some(vec!["activity".into(), "kpis".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(patched.mcp_enabled);
+    assert_eq!(patched.repark_max_gap_min, 60);
+    assert_eq!(patched.home_card_order, vec!["activity", "kpis", "temp_efficiency"]);
+
+    // Seed car, geofences, drives, charges
+    let cid = upsert_car(
+        &pool,
+        &CarUpsert {
+            eid: 9001,
+            vid: 9001,
+            vin: "TESTV09VIN0000001".to_owned(),
+            name: Some("Suite Car".to_owned()),
+            model: Some("Y".to_owned()),
+            trim_badging: None,
+            marketing_name: None,
+            exterior_color: None,
+            wheel_type: None,
+            spoiler_type: None,
+        },
+    )
+    .await
+    .unwrap()
+    .car
+    .id;
+    let gf_home = create_geofence(
+        &pool,
+        &GeofenceInput {
+            name: "Home Base".to_owned(),
+            latitude: Decimal::new(312304, 4),
+            longitude: Decimal::new(1214737, 4),
+            radius: 150,
+            cost_per_unit: Some(Decimal::new(50, 2)),
+            session_fee: None,
+            billing_type: BillingType::PerKwh,
+        },
+    )
+    .await
+    .unwrap();
+    let gf_sc = create_geofence(
+        &pool,
+        &GeofenceInput {
+            name: "Mall Lot".to_owned(),
+            latitude: Decimal::new(312504, 4),
+            longitude: Decimal::new(1214937, 4),
+            radius: 150,
+            cost_per_unit: None,
+            session_fee: None,
+            billing_type: BillingType::PerKwh,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Two-leg journey (>20 km) + one tiny reposition drive 2 min after leg 1
+    let mut batcher = PositionBatcher::new(pool.clone());
+    let base_day = Utc::now().date_naive() - chrono::Duration::days(5);
+    let d1_s = base_day.and_hms_opt(8, 0, 0).unwrap();
+    let d1_e = base_day.and_hms_opt(8, 30, 0).unwrap();
+    let d2_s = base_day.and_hms_opt(8, 32, 0).unwrap();
+    let d2_e = base_day.and_hms_opt(8, 34, 0).unwrap();
+    let d3_s = base_day.and_hms_opt(10, 0, 0).unwrap();
+    let d3_e = base_day.and_hms_opt(10, 40, 0).unwrap();
+
+    let d1 = start_drive(&pool, cid, d1_s).await.unwrap();
+    let p1a = batcher.insert_immediate(sample_pos(cid, Some(d1), d1_s, 1000.0, 40, 10)).await.unwrap();
+    let p1b = batcher.insert_immediate(sample_pos(cid, Some(d1), d1_e, 1018.0, 0, 12)).await.unwrap();
+    sqlx::query("UPDATE public.drives SET end_date=$2, distance=18.0, duration_min=30, start_position_id=$3, end_position_id=$4, start_ideal_range_km=400, end_ideal_range_km=380, end_geofence_id=$5 WHERE id=$1")
+        .bind(d1).bind(d1_e).bind(p1a).bind(p1b).bind(gf_sc.id).execute(&pool).await.unwrap();
+
+    let d2 = start_drive(&pool, cid, d2_s).await.unwrap();
+    let p2a = batcher.insert_immediate(sample_pos(cid, Some(d2), d2_s, 1018.0, 10, 12)).await.unwrap();
+    let p2b = batcher.insert_immediate(sample_pos(cid, Some(d2), d2_e, 1018.2, 0, 12)).await.unwrap();
+    sqlx::query("UPDATE public.drives SET end_date=$2, distance=0.2, duration_min=2, start_position_id=$3, end_position_id=$4, start_ideal_range_km=380, end_ideal_range_km=379.5, end_geofence_id=$5 WHERE id=$1")
+        .bind(d2).bind(d2_e).bind(p2a).bind(p2b).bind(gf_sc.id).execute(&pool).await.unwrap();
+
+    let d3 = start_drive(&pool, cid, d3_s).await.unwrap();
+    let p3a = batcher.insert_immediate(sample_pos(cid, Some(d3), d3_s, 1018.2, 60, 12)).await.unwrap();
+    let p3b = batcher.insert_immediate(sample_pos(cid, Some(d3), d3_e, 1043.2, 0, 18)).await.unwrap();
+    sqlx::query("UPDATE public.drives SET end_date=$2, distance=25.0, duration_min=40, start_position_id=$3, end_position_id=$4, start_ideal_range_km=379.5, end_ideal_range_km=352, end_geofence_id=$5 WHERE id=$1")
+        .bind(d3).bind(d3_e).bind(p3a).bind(p3b).bind(gf_home.id).execute(&pool).await.unwrap();
+
+    // Seed 3 charging sessions spanning > 1000 km for battery projection fields
+    for (idx, (odo, end_km)) in [(1000.0_f64, 420.0_f64), (2500.0, 417.0), (4000.0, 414.0)].into_iter().enumerate() {
+        let cs = (base_day - chrono::Duration::days(30 - idx as i64 * 10)).and_hms_opt(22, 0, 0).unwrap();
+        let ce = cs + chrono::Duration::hours(2);
+        let cp_pos = batcher.insert_immediate(sample_pos(cid, None, cs, odo, 0, 10)).await.unwrap();
+        let cp = start_charging_process(&pool, cid, cp_pos, cs, None, Some(if idx == 0 { gf_sc.id } else { gf_home.id }))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE public.charging_processes SET end_date=$2, duration_min=120, charge_energy_added=20.0, charge_energy_used=21.0, start_battery_level=50, end_battery_level=80, end_ideal_range_km=$3, end_rated_range_km=$3, cost=10.0 WHERE id=$1")
+            .bind(cp.id).bind(ce).bind(Decimal::from_f64(end_km).unwrap()).execute(&pool).await.unwrap();
+    }
+
+    // Re-park collapsing preserves totals while reducing count
+    let from = (base_day - chrono::Duration::days(40)).and_hms_opt(0, 0, 0).unwrap();
+    let to = (base_day + chrono::Duration::days(2)).and_hms_opt(23, 59, 59).unwrap();
+    let raw_home = get_home_summary_ext(&pool, cid, from, to, LengthUnit::Km, PreferredRange::Ideal, None).await.unwrap();
+    let col_home = get_home_summary_ext(&pool, cid, from, to, LengthUnit::Km, PreferredRange::Ideal, Some((10, 1.0))).await.unwrap();
+    assert_eq!(raw_home.kpi_30d.drive_count, 3);
+    assert_eq!(col_home.kpi_30d.drive_count, 2);
+    assert!((raw_home.kpi_30d.total_distance - col_home.kpi_30d.total_distance).abs() < 1e-6);
+    assert!(col_home.battery.projected_100k_km_pct.is_some());
+    assert!(col_home.battery.projected_200k_km_pct.is_some());
+
+    // Place overrides: pin home, alias merge, charge category override
+    upsert_place_override(
+        &pool,
+        &PlaceOverrideInput {
+            loc_key: format!("gf:{}", gf_home.id),
+            custom_name: Some("My Home".to_owned()),
+            pinned_home: true,
+            hidden: false,
+            charge_category: "home".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    upsert_place_override(
+        &pool,
+        &PlaceOverrideInput {
+            loc_key: format!("gf:{}", gf_sc.id),
+            custom_name: None,
+            pinned_home: false,
+            hidden: false,
+            charge_category: "supercharger".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let places = get_frequent_places_ext(&pool, cid, None, None, 10, Some((10, 1.0)), true, false).await.unwrap();
+    assert_eq!(places[0].name, "My Home");
+    assert!(places[0].pinned_home);
+    let ym = base_day.format("%Y-%m").to_string();
+    let rep = get_monthly_report_ext(&pool, cid, &ym, 0, Some((10, 1.0)), true).await.unwrap();
+    assert_eq!(rep.overview.drive_count, 2);
+    assert!(delete_place_override(&pool, &format!("gf:{}", gf_sc.id)).await.unwrap());
+
+    // Journeys CRUD + suggestions
+    let sugs = suggest_journeys(&pool, cid, 6, 20.0).await.unwrap();
+    assert!(!sugs.is_empty());
+    let jid = create_journey(&pool, cid, "Morning Run", "test", &[d1, d3]).await.unwrap();
+    let jlist = list_journeys(&pool, cid, LengthUnit::Km, PreferredRange::Ideal).await.unwrap();
+    assert_eq!(jlist.len(), 1);
+    assert_eq!(jlist[0].drive_count, 2);
+    let route = get_journey_route(&pool, jid).await.unwrap();
+    assert!(!route.segments.is_empty());
+    assert!(update_journey(&pool, jid, &tm_db::extensions::JourneyPatch { title: Some("Updated Run".into()), notes: None, drive_ids: None }).await.unwrap());
+    assert!(delete_journey(&pool, jid).await.unwrap());
+
+    // Weather cache
+    let h = base_day.and_hms_opt(8, 0, 0).unwrap();
+    upsert_weather_batch(
+        &pool,
+        &[WeatherCacheRow {
+            grid_lat: 312,
+            grid_lon: 1215,
+            hour_utc: h,
+            temp_c: Some(21.5),
+            weather_code: Some(1),
+            precip_mm: Some(0.0),
+            wind_kmh: Some(12.0),
+        }],
+    )
+    .await
+    .unwrap();
+    let cached = get_cached_weather(&pool, 312, 1215, h).await.unwrap().unwrap();
+    assert_eq!(cached.condition, "clear");
+    assert_eq!(cached.temp_c, Some(21.5));
+
+    // Device tokens + one-time pairing code redeem
+    let exp = Utc::now().naive_utc() + chrono::Duration::minutes(15);
+    create_pairing_code(&pool, "Phone", "readonly", "codehash_test_1", exp)
+        .await
+        .unwrap();
+    let redeemed = redeem_pairing_code(&pool, "codehash_test_1", "tmrs_test123", "tokhash_test_1")
+        .await
+        .unwrap()
+        .expect("first redeem succeeds");
+    assert!(
+        redeem_pairing_code(&pool, "codehash_test_1", "tmrs_test456", "tokhash_test_2")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(verify_device_token_hash(&pool, "tokhash_test_1").await.unwrap().is_some());
+    assert!(revoke_device_token(&pool, redeemed.id).await.unwrap());
+    assert!(verify_device_token_hash(&pool, "tokhash_test_1").await.unwrap().is_none());
+
+    // Year in Review
+    let yr = get_year_review(&pool, cid, Some(base_day.year()), 0, Some((10, 1.0)), true).await.unwrap();
+    assert_eq!(yr.year, base_day.year());
+    assert!(yr.overview.distance_km >= 43.0);
+    assert_eq!(yr.monthly.len(), 12);
+
+    pool.close().await;
+}

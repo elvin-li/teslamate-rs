@@ -8,6 +8,8 @@ import {
   CloudBackupProgress,
   CloudProvider,
   CloudSnapshotManifest,
+  DEFAULT_FEATURE_PREFS,
+  FeaturePrefs,
   fetchImportStatus,
   GlobalSettings,
   grafanaApi,
@@ -17,6 +19,7 @@ import {
   triggerImport,
 } from '../lib/api';
 import { DataManagementView } from './DataManagementView';
+import { FeatureSettingsTab } from './FeatureSettingsTab';
 import { THEME_SWATCHES } from '../App';
 import { Lang, t, translateDashboardTitle } from '../lib/i18n';
 
@@ -39,7 +42,54 @@ interface Props {
   onUpdated: () => Promise<void>;
 }
 
-type SettingsTab = 'general' | 'account' | 'advanced';
+type SettingsTab = 'general' | 'account' | 'features' | 'advanced';
+
+function CollapsibleBox({
+  id,
+  title,
+  defaultOpen = true,
+  children,
+}: {
+  id: string;
+  title: string;
+  defaultOpen?: boolean;
+  children: any;
+}) {
+  const key = `tm-settings-fold:${id}`;
+  const [open, setOpen] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(key);
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+    } catch {
+      // ignore storage errors
+    }
+    return defaultOpen;
+  });
+  function toggle() {
+    const next = !open;
+    setOpen(next);
+    try {
+      localStorage.setItem(key, next ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return (
+    <div class="box mb-3">
+      <button
+        type="button"
+        class="tm-collapsible-head"
+        aria-expanded={open}
+        onClick={toggle}
+      >
+        <span class="title is-5 mb-0">{title}</span>
+        <span class="is-size-7 has-text-grey">{open ? '▾' : '▸'}</span>
+      </button>
+      {open && <div class="mt-3">{children}</div>}
+    </div>
+  );
+}
 
 function fmtBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -68,6 +118,12 @@ export function SettingsView({
 }: Props) {
   const [tab, setTab] = useState<SettingsTab>('general');
   const [gs, setGs] = useState<GlobalSettings>(bootstrap.settings);
+  const [featurePrefs, setFeaturePrefs] = useState<FeaturePrefs>(
+    bootstrap.feature_prefs || DEFAULT_FEATURE_PREFS
+  );
+  useEffect(() => {
+    if (bootstrap.feature_prefs) setFeaturePrefs(bootstrap.feature_prefs);
+  }, [bootstrap.feature_prefs]);
   const currentCar = bootstrap.cars.find((c) => c.car.id === selectedCarId) || bootstrap.cars[0];
   const [cs, setCs] = useState<CarSettings | null>(currentCar?.settings || null);
 
@@ -284,6 +340,11 @@ export function SettingsView({
               {t(lang, 'set.tab_auth')}
             </a>
           </li>
+          <li class={tab === 'features' ? 'is-active' : ''}>
+            <a role="tab" aria-selected={tab === 'features'} onClick={() => setTab('features')}>
+              {t(lang, 'set.tab_features')}
+            </a>
+          </li>
           <li class={tab === 'advanced' ? 'is-active' : ''}>
             <a role="tab" aria-selected={tab === 'advanced'} onClick={() => setTab('advanced')}>
               {t(lang, 'set.tab_advanced')}
@@ -321,8 +382,7 @@ export function SettingsView({
           )}
 
           {cs && (
-            <div class="box">
-              <h2 class="title is-5 mb-3">{t(lang, 'set.col_sleep')}</h2>
+            <CollapsibleBox id="gen-sleep" title={t(lang, 'set.col_sleep')}>
               <div class="field is-horizontal center-vertically">
                 <div class="field-label is-normal is-paddingless">
                   <label class="label">{t(lang, 'set.enabled')}</label>
@@ -449,11 +509,10 @@ export function SettingsView({
                   </div>
                 </div>
               </div>
-            </div>
+            </CollapsibleBox>
           )}
 
-          <div class="box">
-            <h2 class="title is-5 mb-3">{t(lang, 'set.general')}</h2>
+          <CollapsibleBox id="gen-global" title={t(lang, 'set.general')}>
 
             <div class="field is-horizontal center-vertically">
               <div class="field-label is-normal">
@@ -693,12 +752,11 @@ export function SettingsView({
                 />
               </div>
             </div>
-          </div>
+          </CollapsibleBox>
 
           {bootstrap.mqtt_status && (
-            <div class="box">
+            <CollapsibleBox id="gen-mqtt" title={t(lang, 'mqtt.title')}>
               <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-2" style={{ gap: '0.5rem' }}>
-                <h2 class="title is-5 mb-0">{t(lang, 'mqtt.title')}</h2>
                 <span
                   class={`tag is-small ${
                     !bootstrap.mqtt_status.enabled
@@ -740,7 +798,7 @@ export function SettingsView({
                   {t(lang, 'mqtt.err')}: {bootstrap.mqtt_status.last_error}
                 </p>
               )}
-            </div>
+            </CollapsibleBox>
           )}
         </div>
       )}
@@ -1117,13 +1175,24 @@ export function SettingsView({
         </div>
       )}
 
+      {tab === 'features' && (
+        <FeatureSettingsTab
+          prefs={featurePrefs}
+          lang={lang}
+          CollapsibleBox={CollapsibleBox}
+          onPrefsChanged={(next) => {
+            setFeaturePrefs(next);
+            onUpdated();
+          }}
+        />
+      )}
+
       {tab === 'advanced' && (
         <div>
           {/* 1. Incremental Cloud Backup (GCS / Google Drive / S3 / WebDAV) */}
-          <div class="box">
+          <CollapsibleBox id="adv-cloud" title={t(lang, 'cloud.title')}>
             <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
               <div>
-                <h2 class="title is-5 mb-1">{t(lang, 'cloud.title')}</h2>
                 <p class="is-size-7 has-text-grey">
                   {t(lang, 'cloud.desc')}
                 </p>
@@ -1526,13 +1595,12 @@ export function SettingsView({
                 </tbody>
               </table>
             </div>
-          </div>
+          </CollapsibleBox>
 
           {/* 2. Generic Grafana Dashboard Engine Manager */}
-          <div class="box">
+          <CollapsibleBox id="adv-grafana" title={t(lang, 'gf.engine_title')}>
             <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
               <div>
-                <h2 class="title is-5 mb-1">{t(lang, 'gf.engine_title')}</h2>
                 <p class="is-size-7 has-text-grey">
                   {t(lang, 'gf.engine_sub', { n: gfList.length })}
                 </p>
@@ -1620,7 +1688,7 @@ export function SettingsView({
                 </span>
               ))}
             </div>
-          </div>
+          </CollapsibleBox>
 
           {/* 3. Local Snapshots & History Merge / Cleanup */}
           <DataManagementView

@@ -94,6 +94,8 @@ pub struct AppState {
     pub backup_message: Arc<RwLock<Option<String>>>,
     pub cloud_progress: Arc<RwLock<CloudBackupProgress>>,
     pub grafana: Arc<GrafanaStore>,
+    pub feature_prefs: Arc<RwLock<tm_db::extensions::FeaturePrefs>>,
+    pub pair_limiter: Arc<tokio::sync::Mutex<crate::device_auth::PairingRateLimiter>>,
 }
 
 impl AppState {
@@ -702,6 +704,7 @@ async fn run_vehicle_actor(
     let mut pending_complete_charges: VecDeque<i32> = VecDeque::new();
     let mut consecutive_401s: u8 = 0;
     let mut last_charge_ts_ms: Option<i64> = None;
+    let mut parked_baseline_soc: Option<(i16, NaiveDateTime)> = None;
     let (stream_tx, mut stream_rx) = mpsc::channel::<(u64, StreamEvent)>(64);
     let mut stream_gen: u64 = 0;
     let mut stream_task: Option<(watch::Sender<bool>, JoinHandle<()>)> = None;
@@ -1298,8 +1301,17 @@ async fn run_vehicle_actor(
                         };
                         let dt = ts_ms_to_naive(ts_ms);
                         let _ = start_state(&app.pool, car.id, db_st, dt).await;
+                        if matches!(db_st, StateStatus::Online | StateStatus::Asleep | StateStatus::Offline)
+                            && machine_state.active_drive_id.is_none()
+                            && machine_state.active_charging_id.is_none()
+                            && parked_baseline_soc.is_none()
+                            && let Some(soc) = summary.battery_level
+                        {
+                            parked_baseline_soc = Some((soc, dt));
+                        }
                     }
                     Effect::StartDrive { ts_ms, initial_frame } => {
+                        parked_baseline_soc = None;
                         let dt = ts_ms_to_naive(ts_ms);
                         let use_srtm = should_use_srtm(settings.use_streaming_api, &machine_state);
                         match start_drive(&app.pool, car.id, dt).await {
@@ -1364,10 +1376,41 @@ async fn run_vehicle_actor(
                                     if let (Some(sp), Some(ep)) = (d.start_position_id, d.end_position_id) {
                                         let pool = app.pool.clone();
                                         let geo = Arc::clone(&app.geocoder);
+                                        let push_app = Arc::clone(&app);
+                                        let car_label = summary
+                                            .display_name
+                                            .clone()
+                                            .or_else(|| car.name.clone())
+                                            .unwrap_or_else(|| format!("Car #{}", car.id));
+                                        let car_id_val = car.id;
+                                        let dist_km_opt = d.distance;
+                                        let dur_min_opt = d.duration_min;
                                         tokio::spawn(async move {
                                             let start_addr = lookup_pos_addr(&pool, &geo, sp).await;
                                             let end_addr = lookup_pos_addr(&pool, &geo, ep).await;
                                             let _ = update_drive_addresses(&pool, drive_id, start_addr, end_addr).await;
+                                            let prefs = push_app.feature_prefs.read().await.clone();
+                                            if prefs.web_push_enabled && prefs.push_on_drive_end {
+                                                let dist_km = dist_km_opt.unwrap_or(0.0);
+                                                let is_repark = prefs.repark_collapse_enabled
+                                                    && dist_km <= prefs.repark_max_distance_km;
+                                                if !is_repark {
+                                                    let dur_min = dur_min_opt.unwrap_or(0);
+                                                    let payload = crate::web_push::PushPayload {
+                                                        title: format!("{car_label} · {dist_km:.1} km · {dur_min} min"),
+                                                        body: format!("Drive #{drive_id} completed"),
+                                                        url: "/#/dashboards/zm7wN6Zgz".to_owned(),
+                                                        tag: format!("drive-{drive_id}"),
+                                                    };
+                                                    let _ = crate::web_push::send_push_to_all(
+                                                        &push_app,
+                                                        Some(car_id_val),
+                                                        &payload,
+                                                        false,
+                                                    )
+                                                    .await;
+                                                }
+                                            }
                                         });
                                     }
                                 }
@@ -1384,6 +1427,7 @@ async fn run_vehicle_actor(
                         }
                     }
                     Effect::StartCharging { ts_ms } => {
+                        parked_baseline_soc = None;
                         last_charge_ts_ms = None;
                         let _ = batcher.flush().await;
                         let use_srtm = should_use_srtm(settings.use_streaming_api, &machine_state);
@@ -1583,6 +1627,64 @@ async fn run_vehicle_actor(
                         }
                         if let Some(ref tx) = app.mqtt_tx {
                             let _ = tx.try_send(summary.clone());
+                        }
+                        if matches!(
+                            machine_state.phase,
+                            VehiclePhase::Online
+                                | VehiclePhase::Asleep
+                                | VehiclePhase::Offline
+                                | VehiclePhase::Suspended
+                        ) && machine_state.active_drive_id.is_none()
+                            && machine_state.active_charging_id.is_none()
+                            && let Some(cur_soc) = summary.battery_level
+                        {
+                            let now_dt = Utc::now().naive_utc();
+                            match parked_baseline_soc {
+                                None => {
+                                    parked_baseline_soc = Some((cur_soc, now_dt));
+                                }
+                                Some((base_soc, base_dt)) => {
+                                    let drop_pct = (base_soc - cur_soc) as f64;
+                                    let prefs = app.feature_prefs.read().await.clone();
+                                    if prefs.web_push_enabled
+                                        && prefs.push_on_parking_drain
+                                        && drop_pct >= prefs.push_parking_drain_pct
+                                    {
+                                        let dedup_key = format!(
+                                            "drain:{}:{}",
+                                            car.id,
+                                            base_dt.and_utc().timestamp()
+                                        );
+                                        if tm_db::extensions::claim_push_dedup(&app.pool, &dedup_key)
+                                            .await
+                                            .unwrap_or(false)
+                                        {
+                                            let car_label = summary
+                                                .display_name
+                                                .clone()
+                                                .or_else(|| car.name.clone())
+                                                .unwrap_or_else(|| format!("Car #{}", car.id));
+                                            let payload = crate::web_push::PushPayload {
+                                                title: format!("{car_label} · -{drop_pct:.0}% parked"),
+                                                body: format!("Battery dropped from {base_soc}% to {cur_soc}%"),
+                                                url: "/#/dashboards/zhHx2Fggk".to_owned(),
+                                                tag: format!("drain-{}", car.id),
+                                            };
+                                            let push_app = Arc::clone(&app);
+                                            let cid = car.id;
+                                            tokio::spawn(async move {
+                                                let _ = crate::web_push::send_push_to_all(
+                                                    &push_app,
+                                                    Some(cid),
+                                                    &payload,
+                                                    false,
+                                                )
+                                                .await;
+                                            });
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2286,6 +2388,10 @@ mod tests {
             backup_message: Arc::new(RwLock::new(None)),
             cloud_progress: Arc::new(RwLock::new(CloudBackupProgress::default())),
             grafana: Arc::new(GrafanaStore::load(None)),
+            feature_prefs: Arc::new(RwLock::new(tm_db::extensions::FeaturePrefs::default())),
+            pair_limiter: Arc::new(tokio::sync::Mutex::new(
+                crate::device_auth::PairingRateLimiter::default(),
+            )),
         });
 
         let (tx, mut rx) = mpsc::channel(4);
