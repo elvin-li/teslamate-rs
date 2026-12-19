@@ -61,6 +61,13 @@ function fmtDurationHours(hours: number | null, lang: Lang): string {
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
+function hexAlpha(color: string, alpha: number): string {
+  const m = /^#([0-9a-f]{6})$/i.exec((color || '').trim());
+  if (!m) return color;
+  const n = parseInt(m[1], 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+
 interface CarCardProps {
   info: CarInfo;
   settings: GlobalSettings;
@@ -183,45 +190,47 @@ function CarCard({
                 <tr>
                   <th>{t(lang, 'home.status')}</th>
                   <td>
-                    {prefs.home_day_timeline_enabled ? (
-                      <button
-                        type="button"
-                        class={`tm-state-badge is-${st.tone}`}
-                        style={{ cursor: 'pointer', border: 'none' }}
-                        title={t(lang, 'tl.title')}
-                        onClick={() => onOpenTimeline(id, carName)}
-                      >
-                        <span class={`tm-state-dot is-${st.tone}`} aria-hidden="true" />
-                        <span>{st.label}</span>
-                        <span class="is-size-7 ml-1" style={{ opacity: 0.72 }}>24h</span>
-                      </button>
-                    ) : (
-                      <span class={`tm-state-badge is-${st.tone}`}>
-                        <span class={`tm-state-dot is-${st.tone}`} aria-hidden="true" />
-                        <span>{st.label}</span>
-                      </span>
-                    )}
-                    {lowTpmsWheels.length > 0 && (
-                      <span
-                        class="tm-tpms-alert-badge ml-2"
-                        title={lowTpmsWheels
-                          .map(([w, p]) => `${w}: ${fmtPress(p, settings.unit_of_pressure)}`)
-                          .join(' · ')}
-                      >
-                        ⚠ {t(lang, 'home.tpms_low_alert')} ({lowTpmsWheels.map(([w]) => w).join('/')})
-                      </span>
-                    )}
-                    {summary.since_unix_ms > 0 && (
-                      <span class="ml-2 is-size-7 has-text-grey">
-                        {t(lang, 'home.for_duration')} {fmtStateDuration(summary.since_unix_ms, lang)}
-                      </span>
-                    )}
-                    {summary.state === 'driving' && summary.speed != null && (
-                      <span class="ml-2 is-tabular is-size-7">
-                        {fmtLen(summary.speed, settings.unit_of_length, 0)}/h
-                        {summary.power != null ? ` · ${summary.power} kW` : ''}
-                      </span>
-                    )}
+                    <div class="tm-status-cell">
+                      {prefs.home_day_timeline_enabled ? (
+                        <button
+                          type="button"
+                          class={`tm-state-badge is-${st.tone}`}
+                          style={{ cursor: 'pointer', border: 'none' }}
+                          title={t(lang, 'tl.title')}
+                          onClick={() => onOpenTimeline(id, carName)}
+                        >
+                          <span class={`tm-state-dot is-${st.tone}`} aria-hidden="true" />
+                          <span>{st.label}</span>
+                          <span class="tm-status-24h">24h</span>
+                        </button>
+                      ) : (
+                        <span class={`tm-state-badge is-${st.tone}`}>
+                          <span class={`tm-state-dot is-${st.tone}`} aria-hidden="true" />
+                          <span>{st.label}</span>
+                        </span>
+                      )}
+                      {lowTpmsWheels.length > 0 && (
+                        <span
+                          class="tm-tpms-alert-badge"
+                          title={lowTpmsWheels
+                            .map(([w, p]) => `${w}: ${fmtPress(p, settings.unit_of_pressure)}`)
+                            .join(' · ')}
+                        >
+                          ⚠ {t(lang, 'home.tpms_low_alert')} ({lowTpmsWheels.map(([w]) => w).join('/')})
+                        </span>
+                      )}
+                      {summary.since_unix_ms > 0 && (
+                        <span class="is-size-7 has-text-grey tm-status-dur">
+                          {t(lang, 'home.for_duration')} {fmtStateDuration(summary.since_unix_ms, lang)}
+                        </span>
+                      )}
+                      {summary.state === 'driving' && summary.speed != null && (
+                        <span class="is-tabular is-size-7 tm-status-dur">
+                          {fmtLen(summary.speed, settings.unit_of_length, 0)}/h
+                          {summary.power != null ? ` · ${summary.power} kW` : ''}
+                        </span>
+                      )}
+                    </div>
                   </td>
                 </tr>
 
@@ -383,20 +392,25 @@ function CarCard({
                 />
                 {prefs.home_tpms_alert_enabled && (
                   <div class="tm-tpms-shortcuts">
-                    {(['7d', '30d', '90d'] as const).map((r) => (
-                      <button
-                        key={r}
-                        type="button"
-                        class="button is-small is-light"
-                        onClick={() =>
-                          onOpenDashboard('teslamate-tire-pressure', id, {
-                            timeRange: { range: r },
-                          })
-                        }
-                      >
-                        {r}
-                      </button>
-                    ))}
+                    <span class="tm-tpms-shortcuts-label">
+                      {lang === 'zh' ? '胎压趋势' : 'Pressure trend'}
+                    </span>
+                    <div class="tm-tpms-pill-group">
+                      {(['7d', '30d', '90d'] as const).map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          class="tm-tpms-pill"
+                          onClick={() =>
+                            onOpenDashboard('teslamate-tire-pressure', id, {
+                              timeRange: { range: r },
+                            })
+                          }
+                        >
+                          {lang === 'zh' ? r.replace('d', '天') : r}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -901,34 +915,136 @@ export function HomeView({
 
               if (secId === 'temp_efficiency') {
                 if (!prefs.home_temp_card_enabled) return null;
-                const best = tempBins.reduce<EfficiencyTempBin | null>(
-                  (acc, b) => (!acc || b.wh_per_km < acc.wh_per_km ? b : acc),
-                  null
+                const vals = tempBins.map((b) =>
+                  Number((isMi ? b.wh_per_km * 1.609344 : b.wh_per_km).toFixed(0))
                 );
+                let bestIdx = -1;
+                let minWh = Infinity;
+                let maxWh = -Infinity;
+                vals.forEach((v, i) => {
+                  if (v < minWh) {
+                    minWh = v;
+                    bestIdx = i;
+                  }
+                  if (v > maxWh) maxWh = v;
+                });
+                const best = bestIdx >= 0 ? tempBins[bestIdx] : null;
+                const spread = Number.isFinite(minWh) && Number.isFinite(maxWh) ? maxWh - minWh : 0;
+                const padY = Math.max(14, spread * 0.45);
+                const minY = Number.isFinite(minWh) ? Math.max(0, Math.floor((minWh - padY) / 10) * 10) : 0;
+                const maxY = Number.isFinite(maxWh) ? Math.ceil((maxWh + padY) / 10) * 10 : 200;
+                const maxDist = Math.max(...tempBins.map((b) => b.distance_km), 1);
+                const lineColor = c.palette[0] || '#3b82f6';
+                const bestColor = '#16a34a';
                 const tempChartOpt = {
-                  tooltip: { trigger: 'axis' },
-                  grid: { left: 8, right: 8, top: 18, bottom: 20, containLabel: true },
+                  tooltip: {
+                    trigger: 'axis',
+                    formatter: (params: any) => {
+                      const arr = Array.isArray(params) ? params : [params];
+                      const p = arr[arr.length - 1];
+                      const idx = p?.dataIndex ?? -1;
+                      const b = tempBins[idx];
+                      if (!b) return '';
+                      const tempLabel =
+                        settings.unit_of_temperature === 'F'
+                          ? `${Math.round((b.temp_c * 9) / 5 + 32)}°F`
+                          : `${b.temp_c}°C`;
+                      const wh = vals[idx];
+                      const dist = fmtLen(b.distance_km, settings.unit_of_length, 1);
+                      return lang === 'zh'
+                        ? `<div style="font-variant-numeric:tabular-nums"><strong>${tempLabel}</strong><br/>能耗：<b>${wh} Wh/${distUnit}</b><br/>行程：${b.drive_count} 次 · ${dist}</div>`
+                        : `<div style="font-variant-numeric:tabular-nums"><strong>${tempLabel}</strong><br/>Efficiency: <b>${wh} Wh/${distUnit}</b><br/>Sample: ${b.drive_count} drives · ${dist}</div>`;
+                    },
+                  },
+                  grid: { left: 10, right: 16, top: 38, bottom: 22, containLabel: true },
                   xAxis: {
                     type: 'category',
+                    boundaryGap: true,
+                    axisLine: { show: false },
+                    axisTick: { show: false },
                     data: tempBins.map((b) =>
                       settings.unit_of_temperature === 'F'
                         ? `${Math.round((b.temp_c * 9) / 5 + 32)}°F`
                         : `${b.temp_c}°C`
                     ),
-                    axisLabel: { color: c.muted, fontSize: 10 },
+                    axisLabel: { color: c.muted, fontSize: 11, margin: 10 },
                   },
-                  yAxis: {
-                    type: 'value',
-                    name: `Wh/${distUnit}`,
-                    axisLabel: { color: c.muted, fontSize: 10 },
-                    splitLine: { lineStyle: { color: c.grid } },
-                  },
+                  yAxis: [
+                    {
+                      type: 'value',
+                      name: `Wh/${distUnit}`,
+                      nameGap: 14,
+                      nameTextStyle: { color: c.muted, fontSize: 11, align: 'left' },
+                      min: minY,
+                      max: maxY,
+                      splitNumber: 4,
+                      axisLine: { show: false },
+                      axisTick: { show: false },
+                      axisLabel: { color: c.muted, fontSize: 10 },
+                      splitLine: { lineStyle: { color: c.grid, type: 'dashed' } },
+                    },
+                    {
+                      type: 'value',
+                      show: false,
+                      min: 0,
+                      max: maxDist * 3.4,
+                    },
+                  ],
                   series: [
                     {
+                      name: lang === 'zh' ? '样本里程' : 'Sample distance',
                       type: 'bar',
-                      itemStyle: { color: c.palette[0], borderRadius: [3, 3, 0, 0] },
-                      data: tempBins.map((b) =>
-                        Number((isMi ? b.wh_per_km * 1.609344 : b.wh_per_km).toFixed(0))
+                      yAxisIndex: 1,
+                      barMaxWidth: 16,
+                      silent: true,
+                      itemStyle: {
+                        color: c.muted,
+                        opacity: 0.14,
+                        borderRadius: [4, 4, 0, 0],
+                      },
+                      data: tempBins.map((b) => Number(b.distance_km.toFixed(1))),
+                    },
+                    {
+                      name: `Wh/${distUnit}`,
+                      type: 'line',
+                      smooth: 0.35,
+                      symbol: 'circle',
+                      symbolSize: (_val: any, params: any) => (params.dataIndex === bestIdx ? 10 : 7),
+                      lineStyle: { width: 2.5, color: lineColor },
+                      itemStyle: {
+                        color: lineColor,
+                        borderWidth: 2,
+                        borderColor: c.bg || '#ffffff',
+                      },
+                      areaStyle: {
+                        color: {
+                          type: 'linear',
+                          x: 0,
+                          y: 0,
+                          x2: 0,
+                          y2: 1,
+                          colorStops: [
+                            { offset: 0, color: hexAlpha(lineColor, 0.22) },
+                            { offset: 1, color: hexAlpha(lineColor, 0.01) },
+                          ],
+                        },
+                      },
+                      data: vals.map((v, i) =>
+                        i === bestIdx
+                          ? {
+                              value: v,
+                              itemStyle: { color: bestColor, borderColor: c.bg || '#ffffff', borderWidth: 2 },
+                              label: {
+                                show: true,
+                                position: 'top',
+                                distance: 7,
+                                formatter: `${v}`,
+                                color: bestColor,
+                                fontWeight: 700,
+                                fontSize: 11,
+                              },
+                            }
+                          : v
                       ),
                     },
                   ],
@@ -937,17 +1053,22 @@ export function HomeView({
                   <div key="temp_efficiency">
                     {orderCtrl}
                     <div class="tm-bento-panel">
-                      <div class="tm-bento-panel-head">
+                      <div class="tm-bento-panel-head" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
                         <span class="tm-bento-panel-title">{t(lang, 'home.temp_card_title')}</span>
-                        <div class="is-flex is-align-items-center" style={{ gap: '0.5rem' }}>
+                        <div class="tm-temp-chips">
                           {best && (
-                            <span class="is-size-7 has-text-grey is-tabular">
-                              {lang === 'zh' ? '最佳区间' : 'Sweet spot'}: {fmtTemp(best.temp_c, settings.unit_of_temperature)} · {(isMi ? best.wh_per_km * 1.609344 : best.wh_per_km).toFixed(0)} Wh/{distUnit}
+                            <span class="tm-temp-chip is-best is-tabular">
+                              {lang === 'zh' ? '最佳' : 'Best'} {fmtTemp(best.temp_c, settings.unit_of_temperature)} · {vals[bestIdx]} Wh/{distUnit}
+                            </span>
+                          )}
+                          {spread >= 5 && (
+                            <span class="tm-temp-chip is-tabular">
+                              {lang === 'zh' ? '温差' : 'Spread'} +{spread} Wh/{distUnit}
                             </span>
                           )}
                           <button
                             type="button"
-                            class="tm-bento-link"
+                            class="tm-bento-link ml-1"
                             onClick={() => onOpenDashboard('fu4SiQgWz', summaryCarId)}
                           >
                             {t(lang, 'home.view_all')}
@@ -957,7 +1078,7 @@ export function HomeView({
                       {tempBins.length === 0 ? (
                         <p class="is-size-7 has-text-grey py-3">{t(lang, 'common.no_data')}</p>
                       ) : (
-                        <LazyEChart height={175} lang={lang} option={tempChartOpt} />
+                        <LazyEChart height={205} lang={lang} option={tempChartOpt} />
                       )}
                     </div>
                   </div>

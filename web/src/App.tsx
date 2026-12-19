@@ -659,6 +659,7 @@ export function App() {
           onChangeNavLayout={updateNavLayout}
           onChangeDefaultGcj={updateDefaultGcj}
           onSelectCarId={(cid) => setCarId(cid)}
+          onOpenDrive={(cid, did) => openDashboard('zm7wN6Zgz', cid, { vars: { drive_id: String(did) } })}
           onNavigateHome={() => navigateSection('home', '#/')}
           onUpdated={refreshBootstrap}
         />
@@ -724,16 +725,6 @@ export function App() {
                       >
                         {t(lang, 'nav.monthly_report')}
                       </a>
-                      {boot.feature_prefs?.journeys_enabled !== false && (
-                        <a
-                          class={`navbar-item ${
-                            section === 'dashboards' && dashUid === 'journeys' ? 'is-active' : ''
-                          }`}
-                          onClick={() => openDashboard('journeys')}
-                        >
-                          {t(lang, 'nav.journeys')}
-                        </a>
-                      )}
                       {boot.feature_prefs?.year_review_enabled !== false && (
                         <a
                           class={`navbar-item ${
@@ -913,17 +904,6 @@ export function App() {
               <NavIcon name="report" size={16} />
               <span class="tm-nav-label">{t(lang, 'nav.monthly_report')}</span>
             </button>
-            {boot.feature_prefs?.journeys_enabled !== false && (
-              <button
-                type="button"
-                class={`tm-nav-item ${section === 'dashboards' && dashUid === 'journeys' ? 'is-active' : ''}`}
-                title={t(lang, 'nav.journeys')}
-                onClick={() => openDashboard('journeys')}
-              >
-                <NavIcon name="map" size={16} />
-                <span class="tm-nav-label">{t(lang, 'nav.journeys')}</span>
-              </button>
-            )}
             {boot.feature_prefs?.year_review_enabled !== false && (
               <button
                 type="button"

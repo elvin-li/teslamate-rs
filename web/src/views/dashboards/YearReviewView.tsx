@@ -64,24 +64,26 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
     return {
       tooltip: { trigger: 'axis' },
       legend: { textStyle: { color: c.text }, top: 0 },
-      grid: { left: 10, right: 10, top: 28, bottom: 18, containLabel: true },
+      grid: { left: 10, right: 12, top: 38, bottom: 20, containLabel: true },
       xAxis: { type: 'category', data: rep.monthly.map((m) => m.month.slice(5)), axisLabel: { color: c.muted, fontSize: 10 } },
       yAxis: [
-        { type: 'value', name: uLen, axisLabel: { color: c.muted }, splitLine: { lineStyle: { color: c.grid } } },
-        { type: 'value', name: `Wh/${uLen}`, axisLabel: { color: c.muted }, splitLine: { show: false } },
+        { type: 'value', name: uLen, nameGap: 12, axisLabel: { color: c.muted }, splitLine: { lineStyle: { color: c.grid, type: 'dashed' } } },
+        { type: 'value', name: `Wh/${uLen}`, nameGap: 12, axisLabel: { color: c.muted }, splitLine: { show: false } },
       ],
       series: [
         {
           name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`,
           type: 'bar',
-          itemStyle: { color: c.palette[0], borderRadius: [3, 3, 0, 0] },
+          barMaxWidth: 26,
+          itemStyle: { color: c.palette[0], borderRadius: [4, 4, 0, 0] },
           data: rep.monthly.map((m) => Number((uLen === 'mi' ? m.distance_km / 1.609344 : m.distance_km).toFixed(0))),
         },
         {
           name: `Wh/${uLen}`,
           type: 'line',
+          smooth: 0.3,
           yAxisIndex: 1,
-          lineStyle: { color: c.palette[4] },
+          lineStyle: { color: c.palette[4], width: 2.2 },
           data: rep.monthly.map((m) => Number((uLen === 'mi' ? m.efficiency_wh_km * 1.609344 : m.efficiency_wh_km).toFixed(0))),
         },
       ],

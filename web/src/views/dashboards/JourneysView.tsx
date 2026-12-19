@@ -24,6 +24,7 @@ interface Props {
   settings: GlobalSettings;
   prefs: FeaturePrefs;
   lang: Lang;
+  embedded?: boolean;
   onOpenDrive: (driveId: number) => void;
 }
 
@@ -34,7 +35,7 @@ function fmtDur(min: number, lang: Lang): string {
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
-export function JourneysView({ carId, carName, settings, prefs, lang, onOpenDrive }: Props) {
+export function JourneysView({ carId, carName, settings, prefs, lang, embedded = false, onOpenDrive }: Props) {
   const [items, setItems] = useState<JourneySummary[]>([]);
   const [suggestions, setSuggestions] = useState<JourneySuggestion[]>([]);
   const [gapHours, setGapHours] = useState(6);
@@ -196,19 +197,32 @@ export function JourneysView({ carId, carName, settings, prefs, lang, onOpenDriv
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-      <div class="box py-3 px-4 mb-0 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
-        <div>
-          <h2 class="title is-5 mb-0">{t(lang, 'jrn.title')}</h2>
+      {embedded ? (
+        <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
           <p class="is-size-7 has-text-grey">
             {lang === 'zh'
               ? '将多段连贯出行合并为一次完整旅程，聚合里程、耗时、途中充电与路线预览。'
               : 'Combine multi-leg drives into single journeys with combined stats, charging, and route preview.'}
           </p>
+          <button type="button" class="button is-small is-link" onClick={openCreateModal}>
+            + {t(lang, 'jrn.new')}
+          </button>
         </div>
-        <button type="button" class="button is-small is-link" onClick={openCreateModal}>
-          + {t(lang, 'jrn.new')}
-        </button>
-      </div>
+      ) : (
+        <div class="box py-3 px-4 mb-0 is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
+          <div>
+            <h2 class="title is-5 mb-0">{t(lang, 'jrn.title')}</h2>
+            <p class="is-size-7 has-text-grey">
+              {lang === 'zh'
+                ? '将多段连贯出行合并为一次完整旅程，聚合里程、耗时、途中充电与路线预览。'
+                : 'Combine multi-leg drives into single journeys with combined stats, charging, and route preview.'}
+            </p>
+          </div>
+          <button type="button" class="button is-small is-link" onClick={openCreateModal}>
+            + {t(lang, 'jrn.new')}
+          </button>
+        </div>
+      )}
 
       {err && <div class="notification is-warning is-light is-size-7 mb-0">{err}</div>}
 

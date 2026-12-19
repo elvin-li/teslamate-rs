@@ -1,9 +1,12 @@
+import type { ComponentType } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   BackupsStatusResponse,
   BackupVerifyResult,
   CarInfo,
   dataApi,
+  FeaturePrefs,
+  GlobalSettings,
   MaintenanceReport,
 } from '../lib/api';
 import { Lang, t } from '../lib/i18n';
@@ -11,8 +14,11 @@ import { Lang, t } from '../lib/i18n';
 interface Props {
   carId: number;
   cars: CarInfo[];
+  settings?: GlobalSettings;
+  prefs?: FeaturePrefs;
   lang?: Lang;
   onCarsChanged?: () => void;
+  onOpenDrive?: (driveId: number) => void;
 }
 
 function fmtBytes(bytes: number): string {
@@ -29,12 +35,14 @@ function fmtUnix(sec: number): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: Props) {
+export function DataManagementView({ carId, cars, settings, prefs, lang = 'en', onCarsChanged, onOpenDrive }: Props) {
   const [backups, setBackups] = useState<BackupsStatusResponse | null>(null);
   const [report, setReport] = useState<MaintenanceReport | null>(null);
   const [verifyMap, setVerifyMap] = useState<Record<string, BackupVerifyResult>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [journeysOpen, setJourneysOpen] = useState(false);
+  const [JourneysComp, setJourneysComp] = useState<ComponentType<any> | null>(null);
   const [selectedShort, setSelectedShort] = useState<number[]>([]);
   const [srcCar, setSrcCar] = useState<number>(cars[0]?.car.id ?? carId);
   const [dstCar, setDstCar] = useState<number>(cars[1]?.car.id ?? carId);
@@ -65,6 +73,17 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
   useEffect(() => {
     refreshAll();
   }, [carId]);
+
+  useEffect(() => {
+    if (!journeysOpen || JourneysComp) return;
+    let alive = true;
+    import('./dashboards/JourneysView').then((m) => {
+      if (alive) setJourneysComp(() => m.JourneysView);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [journeysOpen, JourneysComp]);
 
   useEffect(() => {
     if (!backups?.running) return;
@@ -392,6 +411,47 @@ export function DataManagementView({ carId, cars, lang = 'en', onCarsChanged }: 
                 )
               )}
             </div>
+          </div>
+        );
+      })()}
+
+      {prefs?.journeys_enabled !== false && settings && (() => {
+        const currentCar = cars.find((c) => c.car.id === carId) || cars[0];
+        return (
+          <div class="box">
+            <button
+              type="button"
+              class="tm-collapsible-head"
+              aria-expanded={journeysOpen}
+              onClick={() => setJourneysOpen((v) => !v)}
+            >
+              <div>
+                <h3 class="title is-6 mb-1">{t(lang, 'feat.journeys')}</h3>
+                <p class="is-size-7 has-text-grey has-text-weight-normal">
+                  {lang === 'zh'
+                    ? '将多段连贯出行合并为一次完整旅程，聚合里程、耗时、途中充电与路线预览。'
+                    : 'Combine multi-leg drives into single journeys with combined stats, charging, and route preview.'}
+                </p>
+              </div>
+              <span class="is-size-7 has-text-grey">{journeysOpen ? '▾' : '▸'}</span>
+            </button>
+            {journeysOpen && (
+              <div class="mt-3 pt-3" style={{ borderTop: '1px solid var(--tm-border)' }}>
+                {!JourneysComp ? (
+                  <div class="has-text-centered py-4 is-size-7 has-text-grey">{t(lang, 'common.loading')}</div>
+                ) : (
+                  <JourneysComp
+                    embedded
+                    carId={carId}
+                    carName={currentCar?.car.name || currentCar?.car.vin || `#${carId}`}
+                    settings={settings}
+                    prefs={prefs}
+                    lang={lang}
+                    onOpenDrive={(did: number) => onOpenDrive?.(did)}
+                  />
+                )}
+              </div>
+            )}
           </div>
         );
       })()}

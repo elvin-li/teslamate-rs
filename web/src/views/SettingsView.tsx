@@ -38,6 +38,7 @@ interface Props {
   onChangeNavLayout: (l: 'sidebar' | 'classic') => void;
   onChangeDefaultGcj: (gcj: boolean) => void;
   onSelectCarId: (carId: number) => void;
+  onOpenDrive?: (carId: number, driveId: number) => void;
   onNavigateHome: () => void;
   onUpdated: () => Promise<void>;
 }
@@ -113,6 +114,7 @@ export function SettingsView({
   onChangeNavLayout,
   onChangeDefaultGcj,
   onSelectCarId,
+  onOpenDrive,
   onNavigateHome,
   onUpdated,
 }: Props) {
@@ -1694,8 +1696,11 @@ export function SettingsView({
           <DataManagementView
             carId={selectedCarId}
             cars={bootstrap.cars}
+            settings={bootstrap.settings}
+            prefs={featurePrefs}
             lang={lang}
             onCarsChanged={onUpdated}
+            onOpenDrive={(did) => onOpenDrive?.(selectedCarId, did)}
           />
         </div>
       )}

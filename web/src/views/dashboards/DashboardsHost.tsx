@@ -160,9 +160,6 @@ export function DashboardsHost({
                   onChange={(e) => onSelectDashboard((e.target as HTMLSelectElement).value)}
                 >
                   <option value="monthly-report">{t(lang, 'nav.monthly_report')}</option>
-                  {prefs.journeys_enabled && (
-                    <option value="journeys">{t(lang, 'nav.journeys')}</option>
-                  )}
                   {prefs.year_review_enabled && (
                     <option value="year-review">{t(lang, 'nav.year_review')}</option>
                   )}
@@ -253,41 +250,41 @@ export function DashboardsHost({
       ) : (
         <>
           {uid === 'jchmRiqUfXgTM' && batForecast && (
-            <div class="box py-2 px-4 mb-3 is-flex is-flex-wrap-wrap is-align-items-center is-justify-content-space-between" style={{ gap: '0.75rem' }}>
-              <strong class="is-size-7">{t(lang, 'bat.forecast_title')}</strong>
-              <div class="is-flex is-flex-wrap-wrap is-size-7 is-tabular" style={{ gap: '1rem' }}>
-                <span>
-                  {t(lang, 'bat.loss_yr')}:{' '}
+            <div class="box py-3 px-4 mb-3">
+              <div class="is-size-7 has-text-weight-semibold mb-2">{t(lang, 'bat.forecast_title')}</div>
+              <div class="tm-forecast-grid is-tabular">
+                <div class="tm-forecast-item">
+                  <span class="is-size-7 has-text-grey">{t(lang, 'bat.loss_yr')}</span>
                   <strong>{batForecast.loss_pct_per_year != null ? `${batForecast.loss_pct_per_year.toFixed(2)}%` : '—'}</strong>
-                </span>
-                <span>
-                  {t(lang, 'bat.loss_10k')}:{' '}
+                </div>
+                <div class="tm-forecast-item">
+                  <span class="is-size-7 has-text-grey">{t(lang, 'bat.loss_10k')}</span>
                   <strong>{batForecast.loss_pct_per_10k_km != null ? `${batForecast.loss_pct_per_10k_km.toFixed(2)}%` : '—'}</strong>
-                </span>
-                <span>
-                  {t(lang, 'bat.est_100k')}:{' '}
+                </div>
+                <div class="tm-forecast-item">
+                  <span class="is-size-7 has-text-grey">{t(lang, 'bat.est_100k')}</span>
                   <strong>
                     {batForecast.projected_100k_km_pct != null
                       ? `${batForecast.projected_100k_km_pct.toFixed(1)}%${batForecast.projected_100k_km_kwh != null ? ` (${batForecast.projected_100k_km_kwh.toFixed(1)} kWh)` : ''}`
                       : '—'}
                   </strong>
-                </span>
-                <span>
-                  {t(lang, 'bat.est_200k')}:{' '}
+                </div>
+                <div class="tm-forecast-item">
+                  <span class="is-size-7 has-text-grey">{t(lang, 'bat.est_200k')}</span>
                   <strong>
                     {batForecast.projected_200k_km_pct != null
                       ? `${batForecast.projected_200k_km_pct.toFixed(1)}%${batForecast.projected_200k_km_kwh != null ? ` (${batForecast.projected_200k_km_kwh.toFixed(1)} kWh)` : ''}`
                       : '—'}
                   </strong>
-                </span>
-                <span>
-                  {t(lang, 'bat.est_80pct')}:{' '}
+                </div>
+                <div class="tm-forecast-item">
+                  <span class="is-size-7 has-text-grey">{t(lang, 'bat.est_80pct')}</span>
                   <strong>
                     {batForecast.projected_80pct_km != null
                       ? fmtLen(batForecast.projected_80pct_km, settings.unit_of_length, 0)
                       : '—'}
                   </strong>
-                </span>
+                </div>
               </div>
             </div>
           )}

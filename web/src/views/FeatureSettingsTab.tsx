@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useId, useState } from 'preact/hooks';
 import {
   DEFAULT_FEATURE_PREFS,
   deviceTokensApi,
@@ -146,22 +146,28 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
     desc?: string;
     checked: boolean;
     onChange: (v: boolean) => void;
-  }) => (
-    <div class="tm-feature-row">
-      <div>
-        <div class="has-text-weight-medium is-size-7">{label}</div>
-        {desc && <div class="is-size-7 has-text-grey">{desc}</div>}
+  }) => {
+    const swId = useId();
+    return (
+      <div class="tm-feature-row">
+        <div>
+          <div class="has-text-weight-medium is-size-7">{label}</div>
+          {desc && <div class="is-size-7 has-text-grey">{desc}</div>}
+        </div>
+        <div class="field mb-0" style={{ flexShrink: 0 }}>
+          <input
+            id={swId}
+            type="checkbox"
+            class="switch is-rounded is-success"
+            disabled={busy}
+            checked={checked}
+            onChange={(e) => onChange((e.target as HTMLInputElement).checked)}
+          />
+          <label for={swId} aria-label={label} />
+        </div>
       </div>
-      <label class="checkbox" style={{ flexShrink: 0 }}>
-        <input
-          type="checkbox"
-          disabled={busy}
-          checked={checked}
-          onChange={(e) => onChange((e.target as HTMLInputElement).checked)}
-        />
-      </label>
-    </div>
-  );
+    );
+  };
 
   const mcpOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:4000';
   const mcpSnippet = JSON.stringify(
@@ -280,6 +286,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
       <CollapsibleBox id="feat-modules" title={lang === 'zh' ? '分析与分享模块' : 'Analytics & Sharing Modules'} defaultOpen>
         <Toggle
           label={t(lang, 'feat.journeys')}
+          desc={lang === 'zh' ? '位于「设置 → 高级 · 数据与云备份」数据维护子项目中。' : 'Available under Settings → Advanced · Data Maintenance.'}
           checked={prefs.journeys_enabled}
           onChange={(v) => patch({ journeys_enabled: v })}
         />
