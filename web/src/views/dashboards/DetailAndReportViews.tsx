@@ -720,16 +720,20 @@ export function ChargeDetailPanel({
         chargeId,
         costMode === 'total' ? { cost: num } : { cost_per_kwh: num }
       );
-      setCurve((prev) => (prev ? { ...prev, cost: res.cost } : prev));
-      setTotalDraft(String(res.cost));
+      const savedCost = Number(res.cost);
+      if (!Number.isFinite(savedCost)) {
+        throw new Error(lang === 'zh' ? '服务端返回的电费无效' : 'Invalid cost returned by server');
+      }
+      setCurve((prev) => (prev ? { ...prev, cost: savedCost } : prev));
+      setTotalDraft(String(savedCost));
       if (billingEnergy != null) {
-        setRateDraft((res.cost / billingEnergy).toFixed(4).replace(/\.?0+$/, ''));
+        setRateDraft((savedCost / billingEnergy).toFixed(4).replace(/\.?0+$/, ''));
       }
       setMsgIsErr(false);
       setMsg(
         lang === 'zh'
-          ? `已保存电费：${res.cost.toFixed(2)}`
-          : `Saved cost: ${res.cost.toFixed(2)}`
+          ? `已保存电费：${savedCost.toFixed(2)}`
+          : `Saved cost: ${savedCost.toFixed(2)}`
       );
     } catch (er: any) {
       setMsgIsErr(true);

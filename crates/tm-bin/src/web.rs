@@ -3172,4 +3172,62 @@ mod tests {
         let combo_ids: Vec<i32> = filter_charge_rows(rows, &q_combo).iter().map(|r| r.id).collect();
         assert_eq!(combo_ids, vec![3]);
     }
+
+    #[test]
+    fn decimal_api_fields_serialize_as_json_numbers_and_accept_string_or_number_inputs() {
+        let ts = chrono::NaiveDate::from_ymd_opt(2026, 12, 19)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let row = tm_db::types::GeofenceRow {
+            id: 7,
+            name: "Home".into(),
+            latitude: Decimal::new(3123045, 5),
+            longitude: Decimal::new(12147371, 5),
+            radius: 100,
+            cost_per_unit: Some(Decimal::new(652, 3)),
+            session_fee: Some(Decimal::new(150, 2)),
+            billing_type: tm_db::types::BillingType::PerKwh,
+            inserted_at: ts,
+            updated_at: ts,
+        };
+
+        let val = serde_json::to_value(&row).unwrap();
+        for key in ["latitude", "longitude", "cost_per_unit", "session_fee"] {
+            assert!(val[key].is_number(), "expected {key} to be JSON number, got {}", val[key]);
+            assert!(!val[key].is_string(), "expected {key} not to be JSON string");
+        }
+        assert_eq!(val["latitude"].as_f64(), Some(31.23045));
+        assert_eq!(val["longitude"].as_f64(), Some(121.47371));
+        assert_eq!(val["cost_per_unit"].as_f64(), Some(0.652));
+        assert_eq!(val["session_fee"].as_f64(), Some(1.5));
+
+        let cost_val = serde_json::json!({ "cost": Decimal::new(1250, 2) });
+        assert!(cost_val["cost"].is_number());
+        assert_eq!(cost_val["cost"].as_f64(), Some(12.5));
+
+        let patch_num: PatchCostBody = serde_json::from_str(r#"{"cost": 12.5}"#).unwrap();
+        let patch_str: PatchCostBody = serde_json::from_str(r#"{"cost": "12.50"}"#).unwrap();
+        assert_eq!(patch_num.cost, Some(Decimal::new(125, 1)));
+        assert_eq!(patch_str.cost, Some(Decimal::new(1250, 2)));
+
+        let geo_num: GeofenceInput = serde_json::from_str(
+            r#"{"name":"Home","latitude":31.23045,"longitude":121.47371,"radius":100,"cost_per_unit":0.652,"session_fee":1.5,"billing_type":"per_kwh"}"#,
+        )
+        .unwrap();
+        let geo_str: GeofenceInput = serde_json::from_str(
+            r#"{"name":"Home","latitude":"31.23045","longitude":"121.47371","radius":100,"cost_per_unit":"0.652","session_fee":"1.50","billing_type":"per_kwh"}"#,
+        )
+        .unwrap();
+        assert_eq!(geo_num.latitude, geo_str.latitude);
+        assert_eq!(geo_num.longitude, geo_str.longitude);
+        assert_eq!(geo_num.cost_per_unit, geo_str.cost_per_unit);
+        assert_eq!(geo_num.session_fee, geo_str.session_fee);
+
+        let uri: axum::http::Uri = "/api/drives?car_id=1&min_dist=5.5&min_speed=30".parse().unwrap();
+        let query = Query::<DrivesQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(query.0.car_id, 1);
+        assert_eq!(query.0.min_dist, Some(Decimal::new(55, 1)));
+        assert_eq!(query.0.min_speed, Some(Decimal::from(30)));
+    }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api, Geofence, TariffRuleInput } from '../lib/api';
 import { useLiveSummaries } from '../lib/liveStore';
 import { OsmMap } from '../components/GrafanaWidgets';
@@ -35,7 +35,30 @@ const EMPTY_FORM: Omit<Geofence, 'id'> = {
   billing_type: 'per_kwh',
 };
 
+function toFiniteNum(v: unknown, fallback = 0): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function toOptFiniteNum(v: unknown): number | null {
+  if (v == null || v === '') return null;
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizeGeofence(g: Geofence): Geofence {
+  return {
+    ...g,
+    latitude: toFiniteNum(g.latitude),
+    longitude: toFiniteNum(g.longitude),
+    radius: toFiniteNum(g.radius),
+    cost_per_unit: toOptFiniteNum(g.cost_per_unit),
+    session_fee: toOptFiniteNum(g.session_fee),
+  };
+}
+
 export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, onUpdated }: Props) {
+  const normalizedGeofences = useMemo(() => geofences.map(normalizeGeofence), [geofences]);
   const summaries = useLiveSummaries();
   const firstSummary = Object.values(summaries)[0];
   const [editId, setEditId] = useState<number | null>(null);
@@ -106,7 +129,7 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
   useEffect(() => {
     if (!initialRoute) return;
     if (initialRoute.editId != null) {
-      const target = geofences.find((g) => g.id === initialRoute.editId);
+      const target = normalizedGeofences.find((g) => g.id === initialRoute.editId);
       if (target) startEdit(target);
     } else if (initialRoute.lat != null && initialRoute.lon != null) {
       setEditId(null);
@@ -116,7 +139,7 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
         longitude: Number(initialRoute.lon.toFixed(6)),
       });
     }
-  }, [initialRoute?.nonce, geofences.length]);
+  }, [initialRoute?.nonce, normalizedGeofences.length]);
 
   function startNew() {
     setEditId(null);
@@ -481,14 +504,14 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
                 </tr>
               </thead>
               <tbody>
-                {geofences.length === 0 && (
+                {normalizedGeofences.length === 0 && (
                   <tr>
                     <td colSpan={5} class="has-text-centered has-text-grey py-4">
                       {t(lang, 'geo.empty')}
                     </td>
                   </tr>
                 )}
-                {geofences.map((g) => (
+                {normalizedGeofences.map((g) => (
                   <tr key={g.id}>
                     <td data-label={t(lang, 'geo.th_name')}><strong>{g.name}</strong></td>
                     <td data-label={t(lang, 'geo.th_center')} class="is-tabular">
