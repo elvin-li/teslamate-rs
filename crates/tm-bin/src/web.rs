@@ -181,7 +181,34 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             Arc::clone(&state),
             optional_basic_auth,
         ))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://webrd01.is.autonavi.com https://webrd02.is.autonavi.com https://webrd03.is.autonavi.com https://webrd04.is.autonavi.com; font-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let headers = resp.headers_mut();
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        );
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        );
+        headers.insert(
+            axum::http::header::HeaderName::from_static("permissions-policy"),
+            HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=()"),
+        );
+    }
+    resp
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -3829,5 +3856,44 @@ mod tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn security_headers_enforce_strict_csp_without_inline_scripts() {
+        let app = make_test_router();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let h = res.headers();
+        let csp = h
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("CSP header missing")
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("script-src 'self'"), "missing script-src 'self': {csp}");
+        assert!(csp.contains("connect-src 'self'"), "missing connect-src 'self': {csp}");
+        assert!(csp.contains("object-src 'none'"), "missing object-src 'none': {csp}");
+        assert!(!csp.contains("'unsafe-eval'"), "unexpected unsafe-eval: {csp}");
+        assert!(
+            !csp.contains("script-src 'self' 'unsafe-inline'")
+                && !csp.contains("script-src 'unsafe-inline'"),
+            "script-src must not allow unsafe-inline: {csp}"
+        );
+        assert_eq!(
+            h.get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            h.get(header::REFERRER_POLICY).and_then(|v| v.to_str().ok()),
+            Some("strict-origin-when-cross-origin")
+        );
+        assert_eq!(
+            h.get("permissions-policy").and_then(|v| v.to_str().ok()),
+            Some("camera=(), microphone=(), geolocation=(), payment=()")
+        );
     }
 }

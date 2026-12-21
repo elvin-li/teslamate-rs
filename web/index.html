@@ -4,43 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
-    <script>
-      (function () {
-        try {
-          var mode = localStorage.getItem('tm-theme-mode') || 'system';
-          var rawStyle = localStorage.getItem('tm-theme-style') || 'default';
-          var styleMap = {
-            default: 'default',
-            graphite: 'graphite',
-            ocean: 'ocean',
-            forest: 'forest',
-            sunset: 'sunset',
-            lavender: 'lavender',
-            midnight: 'ocean',
-            nord: 'graphite',
-            crimson: 'graphite',
-            emerald: 'forest',
-            amber: 'sunset',
-          };
-          var style = Object.prototype.hasOwnProperty.call(styleMap, rawStyle) ? styleMap[rawStyle] : 'default';
-          if (style !== rawStyle) localStorage.setItem('tm-theme-style', style);
-          var density = localStorage.getItem('tm-density') || 'comfortable';
-          var lang = localStorage.getItem('tm-lang');
-          if (lang) document.documentElement.lang = lang;
-          document.documentElement.setAttribute('data-density', density);
-          var resolved =
-            mode === 'light' || mode === 'dark'
-              ? mode
-              : window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
-              ? 'dark'
-              : 'light';
-          document.documentElement.setAttribute('data-theme', resolved);
-          document.documentElement.setAttribute('data-style-theme', style);
-          var meta = document.querySelector('meta[name="color-scheme"]');
-          if (meta) meta.setAttribute('content', mode === 'light' || mode === 'dark' ? mode : 'light dark');
-        } catch (e) {}
-      })();
-    </script>
+    <script src="./theme-init.js"></script>
     <meta name="theme-color" content="#18181b" />
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' rx='7.5' fill='%2318181b' stroke='%23ffffff' stroke-opacity='0.14' stroke-width='1'/%3E%3Cg transform='translate(16 16) scale(0.78) translate(-16 -16.8)' fill='%23ffffff'%3E%3Cpath d='M5.2 8.9C9.8 6.1 22.2 6.1 26.8 8.9L25.4 11.4C22.4 10.1 19.3 9.7 16 9.7C12.7 9.7 9.6 10.1 6.6 11.4L5.2 8.9Z'/%3E%3Cpath d='M6.8 12.6C10.1 11.3 13 11 16 11C19 11 21.9 11.3 25.2 12.6L24.5 14C22.1 13.1 20.1 12.8 18.2 12.8L16.5 26.8H15.5L13.8 12.8C11.9 12.8 9.9 13.1 7.5 14L6.8 12.6Z'/%3E%3C/g%3E%3C/svg%3E" />
     <link rel="manifest" href="./manifest.webmanifest" />

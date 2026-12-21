@@ -8,7 +8,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[Why TeslaMate-RS](#why-teslamate-rs) · [Performance](#why-its-so-fast) · [Screenshots](#screenshots--theme-gallery) · [Features](#key-features) · [30s Migration](#30-second-lossless-migration-instant-rollback) · [Install](#deployment-options) · [API & Env](#key-http-api-endpoints) · [FAQ](#faq) · [Architecture](#architecture--working-principle)
+[Why TeslaMate-RS](#why-teslamate-rs) · [Performance](#why-its-so-fast) · [Screenshots](#screenshots--theme-gallery) · [Features](#key-features) · [30s Migration](#30-second-lossless-migration-instant-rollback) · [Install](#deployment-options) · [API & Env](#key-http-api-endpoints) · [FAQ](#faq) · [Security](#security--zero-trust-verification) · [Architecture](#architecture--working-principle)
 
 [![CI](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml)
 [![Release Containers & HA Add-on](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml)
@@ -328,6 +328,8 @@ Bundled Docker Compose and the Home Assistant Add-on default to **`PostgreSQL 17
 | [`scripts/setup-postgres.sh`](scripts/setup-postgres.sh) | Installs PostgreSQL 15–19 + `contrib`, tunes low-RAM hosts (`--no-tune` for shared DBs), creates DB & `.env`, `--revoke-superuser` |
 | [`scripts/backup.sh`](scripts/backup.sh) | Portable hot-backup (`pg_dump` + `gzip -t` verify + `--keep` retention pruning for Docker or native PG) |
 | [`scripts/doctor.sh`](scripts/doctor.sh) | Read-only diagnostic checker (`.env`, `/health/ready`, `/api/bootstrap`, MQTT, PG extensions & migrations, `pg_dump` version, writable dirs) |
+| [`scripts/audit-outbound.py`](scripts/audit-outbound.py) | CI allowlist verifier scanning every URL literal in `crates/` and `web/` plus zero inline `<script>` enforcement |
+| [`scripts/generate-sbom.py`](scripts/generate-sbom.py) | Generates a CycloneDX 1.5 JSON SBOM from `Cargo.lock` and `web/package-lock.json` (Python stdlib only) |
 | [`scripts/sync_upstream_check.sh`](scripts/sync_upstream_check.sh) | Compares migrations, thresholds, and dashboards against upstream [teslamate-org/teslamate](https://github.com/teslamate-org/teslamate) |
 
 ### Option E: Build from Source (`macOS launchd` / `Linux systemd`)
@@ -424,47 +426,30 @@ All environment variables are parsed by [`crates/tm-bin/src/config.rs`](crates/t
 
 ---
 
+## Security & Zero-Trust Verification
+
+**Don't trust, verify.** TeslaMate-RS contains zero telemetry, zero analytics, zero author-operated servers, and zero external CDN scripts. Every response carries a strict `script-src 'self'` / `connect-src 'self'` Content-Security-Policy (no inline scripts, no `eval`), CI enforces an automated outbound-URL allowlist and `cargo audit`, and official builds carry GitHub **SLSA Build Provenance** attestations.
+
+```bash
+# 1. Verify container image was built directly from this repo on GitHub Runners
+gh attestation verify oci://ghcr.io/elvin-li/teslamate-rs:latest --owner elvin-li
+
+# 2. Audit every outbound URL literal & verify zero inline scripts locally
+python3 scripts/audit-outbound.py
+
+# 3. Try read-only mode first with ZERO Tesla OAuth token required
+DISABLE_TESLA_API=true
+```
+
+See **[SECURITY.md](SECURITY.md)** for the complete outbound domain inventory, CycloneDX 1.5 SBOM verification, credential/hardening architecture (`AES.GCM.V1`, `SHA-256` scoped tokens, default-OFF MCP/Web Push, `read_only: true` + `cap_drop: ALL`), and private vulnerability reporting.
+
+---
+
 ## Architecture & Working Principle
 
 ### 1. Runtime Architecture & Fast Read/Write Dataflow
 
-```mermaid
-flowchart LR
-  subgraph Cloud["Tesla Cloud and Clients"]
-    Tesla["Tesla Owner API and Streaming WS<br/>Text + Binary JSON · Global / CN Auto-Route"]
-    Browser["Web Browser / HA Ingress<br/>HTTP/1.1 (HTTP/2 via Proxy) · /ws/live · ETag 304 · Gzip"]
-  end
-
-  subgraph Bin["TeslaMate-RS Single Binary (~7.8-10 MB · 4.1 MB Idle · 2-Worker Tokio)"]
-    API["tm-crypto-api<br/>Cloak AES.GCM.V1 · rustls · OAuth Refresh"]
-    Core["tm-core (Zero I/O)<br/>Pure-Function Anti-Wakeup FSM"]
-    Batcher["PositionBatcher (Write Path)<br/>UNNEST Micro-Batches: 15 frames / 5s / SIGTERM<br/>(85%+ Fewer Write TXNs)"]
-    Dash["Grafana Engine (Read Path)<br/>25 Built-in Dashboards · READ ONLY + ETag/Gzip<br/>(124 ms 1y Cold / 1.1 ms Cached)"]
-    SPA["Embedded Brotli-11 SPA<br/>420.2 KB · Lazy ECharts 6 + Leaflet Canvas"]
-    IO["tm-io<br/>MQTT/HA FxHashMap · SRTM 8B Disk Seeks · Geocoder"]
-    Pool["Scale-to-Zero PG Pool<br/>min=0, max=3, idle=60s (0 Conns Asleep)"]
-  end
-
-  subgraph Storage["Storage and External Systems"]
-    PG["PostgreSQL 15-19<br/>109 Ecto Migrations + 3 Additive tm_* Tables"]
-    Broker["MQTT Broker / Home Assistant"]
-    Disk["Local Disk<br/>backups/ · import/ · srtm/ (.hgt)"]
-    CloudBak["Encrypted Cloud Backup<br/>FastCDC + AES-256-GCM (GCS/GDrive/S3/WebDAV)"]
-  end
-
-  Tesla <-->|"Non-waking sleep guard"| API
-  API --> Core
-  Core --> Batcher
-  Core --> IO
-  Batcher --> Pool
-  Dash -->|"READ ONLY SQL"| Pool
-  Pool <-->|"TCP or Unix Socket"| PG
-  IO <-->|"60+ topics / Discovery"| Broker
-  IO <-->|"8-byte read_exact_at"| Disk
-  SPA <-->|"REST + /ws/live"| Browser
-  Dash --> SPA
-  Pool -->|"pg_dump / chunks"| CloudBak
-```
+<img src="docs/architecture.svg" alt="TeslaMate-RS Architecture Overview" width="100%" />
 
 ### 2. Database Deployment Topology (Bundled PG 17 vs. Standalone / Shared PG 19)
 
@@ -495,11 +480,11 @@ flowchart TB
 
 | Crate | Responsibility | Key Modules |
 | --- | --- | --- |
-| [`crates/tm-db`](crates/tm-db) | Official Ecto migration runner (`109` `.sql` files in `migrations_ecto/`), `min_connections=0` pool, `UNNEST` batcher, `close_drive`, Grafana SQL engine, TOU tariffs & columnar analytics | `migrate.rs`, `pool.rs`, `batcher.rs`, `grafana_engine.rs`, `tariffs.rs`, `maintenance.rs` |
+| [`crates/tm-db`](crates/tm-db) | Official Ecto migration runner (`109` `.sql` files in `migrations_ecto/`), `min_connections=0` pool, `UNNEST` batcher, `close_drive`, Grafana SQL engine, TOU tariffs, feature flags/journeys/weather/token storage & columnar analytics | `migrate.rs`, `pool.rs`, `batcher.rs`, `grafana_engine.rs`, `tariffs.rs`, `extensions.rs`, `analytics.rs`, `maintenance.rs` |
 | [`crates/tm-crypto-api`](crates/tm-crypto-api) | `Cloak.Ciphers.AES.GCM` (`AES.GCM.V1`) encryption/decryption, multi-account OAuth token refresh, Tesla Owner API & Streaming WS (Text + Binary JSON) | `vault.rs`, `oauth.rs`, `owner_api.rs`, `streaming.rs` |
 | [`crates/tm-core`](crates/tm-core) | Pure-function anti-wakeup vehicle state machine, unit conversions, live telemetry summary derivation | `machine.rs`, `summary.rs`, `units.rs`, `types.rs` |
 | [`crates/tm-io`](crates/tm-io) | `rumqttc` MQTT publisher with `FxHashMap` dirty checking + live `MqttStatus`, HA Discovery, zero-heap 8-byte SRTM elevation reader, OSM geocoder, geofence matcher, CSV importer | `mqtt.rs`, `home_assistant.rs`, `srtm.rs`, `geocoder.rs`, `geofence.rs`, `importer.rs` |
-| [`crates/tm-bin`](crates/tm-bin) | Bounded 2-worker Tokio entrypoint, Axum REST/WS/GPX/CSV server, Basic Auth, compile-time Brotli-11 asset server, local `pg_dump` & FastCDC incremental cloud backup | `main.rs`, `web.rs`, `assets.rs`, `grafana_store.rs`, `backup.rs`, `cloud_backup.rs`, `config.rs` |
+| [`crates/tm-bin`](crates/tm-bin) | Bounded 2-worker Tokio entrypoint, vehicle supervisor actors, Axum REST/WS/GPX/CSV server, Basic Auth & scoped device tokens, read-only MCP, pure-Rust Web Push (`ring 0.17`), weather cache, Brotli-11 asset server, local `pg_dump` & FastCDC cloud backup | `main.rs`, `actor.rs`, `web.rs`, `mcp.rs`, `web_push.rs`, `device_auth.rs`, `weather.rs`, `assets.rs`, `grafana_store.rs`, `backup.rs`, `cloud_backup.rs`, `config.rs` |
 
 ### Tracking Upstream TeslaMate
 Baseline upstream commit metadata is tracked in [UPSTREAM_COMMIT](UPSTREAM_COMMIT) (`v4.5.0`, plus upstream PR fixes through `#6092` / `#5867` / `#5637`). Use `./scripts/sync_upstream_check.sh` and [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) to diff upstream migrations, vehicle thresholds, MQTT topics, and dashboard SQL.

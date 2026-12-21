@@ -8,7 +8,7 @@
 
 [English](README.md) | **简体中文**
 
-[核心优势](#核心优势) · [为什么这么快](#为什么这么快) · [界面与主题](#界面展示与主题矩阵) · [功能特性](#核心功能一览) · [30秒无损迁移](#30-秒无损平滑迁移随时回滚) · [安装部署](#部署方式选择) · [接口与环境变量](#常用-http-api-接口) · [常见问题](#常见问题) · [架构原理](#架构原理与-workspace-模块)
+[核心优势](#核心优势) · [为什么这么快](#为什么这么快) · [界面与主题](#界面展示与主题矩阵) · [功能特性](#核心功能一览) · [30秒无损迁移](#30-秒无损平滑迁移随时回滚) · [安装部署](#部署方式选择) · [接口与环境变量](#常用-http-api-接口) · [常见问题](#常见问题) · [安全自证](#安全自证与零信任核验) · [架构原理](#架构原理与-workspace-模块)
 
 [![CI](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/ci.yml)
 [![Release Containers & HA Add-on](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml/badge.svg)](https://github.com/elvin-li/teslamate-rs/actions/workflows/release-addon.yml)
@@ -328,6 +328,8 @@ Docker Compose 与 HA 加载项内置版默认选用 **`PostgreSQL 17`**，兼�
 | [`scripts/setup-postgres.sh`](scripts/setup-postgres.sh) | 安装 PostgreSQL 15–19 + `contrib`、低内存调优（共享实例可加 `--no-tune`）、建库生成 `.env` 及 `--revoke-superuser` |
 | [`scripts/backup.sh`](scripts/backup.sh) | 通用数据库热备份脚本（`pg_dump` 导出 + `gzip -t` 校验 + `--keep` 保留份数轮替，兼容 Docker 与原生 PG） |
 | [`scripts/doctor.sh`](scripts/doctor.sh) | 全程只读自检工具（检查 `.env`、`/health/ready`、`/api/bootstrap`、MQTT、PG 扩展与迁移数、`pg_dump` 版本及目录可写性） |
+| [`scripts/audit-outbound.py`](scripts/audit-outbound.py) | CI 外联白名单审计脚本，扫描 `crates/` 与 `web/` 全部 URL 字面量并校验零内联 `<script>` |
+| [`scripts/generate-sbom.py`](scripts/generate-sbom.py) | 基于 `Cargo.lock` 与 `web/package-lock.json` 生成 CycloneDX 1.5 JSON SBOM（纯标准库零依赖） |
 | [`scripts/sync_upstream_check.sh`](scripts/sync_upstream_check.sh) | 对比上游 [teslamate-org/teslamate](https://github.com/teslamate-org/teslamate) 的迁移脚本、阈值与看板变更 |
 
 ### 方式 E：源码原生编译（macOS `launchd` / Linux `systemd`）
@@ -424,47 +426,30 @@ cargo build --release --bin teslamate-rs
 
 ---
 
+## 安全自证与零信任核验
+
+**不要相信作者口头承诺，直接自己验证。** TeslaMate-RS 零遥测、零统计、零作者自建服务器、零外部 CDN 脚本。后端默认下发严格 `script-src 'self'` / `connect-src 'self'` CSP（无内联脚本、无 `eval`），CI 自动执行外联域名白名单审计与 `cargo audit`，官方镜像与后续版本二进制均附带 GitHub **SLSA Build Provenance** 来源证明。
+
+```bash
+# 1. 密码学核验 GHCR 镜像确实由本公开仓库在 GitHub Runner 上构建
+gh attestation verify oci://ghcr.io/elvin-li/teslamate-rs:latest --owner elvin-li
+
+# 2. 本地一键审计全库外链白名单与零内联脚本
+python3 scripts/audit-outbound.py
+
+# 3. 零 Token 只读试用（无需填入任何 Tesla OAuth Token 即可先体验全部看板）
+DISABLE_TESLA_API=true
+```
+
+完整外联白名单、CycloneDX 1.5 SBOM 生成、安全架构（`AES.GCM.V1`、`SHA-256` 分权令牌、默认关闭 MCP/Web Push、`read_only: true` + `cap_drop: ALL`）与漏洞私密披露流程详见 [**SECURITY.md**](SECURITY.md)。
+
+---
+
 ## 架构原理与 Workspace 模块
 
 ### 1. 运行时架构与高速读写链路
 
-```mermaid
-flowchart LR
-  subgraph Cloud["车端云服务与客户端"]
-    Tesla["Tesla Owner API 与 Streaming WS<br/>Text + Binary JSON · 国际区/国区自动路由"]
-    Browser["网页端 / Home Assistant Ingress<br/>HTTP/1.1（经反代可走 HTTP/2） · /ws/live · ETag 304 · Gzip"]
-  end
-
-  subgraph Bin["TeslaMate-RS 单二进制 (~7.8-10 MB · 空闲 4.1 MB · 2 线程 Tokio)"]
-    API["tm-crypto-api<br/>Cloak AES.GCM.V1 · rustls · Token 刷新"]
-    Core["tm-core (纯函数零 I/O)<br/>防唤醒车辆睡眠状态机"]
-    Batcher["PositionBatcher (写链路)<br/>UNNEST 微批：15 帧 / 5 秒 / SIGTERM<br/>(写事务减少 85%+)"]
-    Dash["Grafana 分析引擎 (读链路)<br/>25 套内置看板 SQL · 只读事务 + ETag/Gzip<br/>(1年冷查询 124 ms / 缓存 1.1 ms)"]
-    SPA["内嵌 Brotli-11 前端 SPA<br/>420.2 KB · ECharts 6 按需加载 + Leaflet Canvas"]
-    IO["tm-io<br/>MQTT/HA 脏检查 · SRTM 8B 偏移直读 · 逆地理编码"]
-    Pool["归零连接池 PG Pool<br/>min=0, max=3, idle=60s (休眠连接归 0)"]
-  end
-
-  subgraph Storage["持久化与外部生态"]
-    PG["PostgreSQL 15-19<br/>109 条官方 Ecto 迁移 + 3 张隔离 tm_* 表"]
-    Broker["MQTT Broker / Home Assistant"]
-    Disk["本地磁盘<br/>backups/ · import/ · srtm/ (.hgt)"]
-    CloudBak["端到端加密云备份<br/>FastCDC + AES-256-GCM (GCS/GDrive/S3/WebDAV)"]
-  end
-
-  Tesla <-->|"严格防唤醒守卫"| API
-  API --> Core
-  Core --> Batcher
-  Core --> IO
-  Batcher --> Pool
-  Dash -->|"READ ONLY 只读查询"| Pool
-  Pool <-->|"TCP 或 Unix Socket"| PG
-  IO <-->|"60+ 主题 / 自动发现"| Broker
-  IO <-->|"8 字节 read_exact_at"| Disk
-  SPA <-->|"REST + /ws/live"| Browser
-  Dash --> SPA
-  Pool -->|"pg_dump / 增量切片"| CloudBak
-```
+<img src="docs/architecture.zh-CN.svg" alt="TeslaMate-RS 架构总览" width="100%" />
 
 ### 2. 数据库部署拓扑（内置 PG 17 vs. 独立/多应用共享 PG 19）
 
@@ -495,11 +480,11 @@ flowchart TB
 
 | Crate | 核心职责 | 主要源码模块 |
 | --- | --- | --- |
-| [`crates/tm-db`](crates/tm-db) | 官方 Ecto 迁移执行器（`migrations_ecto/` 共 `109` 条 SQL）、`min_connections=0` 连接池、`UNNEST` 微批写入、`close_drive`、分时电价、Grafana SQL 引擎与列式分析查询 | `migrate.rs`、`pool.rs`、`batcher.rs`、`grafana_engine.rs`、`tariffs.rs`、`maintenance.rs` |
+| [`crates/tm-db`](crates/tm-db) | 官方 Ecto 迁移执行器（`migrations_ecto/` 共 `109` 条 SQL）、`min_connections=0` 连接池、`UNNEST` 微批写入、`close_drive`、分时电价、功能开关/旅程/天气/令牌持久化、Grafana SQL 引擎与列式分析查询 | `migrate.rs`、`pool.rs`、`batcher.rs`、`grafana_engine.rs`、`tariffs.rs`、`extensions.rs`、`analytics.rs`、`maintenance.rs` |
 | [`crates/tm-crypto-api`](crates/tm-crypto-api) | `Cloak.Ciphers.AES.GCM`（`AES.GCM.V1`）加解密、多账号 OAuth Token 自动刷新、Owner API 与 Streaming WS（Text + Binary JSON 帧解码） | `vault.rs`、`oauth.rs`、`owner_api.rs`、`streaming.rs` |
 | [`crates/tm-core`](crates/tm-core) | 零 I/O 纯函数防唤醒车辆状态机、单位换算与实时遥测摘要 | `machine.rs`、`summary.rs`、`units.rs`、`types.rs` |
 | [`crates/tm-io`](crates/tm-io) | `rumqttc` 脏检查 MQTT 发布器 + 实时连接状态监控、HA 自动发现、零堆内存 8 字节 SRTM 高程直读、OSM 逆地理缓存与地理围栏 | `mqtt.rs`、`home_assistant.rs`、`srtm.rs`、`geocoder.rs`、`geofence.rs`、`importer.rs` |
-| [`crates/tm-bin`](crates/tm-bin) | 受限 2-Worker Tokio 入口、Axum REST/WS/GPX/CSV 服务、Basic Auth、Brotli-11 静态资源路由、本地 `pg_dump` 与 FastCDC 增量云备份 | `main.rs`, `web.rs`, `assets.rs`, `grafana_store.rs`, `backup.rs`, `cloud_backup.rs`, `config.rs` |
+| [`crates/tm-bin`](crates/tm-bin) | 受限 2-Worker Tokio 入口、车辆监督 Actor、Axum REST/WS/GPX/CSV 服务、Basic Auth 与设备分权令牌、只读 MCP、纯 Rust Web Push（`ring 0.17`）、天气缓存、Brotli-11 静态资源路由、本地 `pg_dump` 与 FastCDC 增量云备份 | `main.rs`、`actor.rs`、`web.rs`、`mcp.rs`、`web_push.rs`、`device_auth.rs`、`weather.rs`、`assets.rs`、`grafana_store.rs`、`backup.rs`、`cloud_backup.rs`、`config.rs` |
 
 ### 跟进上游官方演进
 根目录 [UPSTREAM_COMMIT](UPSTREAM_COMMIT) 记录了当前对齐的官方基准版本（`v4.5.0`，并跟进融合了上游 `#6092`、`#5867`、`#5637` 等修复与功能）。可通过 `./scripts/sync_upstream_check.sh` 配合 [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) 比对上游迁移、阈值、MQTT 主题与仪表盘 SQL 变更。

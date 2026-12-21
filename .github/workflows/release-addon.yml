@@ -198,8 +198,11 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     outputs:
       digest: ${{ steps.merge.outputs.digest }}
+      owner: ${{ steps.merge.outputs.owner }}
       addon_ver: ${{ steps.merge.outputs.addon_ver }}
       push_ver_tag: ${{ steps.merge.outputs.push_ver_tag }}
     steps:
@@ -268,8 +271,16 @@ jobs:
             exit 1
           fi
           echo "digest=${MANIFEST_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "owner=${OWNER}" >> "$GITHUB_OUTPUT"
           echo "addon_ver=${ADDON_VER}" >> "$GITHUB_OUTPUT"
           echo "push_ver_tag=${PUSH_VER_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest multi-arch container image (SLSA Build Provenance)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ steps.merge.outputs.owner }}/teslamate-rs
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
 
   build-ha-addon:
     needs: [merge-app-manifest]
@@ -289,6 +300,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
 
@@ -328,6 +341,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Build & push HA Add-on image (${{ matrix.arch }})
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: ./teslamate-rs
@@ -338,6 +352,13 @@ jobs:
             BUILD_FROM=${{ matrix.base }}
             BINARY_IMAGE=ghcr.io/${{ steps.meta.outputs.owner }}/teslamate-rs@${{ needs.merge-app-manifest.outputs.digest }}
           tags: ${{ steps.meta.outputs.tags }}
+
+      - name: Attest HA Add-on image (SLSA Build Provenance)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ steps.meta.outputs.owner }}/teslamate-rs-${{ matrix.arch }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
   build-web-dist:
     runs-on: ubuntu-latest
@@ -450,6 +471,8 @@ jobs:
     permissions:
       contents: write
       packages: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
 
@@ -504,10 +527,29 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - name: Generate CycloneDX 1.5 SBOM
+        run: |
+          SBOM="teslamate-rs-${TARGET_TAG}-sbom.cdx.json"
+          python3 scripts/generate-sbom.py --version "${TARGET_TAG#v}" --output "dist/${SBOM}"
+          (cd dist && sha256sum "${SBOM}" > "${SBOM}.sha256")
+
       - name: Generate combined SHA256SUMS
         run: |
           cat dist/*.sha256 | sort -k2 > dist/SHA256SUMS
           ls -lh dist/
+
+      - name: Attest native binaries & SBOM (SLSA Build Provenance)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/teslamate-rs-${{ env.TARGET_TAG }}-linux-amd64
+            dist/teslamate-rs-${{ env.TARGET_TAG }}-linux-arm64
+            dist/teslamate-rs-${{ env.TARGET_TAG }}-linux-armv7
+            dist/teslamate-rs-${{ env.TARGET_TAG }}-darwin-arm64
+            dist/teslamate-rs-${{ env.TARGET_TAG }}-darwin-amd64
+            dist/teslamate-rs-${{ env.TARGET_TAG }}-windows-amd64.exe
+            dist/teslamate-rs-${{ env.TARGET_TAG }}-sbom.cdx.json
+            dist/SHA256SUMS
 
       - name: Attach binaries to GitHub Release
         uses: softprops/action-gh-release@v2

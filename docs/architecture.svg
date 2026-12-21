@@ -1,0 +1,182 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 734" width="1160" height="734" role="img" aria-label="TeslaMate-RS Architecture Overview">
+  <defs>
+    <linearGradient id="heroGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#131c31" />
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+      .hero-title { font-size: 21.5px; font-weight: 700; fill: #ffffff; letter-spacing: -0.2px; }
+      .hero-sub { font-size: 12px; font-weight: 400; fill: #94a3b8; }
+      .badge-top { font-size: 13px; font-weight: 700; fill: #ffffff; }
+      .badge-bot { font-size: 11px; font-weight: 500; fill: #a7f3d0; }
+      .tier-title { font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+      .card-title { font-size: 12.2px; font-weight: 700; fill: #0f172a; }
+      .card-title-w { font-size: 12.2px; font-weight: 700; fill: #ffffff; }
+      .card-sub { font-size: 10.5px; font-weight: 400; fill: #475569; }
+      .card-sub-w { font-size: 10.5px; font-weight: 400; fill: #dbeafe; }
+      .gold-title { font-size: 12.2px; font-weight: 700; fill: #713f12; }
+      .gold-sub { font-size: 10.6px; font-weight: 400; fill: #854d0e; }
+    </style>
+  </defs>
+
+  <!-- Outer frame -->
+  <rect x="0" y="0" width="1160" height="734" rx="14" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" />
+
+  <!-- Hero Banner -->
+  <rect x="24" y="20" width="1112" height="76" rx="12" fill="url(#heroGrad)" />
+  <text x="44" y="53" class="sans hero-title">TeslaMate-RS — Single-Binary Rust Telemetry Engine (v0.9.0)</text>
+  <text x="44" y="77" class="sans hero-sub">Zero Elixir/BEAM · Zero Grafana · 2-Worker Tokio · Pure-Rust rustls / ring P-256 · PostgreSQL 15–19 Compatible</text>
+
+  <!-- Right Emerald Stat Badge -->
+  <rect x="870" y="33" width="246" height="50" rx="8" fill="#065f46" stroke="#10b981" stroke-width="1.2" />
+  <text x="993" y="54" text-anchor="middle" class="sans badge-top">~4.1 MB Idle RAM · 0 Grafana</text>
+  <text x="993" y="72" text-anchor="middle" class="sans badge-bot">~8.6–11 MB stripped Rust binary</text>
+
+  <!-- Tier 1: Runtime Core -->
+  <rect x="24" y="112" width="1112" height="96" rx="12" fill="#eff6ff" stroke="#60a5fa" stroke-width="1.4" />
+  <text x="44" y="136" class="sans tier-title">Runtime Core (crates/tm-core · tm-db · tm-bin/actor.rs · main.rs)</text>
+
+  <g>
+    <rect x="44" y="148" width="256" height="46" rx="8" fill="#1d4ed8" />
+    <text x="58" y="168" class="sans card-title-w">Vehicle Supervisor</text>
+    <text x="58" y="184" class="mono card-sub-w">actor isolate · backoff · shutdown</text>
+  </g>
+  <g>
+    <rect x="316" y="148" width="256" height="46" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="330" y="168" class="sans card-title">Anti-Wakeup FSM (tm-core)</text>
+    <text x="330" y="184" class="mono card-sub">zero I/O · sleep guard · retry_after</text>
+  </g>
+  <g>
+    <rect x="588" y="148" width="256" height="46" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="602" y="168" class="sans card-title">Scale-to-Zero PG Pool</text>
+    <text x="602" y="184" class="mono card-sub">min=0 idle=60s · UNNEST batcher</text>
+  </g>
+  <g>
+    <rect x="860" y="148" width="256" height="46" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="874" y="168" class="sans card-title">Official Schema + tm_*</text>
+    <text x="874" y="184" class="mono card-sub">109 Ecto migrations · AES.GCM.V1</text>
+  </g>
+
+  <!-- Blue downward arrows (Tier 1 -> Tier 2) -->
+  <line x1="296" y1="208" x2="296" y2="222" stroke="#2563eb" stroke-width="2" />
+  <polygon points="291,221 301,221 296,230" fill="#2563eb" />
+  <line x1="864" y1="208" x2="864" y2="222" stroke="#2563eb" stroke-width="2" />
+  <polygon points="859,221 869,221 864,230" fill="#2563eb" />
+
+  <!-- Tier 2 Left: Telemetry Ingestion, Crypto Vault & Data Pipeline -->
+  <rect x="24" y="232" width="544" height="262" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4" />
+  <text x="44" y="256" class="sans tier-title">1. Telemetry Ingestion, Crypto Vault &amp; Data Pipeline</text>
+
+  <g>
+    <rect x="44" y="268" width="244" height="62" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="58" y="289" class="sans card-title">Tesla Owner API &amp; WS</text>
+    <text x="58" y="306" class="mono card-sub">Text + Binary JSON · Global / CN</text>
+    <text x="58" y="321" class="mono card-sub">multi-account OAuth auto-refresh</text>
+  </g>
+  <g>
+    <rect x="304" y="268" width="244" height="62" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="318" y="289" class="sans card-title">Cloak Crypto Vault</text>
+    <text x="318" y="306" class="mono card-sub">AES.GCM.V1 · rustls (0 OpenSSL)</text>
+    <text x="318" y="321" class="mono card-sub">drop-in private.tokens compat</text>
+  </g>
+  <g>
+    <rect x="44" y="342" width="244" height="62" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="58" y="363" class="sans card-title">PositionBatcher &amp; Drives</text>
+    <text x="58" y="380" class="mono card-sub">15 frames / 5s / SIGTERM flush</text>
+    <text x="58" y="395" class="mono card-sub">85%+ fewer txns · close_drive</text>
+  </g>
+  <g>
+    <rect x="304" y="342" width="244" height="62" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="318" y="363" class="sans card-title">TOU Tariffs &amp; SRTM Terrain</text>
+    <text x="318" y="380" class="mono card-sub">tz-aware TOU spans · OSM geocode</text>
+    <text x="318" y="395" class="mono card-sub">8-byte .hgt seeks (0 B heap)</text>
+  </g>
+
+  <!-- Gold safety callout -->
+  <rect x="44" y="418" width="504" height="58" rx="8" fill="#fefce8" stroke="#eab308" stroke-width="1.4" />
+  <text x="58" y="441" class="sans gold-title">30-Second Lossless Migration &amp; Anti-Vampire Guard</text>
+  <text x="58" y="460" class="mono gold-sub">Zero _sqlx_migrations · instant rollback · never wakes sleeping cars</text>
+
+  <!-- Tier 2 Right: Built-In Analytics Engine, Modules & Backup Sync -->
+  <rect x="592" y="232" width="544" height="262" rx="12" fill="#f0fdf4" stroke="#4ade80" stroke-width="1.4" />
+  <text x="612" y="256" class="sans tier-title">2. Built-In Analytics Engine, Modules &amp; Backup Sync</text>
+
+  <g>
+    <rect x="612" y="268" width="244" height="62" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="626" y="289" class="sans card-title">Grafana SQL Engine (25)</text>
+    <text x="626" y="306" class="mono card-sub">BEGIN READ ONLY · ETag 304/gzip</text>
+    <text x="626" y="321" class="mono card-sub">124 ms 1y cold · 1.1 ms cached</text>
+  </g>
+  <g>
+    <rect x="872" y="268" width="244" height="62" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="886" y="289" class="sans card-title">Reports, Weather &amp; Share</text>
+    <text x="886" y="306" class="mono card-sub">Monthly/Year Review · repark</text>
+    <text x="886" y="321" class="mono card-sub">Open-Meteo 0.1° · 1080×1620 PNG</text>
+  </g>
+  <g>
+    <rect x="612" y="342" width="244" height="62" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="626" y="363" class="sans card-title">FastCDC Cloud Backup</text>
+    <text x="626" y="380" class="mono card-sub">rolling hash dedup · AES-256-GCM</text>
+    <text x="626" y="395" class="mono card-sub">GCS · GDrive · S3 · WebDAV</text>
+  </g>
+  <g>
+    <rect x="872" y="342" width="244" height="62" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="886" y="363" class="sans card-title">Maintenance &amp; Journeys</text>
+    <text x="886" y="380" class="mono card-sub">split merge · orphan repair</text>
+    <text x="886" y="395" class="mono card-sub">multi-leg journeys · pg_dump</text>
+  </g>
+
+  <!-- Bottom feature flags card -->
+  <rect x="612" y="418" width="504" height="58" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+  <text x="626" y="441" class="sans card-title">Persisted Live Feature Flags (public.tm_feature_prefs)</text>
+  <text x="626" y="460" class="mono card-sub">Per-module hot toggles · MCP &amp; Web Push default OFF · instant apply</text>
+
+  <!-- Slate downward arrows (Tier 2 -> Tier 3) -->
+  <line x1="296" y1="494" x2="296" y2="508" stroke="#64748b" stroke-width="2" />
+  <polygon points="291,507 301,507 296,516" fill="#64748b" />
+  <line x1="864" y1="494" x2="864" y2="508" stroke="#64748b" stroke-width="2" />
+  <polygon points="859,507 869,507 864,516" fill="#64748b" />
+
+  <!-- Tier 3: Web Cockpit, Home Assistant Integrations & External Surfaces -->
+  <rect x="24" y="518" width="1112" height="196" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4" />
+  <text x="44" y="542" class="sans tier-title">3. Web Cockpit, Home Assistant Integrations &amp; External Surfaces</text>
+
+  <g>
+    <rect x="44" y="556" width="256" height="140" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="58" y="580" class="sans card-title">Web Cockpit (:4000 / Sock)</text>
+    <text x="58" y="601" class="mono card-sub">Preact 10 + Bulma + lazy ECharts</text>
+    <text x="58" y="619" class="mono card-sub">445 KB Brotli-11 · /ws/live</text>
+    <text x="58" y="637" class="mono card-sub">6 Light/Dark themes · 3 sizes</text>
+    <text x="58" y="655" class="mono card-sub">24h timeline · TPMS · Leaflet</text>
+    <text x="58" y="673" class="mono card-sub">HTTP_UNIX_SOCKET · Basic Auth</text>
+  </g>
+  <g>
+    <rect x="316" y="556" width="256" height="140" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="330" y="580" class="sans card-title">MQTT &amp; Home Assistant</text>
+    <text x="330" y="601" class="mono card-sub">MQTT 3.1.1 (TCP / rustls TLS)</text>
+    <text x="330" y="619" class="mono card-sub">FxHashMap dirty-check publisher</text>
+    <text x="330" y="637" class="mono card-sub">HA Auto-Discovery + live badge</text>
+    <text x="330" y="655" class="mono card-sub">command/logging remote control</text>
+    <text x="330" y="673" class="mono card-sub">HA Add-on (embedded PG17 / ext)</text>
+  </g>
+  <g>
+    <rect x="588" y="556" width="256" height="140" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="602" y="580" class="sans card-title">Read-Only MCP &amp; Device Auth</text>
+    <text x="602" y="601" class="mono card-sub">POST /mcp JSON-RPC (def OFF)</text>
+    <text x="602" y="619" class="mono card-sub">8 read-only tools · 50-item cap</text>
+    <text x="602" y="637" class="mono card-sub">auto VIN &amp; exact GPS redaction</text>
+    <text x="602" y="655" class="mono card-sub">SHA-256 scoped tokens (ro/mcp)</text>
+    <text x="602" y="673" class="mono card-sub">one-time expiring pairing codes</text>
+  </g>
+  <g>
+    <rect x="860" y="556" width="256" height="140" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1" />
+    <text x="874" y="580" class="sans card-title">Web Push, Exports &amp; Deploy</text>
+    <text x="874" y="601" class="mono card-sub">ring 0.17 VAPID ES256 + aes128</text>
+    <text x="874" y="619" class="mono card-sub">drive summary · monthly · drain</text>
+    <text x="874" y="637" class="mono card-sub">GPX 1.1 tracks · UTF-8 BOM CSV</text>
+    <text x="874" y="655" class="mono card-sub">/health &amp; /health/ready probes</text>
+    <text x="874" y="673" class="mono card-sub">Docker 3-arch · 6 native bins</text>
+  </g>
+</svg>

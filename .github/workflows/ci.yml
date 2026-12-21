@@ -75,3 +75,33 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: postgres
         run: cargo test -p tm-db --test db_integration -- --test-threads=1
+
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify outbound URL allowlist & zero inline scripts
+        run: python3 scripts/audit-outbound.py
+
+      - name: Verify CycloneDX 1.5 SBOM generation
+        run: python3 scripts/generate-sbom.py --version dev --output /tmp/sbom.cdx.json && ls -lh /tmp/sbom.cdx.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify uncompiled rsa crate stays absent from active dependency graph
+        run: |
+          if cargo tree -i rsa --locked 2>/dev/null | grep -q .; then
+            echo "ERROR: rsa entered active dependency graph" >&2
+            cargo tree -i rsa --locked >&2
+            exit 1
+          fi
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # RUSTSEC-2023-0071 only lives inside optional disabled sqlx-mysql -> rsa,
+      # and the previous step guarantees rsa is absent from the compiled graph.
+      - name: Run RustSec cargo-audit
+        run: cargo audit --ignore RUSTSEC-2023-0071
