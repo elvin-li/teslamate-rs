@@ -16,23 +16,22 @@ use tm_core::{
     CarSettings, ChargeSnapshot, DriveSnapshot, Effect, InputEvent, StreamSnapshot,
     VehicleDataSnapshot, VehiclePhase, VehicleState, VehicleSummary, transition,
 };
-use tm_crypto_api::oauth::{
-    jwt_expiry_unix, refresh_access_token_with_region, stream_url_for_token, token_region,
-};
+use tm_crypto_api::oauth::stream_url_for_token;
 use tm_crypto_api::owner_api::{ApiVehicle, DriveState as ApiDriveState};
 use tm_crypto_api::streaming::{StreamSessionEnd, run_stream_session};
 use tm_crypto_api::{ApiError, OwnerApiClient, StreamEvent, TelemetrySource, Vault};
 use tm_db::accounts::{
-    get_account, get_primary_account, list_accounts, list_car_account_bindings,
-    update_account_sync_status, update_account_tokens, upsert_car_account_binding,
+    get_account, list_accounts, list_car_account_bindings, update_account_sync_status,
+    upsert_car_account_binding,
 };
 use tm_db::queries::{
     CarUpsert, cancel_update, complete_charging_process, finish_update, get_latest_position,
-    get_latest_vehicle_snapshot, get_tokens, insert_charge, list_cars_with_settings,
-    list_geofences, list_open_charging_processes, list_open_drives, recalculate_efficiency,
+    get_latest_vehicle_snapshot, insert_charge, list_cars_with_settings, list_geofences,
+    list_open_charging_processes, list_open_drives, recalculate_efficiency,
     start_charging_process, start_drive, start_state, start_update, update_drive_addresses,
-    upsert_car_discovered, upsert_tokens,
+    upsert_car_discovered,
 };
+use crate::token_manager::TokenRefreshMode;
 use tm_db::types::{CarWithSettings, GeofenceRow, NewCharge, StateStatus};
 use tm_db::{CloseDriveOutcome, NewPosition, PositionBatcher, close_drive};
 use tm_io::{MqttCommand, OsmGeocoder, SrtmReader, match_geofence};
@@ -68,6 +67,7 @@ pub struct CarBinding {
 pub struct AppState {
     pub config: AppConfig,
     pub pool: PgPool,
+    pub analytics_pool: PgPool,
     pub vault: Option<Vault>,
     pub http: reqwest::Client,
     pub owner_api: OwnerApiClient,
@@ -96,6 +96,8 @@ pub struct AppState {
     pub grafana: Arc<GrafanaStore>,
     pub feature_prefs: Arc<RwLock<tm_db::extensions::FeaturePrefs>>,
     pub pair_limiter: Arc<tokio::sync::Mutex<crate::device_auth::PairingRateLimiter>>,
+    pub verified_tokens: crate::device_auth::VerifiedTokenCache,
+    pub weather_inflight: tokio::sync::Mutex<HashSet<(i32, i32, NaiveDateTime)>>,
 }
 
 impl AppState {
@@ -135,7 +137,7 @@ impl AppState {
         }
     }
 
-    async fn lock_for_account(&self, account_id: i32) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) async fn lock_for_account(&self, account_id: i32) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.account_locks.lock().await;
         Arc::clone(
             map.entry(account_id)
@@ -146,148 +148,6 @@ impl AppState {
     pub async fn invalidate_account_cache(&self, account_id: i32) {
         self.token_cache.write().await.remove(&account_id);
         self.failed_accounts.write().await.remove(&account_id);
-    }
-
-    pub async fn decrypt_account_tokens(&self, account_id: i32) -> Option<CachedTokenPair> {
-        let vault = self.vault.as_ref()?;
-        let acc_row = get_account(&self.pool, account_id).await.ok()??;
-        let access = acc_row
-            .access
-            .as_deref()
-            .and_then(|b| vault.decrypt(b).ok())
-            .unwrap_or_default();
-        let refresh = acc_row
-            .refresh
-            .as_deref()
-            .and_then(|b| vault.decrypt(b).ok())
-            .unwrap_or_default();
-        if refresh.is_empty() && access.is_empty() {
-            return None;
-        }
-        let region = if acc_row.region == "cn" || token_region(&access, &refresh) == "cn" {
-            "cn".to_owned()
-        } else {
-            "global".to_owned()
-        };
-        let exp_unix = jwt_expiry_unix(&access);
-        Some(CachedTokenPair {
-            access,
-            refresh,
-            region,
-            exp_unix,
-            auth_failed: false,
-        })
-    }
-
-    pub async fn load_decrypted_tokens(&self) -> Option<(String, String)> {
-        if let Ok(Some(primary)) = get_primary_account(&self.pool).await
-            && let Some(pair) = self.decrypt_account_tokens(primary.id).await
-        {
-            return Some((pair.access, pair.refresh));
-        }
-        let vault = self.vault.as_ref()?;
-        let row = get_tokens(&self.pool).await.ok()??;
-        let access = row
-            .access
-            .as_deref()
-            .and_then(|b| vault.decrypt(b).ok())
-            .unwrap_or_default();
-        let refresh = row
-            .refresh
-            .as_deref()
-            .and_then(|b| vault.decrypt(b).ok())
-            .unwrap_or_default();
-        if refresh.is_empty() && access.is_empty() {
-            None
-        } else {
-            Some((access, refresh))
-        }
-    }
-
-    pub async fn get_valid_access_token_for_account(
-        &self,
-        account_id: i32,
-        force_refresh: bool,
-    ) -> Result<String, ApiError> {
-        let acct_lock = self.lock_for_account(account_id).await;
-        let _guard = acct_lock.lock().await;
-
-        let cached = if !force_refresh {
-            self.token_cache.read().await.get(&account_id).cloned()
-        } else {
-            None
-        };
-        let mut pair = match cached {
-            Some(c) => c,
-            None => match self.decrypt_account_tokens(account_id).await {
-                Some(p) => p,
-                None => {
-                    // Only fall back to legacy single-account private.tokens when no tm_accounts row exists
-                    let row_exists = get_account(&self.pool, account_id).await.ok().flatten().is_some();
-                    if !row_exists && let Some((a, r)) = self.load_decrypted_tokens().await {
-                        CachedTokenPair {
-                            region: token_region(&a, &r).to_owned(),
-                            exp_unix: jwt_expiry_unix(&a),
-                            access: a,
-                            refresh: r,
-                            auth_failed: false,
-                        }
-                    } else {
-                        return Err(ApiError::Unauthorized);
-                    }
-                }
-            },
-        };
-
-        let now = Utc::now().timestamp();
-        let needs_refresh = force_refresh
-            || pair.access.is_empty()
-            || pair.exp_unix.is_some_and(|exp| exp <= now + 120);
-
-        if !needs_refresh {
-            self.token_cache
-                .write()
-                .await
-                .insert(account_id, pair.clone());
-            return Ok(pair.access);
-        }
-
-        if pair.refresh.is_empty() {
-            return Err(ApiError::Unauthorized);
-        }
-        let vault = self
-            .vault
-            .as_ref()
-            .ok_or_else(|| ApiError::Vault("ENCRYPTION_KEY missing".to_owned()))?;
-
-        let refreshed = refresh_access_token_with_region(
-            &self.http,
-            &pair.refresh,
-            Some(&pair.access),
-            Some(&pair.region),
-        )
-        .await?;
-        let region = token_region(&refreshed.access_token, &refreshed.refresh_token).to_owned();
-        let enc_acc = vault.encrypt(&refreshed.access_token)?;
-        let enc_ref = vault.encrypt(&refreshed.refresh_token)?;
-
-        if get_account(&self.pool, account_id).await.ok().flatten().is_some() {
-            let _ = update_account_tokens(&self.pool, account_id, &region, &enc_acc, &enc_ref).await;
-            let _ = update_account_sync_status(&self.pool, account_id, false, None).await;
-        } else {
-            let _ = upsert_tokens(&self.pool, &enc_acc, &enc_ref).await;
-        }
-
-        pair = CachedTokenPair {
-            exp_unix: jwt_expiry_unix(&refreshed.access_token),
-            access: refreshed.access_token.clone(),
-            refresh: refreshed.refresh_token,
-            region,
-            auth_failed: false,
-        };
-        self.token_cache.write().await.insert(account_id, pair.clone());
-        self.failed_accounts.write().await.remove(&account_id);
-        Ok(pair.access)
     }
 
     pub async fn mark_account_auth_failed(&self, account_id: i32, msg: &str) {
@@ -399,7 +259,7 @@ impl AppState {
         let api_cars = match self.owner_api.list_vehicles(&token).await {
             Ok(v) => v,
             Err(ApiError::Unauthorized) => {
-                let retry_tok = match self.get_valid_access_token_for_account(account_id, true).await {
+                let retry_tok = match self.get_access_token_with_mode(account_id, TokenRefreshMode::FailedToken(&token)).await {
                     Ok(t) => t,
                     Err(e) => {
                         let msg = format!("{e}");
@@ -698,7 +558,7 @@ async fn run_vehicle_actor(
         ..Default::default()
     };
 
-    let mut batcher = PositionBatcher::new(app.pool.clone());
+    let mut batcher = PositionBatcher::new_live_vehicle(app.pool.clone());
     let mut last_data: Option<VehicleDataSnapshot> = None;
     let mut pending_close_drives: VecDeque<i32> = VecDeque::new();
     let mut pending_complete_charges: VecDeque<i32> = VecDeque::new();
@@ -920,6 +780,15 @@ async fn run_vehicle_actor(
                         pending_events.push(InputEvent::StreamConnected);
                     }
                     StreamEvent::Frame(f) => {
+                        let max_valid_ts = Utc::now().timestamp_millis() + 5 * 60_000;
+                        if f.timestamp_ms > max_valid_ts {
+                            warn!(
+                                car_id = car.id,
+                                frame_ts_ms = f.timestamp_ms,
+                                "dropping streaming frame with corrupted future timestamp (>5m ahead of wall clock)"
+                            );
+                            continue;
+                        }
                         let snap = StreamSnapshot {
                             timestamp_ms: f.timestamp_ms,
                             speed_kmh: f.speed_mph.map(|m| miles_to_km(m).round() as i16),
@@ -1076,7 +945,7 @@ async fn run_vehicle_actor(
                             Ok(tok) => {
                                 let res = match app.owner_api.get_vehicle(&tok, binding.remote_eid).await {
                                     Err(ApiError::Unauthorized) => {
-                                        match app.get_valid_access_token_for_account(binding.account_id, true).await {
+                                        match app.get_access_token_with_mode(binding.account_id, TokenRefreshMode::FailedToken(&tok)).await {
                                             Ok(rtok) => app.owner_api.get_vehicle(&rtok, binding.remote_eid).await,
                                             Err(e) => Err(e),
                                         }
@@ -1149,7 +1018,7 @@ async fn run_vehicle_actor(
                                 let mut used_tok = tok.clone();
                                 let mut res = app.owner_api.get_vehicle_data(&tok, binding.remote_eid).await;
                                 if matches!(res, Err(ApiError::Unauthorized)) {
-                                    match app.get_valid_access_token_for_account(binding.account_id, true).await {
+                                    match app.get_access_token_with_mode(binding.account_id, TokenRefreshMode::FailedToken(&tok)).await {
                                         Ok(rtok) => {
                                             used_tok = rtok.clone();
                                             res = app.owner_api.get_vehicle_data(&rtok, binding.remote_eid).await;
@@ -1173,7 +1042,15 @@ async fn run_vehicle_actor(
                                             warn!(car_id = car.id, "ignoring partial online vehicle_data without required telemetry blocks");
                                             pending_events.push(InputEvent::IncompleteVehicleData);
                                         } else {
-                                            let snap = api_vehicle_to_snapshot(&v);
+                                            let mut snap = api_vehicle_to_snapshot(&v);
+                                            let now_wall_ms = Utc::now().timestamp_millis();
+                                            if snap.drive.timestamp_ms.is_some_and(|ts| ts > now_wall_ms + 5 * 60_000) {
+                                                warn!(car_id = car.id, "clamping corrupted future drive_state timestamp to wall clock");
+                                                snap.drive.timestamp_ms = Some(now_wall_ms);
+                                            }
+                                            if snap.timestamp_ms.is_some_and(|ts| ts > now_wall_ms + 5 * 60_000) {
+                                                snap.timestamp_ms = Some(now_wall_ms);
+                                            }
                                             summary.apply_vehicle_data(&snap);
                                             if let (Some(lat), Some(lon)) =
                                                 (summary.latitude, summary.longitude)
@@ -1733,10 +1610,12 @@ async fn run_stream_supervisor(
     tx: mpsc::Sender<(u64, StreamEvent)>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let mut force_refresh = false;
+    let mut failed_token: Option<String> = None;
     let mut had_any_data = false;
     let mut consecutive_failures: u32 = 0;
     let mut consecutive_timeouts: u32 = 0;
+    let mut consecutive_token_expiries: u32 = 0;
+    let mut consecutive_stream_401s: u8 = 0;
     let (inner_tx, mut inner_rx) = mpsc::channel::<StreamEvent>(64);
     let fwd_tx = tx.clone();
     let fwd_handle = tokio::spawn(async move {
@@ -1751,15 +1630,39 @@ async fn run_stream_supervisor(
         if tx.is_closed() || *stop_rx.borrow() {
             break;
         }
+        let refresh_mode = match failed_token.as_deref() {
+            Some(ft) => TokenRefreshMode::FailedToken(ft),
+            None => TokenRefreshMode::Normal,
+        };
         let tok = match app
-            .get_valid_access_token_for_account(account_id, force_refresh)
+            .get_access_token_with_mode(account_id, refresh_mode)
             .await
         {
-            Ok(t) => t,
+            Ok(t) => {
+                consecutive_stream_401s = 0;
+                t
+            }
             Err(ApiError::Unauthorized) => {
-                app.mark_account_auth_failed(account_id, "401 Unauthorized (streaming)")
+                consecutive_stream_401s = consecutive_stream_401s.saturating_add(1);
+                if consecutive_stream_401s >= 5 {
+                    app.mark_account_auth_failed(
+                        account_id,
+                        "401 Unauthorized (streaming, 5 consecutive failures)",
+                    )
                     .await;
-                break;
+                    break;
+                }
+                let backoff = (5u64 << consecutive_stream_401s.min(4)).min(60);
+                warn!(
+                    car_id,
+                    attempt = consecutive_stream_401s,
+                    backoff_sec = backoff,
+                    "stream token unauthorized; backing off before retry"
+                );
+                if sleep_or_stop(&mut stop_rx, backoff).await {
+                    break;
+                }
+                continue;
             }
             Err(e) => {
                 consecutive_failures += 1;
@@ -1776,7 +1679,8 @@ async fn run_stream_supervisor(
                 continue;
             }
         };
-        force_refresh = false;
+        failed_token = None;
+        let used_tok = tok.clone();
         let stream_url = stream_url_for_token(&tok);
         let init_timeout = if consecutive_timeouts == 0 {
             10
@@ -1803,10 +1707,23 @@ async fn run_stream_supervisor(
                 }
             }
             Ok(StreamSessionEnd::TokenExpired) => {
-                force_refresh = true;
-                consecutive_failures = 0;
-                consecutive_timeouts = 0;
-                if sleep_or_stop(&mut stop_rx, 1).await {
+                consecutive_token_expiries = consecutive_token_expiries.saturating_add(1);
+                failed_token = Some(used_tok);
+                // Exponential backoff prevents infinite 1s OAuth hammering if WS persistently rejects tokens
+                let backoff = match consecutive_token_expiries {
+                    1 => 2,
+                    2 => 10,
+                    3 => 30,
+                    4 => 120,
+                    _ => 300,
+                };
+                warn!(
+                    car_id,
+                    consecutive_token_expiries,
+                    backoff_sec = backoff,
+                    "streaming token rejected; scheduling singleflight refresh with backoff"
+                );
+                if sleep_or_stop(&mut stop_rx, backoff).await {
                     break;
                 }
             }
@@ -1815,6 +1732,7 @@ async fn run_stream_supervisor(
                 if had_data {
                     had_any_data = true;
                     consecutive_timeouts = 0;
+                    consecutive_token_expiries = 0;
                 } else {
                     consecutive_timeouts = consecutive_timeouts.saturating_add(1);
                     if had_any_data && consecutive_timeouts % 10 == 5 {
@@ -1836,6 +1754,7 @@ async fn run_stream_supervisor(
                     had_any_data = true;
                     consecutive_timeouts = 0;
                     consecutive_failures = 0;
+                    consecutive_token_expiries = 0;
                 } else {
                     consecutive_failures += 1;
                 }
@@ -2356,6 +2275,7 @@ mod tests {
         let app = Arc::new(AppState {
             config: cfg,
             pool: pool.clone(),
+            analytics_pool: pool.clone(),
             vault: None,
             http,
             owner_api,
@@ -2392,6 +2312,8 @@ mod tests {
             pair_limiter: Arc::new(tokio::sync::Mutex::new(
                 crate::device_auth::PairingRateLimiter::default(),
             )),
+            verified_tokens: crate::device_auth::VerifiedTokenCache::default(),
+            weather_inflight: tokio::sync::Mutex::new(HashSet::new()),
         });
 
         let (tx, mut rx) = mpsc::channel(4);

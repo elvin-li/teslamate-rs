@@ -195,7 +195,7 @@ impl SrtmReader {
         }
 
         {
-            let mut st = self.state.lock().expect("srtm state mutex poisoned");
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.is_missing(&tile_file) {
                 return Ok(None);
             }
@@ -212,14 +212,14 @@ impl SrtmReader {
             Err(e) => {
                 self.state
                     .lock()
-                    .expect("srtm state mutex poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .record_failure();
                 return Err(SrtmError::Http(e));
             }
         };
 
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            let mut st = self.state.lock().expect("srtm state mutex poisoned");
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.insert_missing(tile_file);
             st.record_success();
             return Ok(None);
@@ -229,7 +229,7 @@ impl SrtmReader {
             let status = resp.status();
             self.state
                 .lock()
-                .expect("srtm state mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .record_failure();
             return Err(SrtmError::HttpStatus(status));
         }
@@ -237,7 +237,7 @@ impl SrtmReader {
         if let Err(e) = std::fs::create_dir_all(dir) {
             self.state
                 .lock()
-                .expect("srtm state mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .record_failure();
             return Err(SrtmError::Io(e));
         }
@@ -266,28 +266,28 @@ impl SrtmReader {
                 if let Err(e) = std::fs::rename(&tmp_path, &tile_path) {
                     self.state
                         .lock()
-                        .expect("srtm state mutex poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .record_failure();
                     return Err(SrtmError::Io(e));
                 }
                 tmp_guard.armed = false;
                 self.state
                     .lock()
-                    .expect("srtm state mutex poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .record_success();
                 Ok(self.lookup(lat, lon))
             }
             Ok(bad_len) => {
                 self.state
                     .lock()
-                    .expect("srtm state mutex poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .record_failure();
                 Err(SrtmError::InvalidTile(bad_len))
             }
             Err(e) => {
                 self.state
                     .lock()
-                    .expect("srtm state mutex poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .record_failure();
                 Err(e)
             }

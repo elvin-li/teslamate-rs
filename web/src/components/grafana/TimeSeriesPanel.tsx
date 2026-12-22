@@ -501,7 +501,7 @@ export function TimeSeriesPanel({
             : undefined,
         itemStyle: {
           color: lineColor,
-          ...(sType === 'bar' ? { borderRadius: [3, 3, 0, 0] } : {}),
+          ...(sType === 'bar' ? { borderRadius: [4, 4, 0, 0] } : {}),
         },
         data: cand.points,
         ...(si === 0 && markLineData.length > 0
@@ -588,7 +588,7 @@ export function TimeSeriesPanel({
               const tipName = cand?.fullName ?? it.seriesName;
               return `<div style="display:flex;justify-content:space-between;gap:12px"><span>${it.marker}${escHtml(tipName)}</span><strong>${escHtml(txt)}</strong></div>`;
             });
-            return `<div style="font-weight:600;margin-bottom:4px">${head}</div>${lines.join('')}`;
+            return `<div style="font-weight:600;margin-bottom:5px;padding-bottom:3px;border-bottom:1px solid rgba(148,163,184,0.18)">${head}</div>${lines.join('')}`;
           },
         },
         legend: {

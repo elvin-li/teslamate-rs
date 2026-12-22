@@ -30,7 +30,14 @@ self.addEventListener('push', function (event) {
 
 self.addEventListener('notificationclick', function (event) {
   event.notification.close();
-  var targetUrl = (event.notification.data && event.notification.data.url) || './#/';
+  var rawTarget = (event.notification.data && event.notification.data.url) || './#/';
+  var targetUrl = './#/';
+  try {
+    var parsedUrl = new URL(rawTarget, self.location.origin);
+    if (parsedUrl.origin === self.location.origin) {
+      targetUrl = parsedUrl.href;
+    }
+  } catch (_) {}
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (list) {
       for (var i = 0; i < list.length; i++) {

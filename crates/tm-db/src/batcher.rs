@@ -4,14 +4,28 @@ use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
 use rust_decimal::Decimal;
+use rustc_hash::FxHashMap;
 use sqlx::{PgPool, Row};
 use tracing::{debug, warn};
 
 use crate::error::Result;
+use crate::telemetry_gate::{PARKED_HEARTBEAT_SECS, ParkedPositionGate};
 
 pub const MAX_QUEUE_CAPACITY: usize = 2048;
 pub const FLUSH_THRESHOLD_ROWS: usize = 15;
 pub const FLUSH_MAX_AGE: Duration = Duration::from_secs(5);
+
+/// Live streaming coalescing defaults (fewer WAL fsync commits per drive while preserving 10s max age).
+pub const STREAMING_FLUSH_THRESHOLD_ROWS: usize = 32;
+pub const STREAMING_FLUSH_MAX_AGE: Duration = Duration::from_secs(10);
+
+/// High-throughput CSV import coalescing defaults (cuts WAL fsync transactions by >30x).
+pub const BULK_IMPORT_FLUSH_THRESHOLD_ROWS: usize = 512;
+pub const BULK_IMPORT_FLUSH_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// Minimum interval between intermediate `UPDATE public.drives SET end_position_id = ...`
+/// touches while a drive is still open (`close_drive` sets exact bounds upon completion).
+const DRIVE_BOUND_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct NewPosition {
@@ -46,18 +60,19 @@ pub struct NewPosition {
     pub tpms_pressure_rr: Option<Decimal>,
 }
 
-/// Micro-batch write coalescer for `public.positions`.
-/// Holds up to 2048 rows in memory and atomically flushes via PostgreSQL `UNNEST`
-/// whenever:
-/// 1. Buffered rows >= 15
-/// 2. Oldest buffered row age >= 5 seconds
-/// 3. Explicit `flush()` on state transitions, `close_drive`, or graceful shutdown.
+/// Micro-batch write coalescer for `public.positions` with optional stationary
+/// deadband filtering and open-drive MVCC dead-tuple throttling.
 pub struct PositionBatcher {
     pool: PgPool,
     queue: VecDeque<NewPosition>,
     first_enqueued_at: Option<Instant>,
+    flush_threshold_rows: usize,
+    flush_max_age: Duration,
+    parked_gate: Option<ParkedPositionGate>,
+    drive_last_touched: FxHashMap<i32, Instant>,
     tx_count: AtomicU64,
     flushed_rows: AtomicU64,
+    fk_downgraded_rows: AtomicU64,
 }
 
 fn is_poison_db_error(err: &crate::error::DbError) -> bool {
@@ -79,12 +94,50 @@ fn is_fk_violation(err: &crate::error::DbError) -> bool {
 
 impl PositionBatcher {
     pub fn new(pool: PgPool) -> Self {
+        Self::with_thresholds(pool, FLUSH_THRESHOLD_ROWS, FLUSH_MAX_AGE, None)
+    }
+
+    /// Creates a live-vehicle batcher tuned for minimal SSD/WAL wear:
+    /// - 32-row / 10-second `UNNEST` coalescing
+    /// - 300-second stationary parked telemetry deadband (`ParkedPositionGate`)
+    pub fn new_live_vehicle(pool: PgPool) -> Self {
+        Self::with_thresholds(
+            pool,
+            STREAMING_FLUSH_THRESHOLD_ROWS,
+            STREAMING_FLUSH_MAX_AGE,
+            Some(PARKED_HEARTBEAT_SECS),
+        )
+    }
+
+    /// Creates a high-throughput bulk-import batcher (`512` rows / `30s`) to minimize
+    /// PostgreSQL WAL `fsync` commits during large CSV imports.
+    pub fn new_bulk_import(pool: PgPool) -> Self {
+        Self::with_thresholds(
+            pool,
+            BULK_IMPORT_FLUSH_THRESHOLD_ROWS,
+            BULK_IMPORT_FLUSH_MAX_AGE,
+            None,
+        )
+    }
+
+    pub fn with_thresholds(
+        pool: PgPool,
+        flush_threshold_rows: usize,
+        flush_max_age: Duration,
+        parked_heartbeat_secs: Option<i64>,
+    ) -> Self {
+        let cap = flush_threshold_rows.clamp(16, MAX_QUEUE_CAPACITY);
         Self {
             pool,
-            queue: VecDeque::with_capacity(64),
+            queue: VecDeque::with_capacity(cap),
             first_enqueued_at: None,
+            flush_threshold_rows: flush_threshold_rows.clamp(1, MAX_QUEUE_CAPACITY),
+            flush_max_age,
+            parked_gate: parked_heartbeat_secs.map(ParkedPositionGate::new),
+            drive_last_touched: FxHashMap::default(),
             tx_count: AtomicU64::new(0),
             flushed_rows: AtomicU64::new(0),
+            fk_downgraded_rows: AtomicU64::new(0),
         }
     }
 
@@ -100,20 +153,43 @@ impl PositionBatcher {
         self.flushed_rows.load(Ordering::Relaxed)
     }
 
+    pub fn fk_downgraded_rows(&self) -> u64 {
+        self.fk_downgraded_rows.load(Ordering::Relaxed)
+    }
+
+    pub fn suppressed_parked_rows(&self) -> u64 {
+        self.parked_gate
+            .as_ref()
+            .map_or(0, ParkedPositionGate::suppressed_count)
+    }
+
+    pub fn reset_parked_gate(&mut self, car_id: i16) {
+        if let Some(ref mut gate) = self.parked_gate {
+            gate.reset_car(car_id);
+        }
+    }
+
     pub fn should_flush(&self, now: Instant) -> bool {
         if self.queue.is_empty() {
             return false;
         }
-        if self.queue.len() >= FLUSH_THRESHOLD_ROWS {
+        if self.queue.len() >= self.flush_threshold_rows {
             return true;
         }
         self.first_enqueued_at
-            .is_some_and(|t| now.saturating_duration_since(t) >= FLUSH_MAX_AGE)
+            .is_some_and(|t| now.saturating_duration_since(t) >= self.flush_max_age)
     }
 
     /// Enqueue a position and flush immediately if threshold or age condition is met.
-    /// Returns the number of rows flushed (0 if still buffered).
+    /// If stationary deadband filtering is enabled, redundant unchanged parked samples
+    /// are suppressed before hitting memory or disk.
     pub async fn enqueue(&mut self, pos: NewPosition) -> Result<usize> {
+        if let Some(ref mut gate) = self.parked_gate
+            && !gate.should_record(&pos)
+        {
+            return Ok(0);
+        }
+
         let now = Instant::now();
         if self.queue.len() >= MAX_QUEUE_CAPACITY {
             self.flush().await?;
@@ -133,7 +209,10 @@ impl PositionBatcher {
     /// Insert a single position immediately and return its generated `id`
     /// (used when a position id is immediately needed as a FK, e.g. `charging_processes.position_id`).
     pub async fn insert_immediate(&mut self, pos: NewPosition) -> Result<i32> {
-        // Flush any buffered rows first to preserve chronological ordering.
+        if let Some(ref mut gate) = self.parked_gate {
+            // Update baseline without ever suppressing an explicit FK-anchored immediate insert
+            let _ = gate.should_record(&pos);
+        }
         if !self.queue.is_empty() {
             self.flush().await?;
         }
@@ -170,6 +249,7 @@ impl PositionBatcher {
                             inserted += ids.len();
                         }
                         Err(row_err) if is_fk_violation(&row_err) && item.drive_id.is_some() => {
+                            self.fk_downgraded_rows.fetch_add(1, Ordering::Relaxed);
                             warn!(
                                 error = %row_err,
                                 car_id = item.car_id,
@@ -214,7 +294,7 @@ impl PositionBatcher {
         }
     }
 
-    async fn flush_slice(&self, batch: &[NewPosition]) -> Result<Vec<i32>> {
+    async fn flush_slice(&mut self, batch: &[NewPosition]) -> Result<Vec<i32>> {
         let n = batch.len();
         let mut dates = Vec::with_capacity(n);
         let mut latitudes = Vec::with_capacity(n);
@@ -229,9 +309,9 @@ impl PositionBatcher {
         let mut fan_statuses = Vec::with_capacity(n);
         let mut driver_temps = Vec::with_capacity(n);
         let mut passenger_temps = Vec::with_capacity(n);
-        let mut is_climate_ons = Vec::with_capacity(n);
-        let mut is_rear_defrosters = Vec::with_capacity(n);
-        let mut is_front_defrosters = Vec::with_capacity(n);
+        let mut climate_ons = Vec::with_capacity(n);
+        let mut rear_defrosters = Vec::with_capacity(n);
+        let mut front_defrosters = Vec::with_capacity(n);
         let mut car_ids = Vec::with_capacity(n);
         let mut drive_ids = Vec::with_capacity(n);
         let mut inside_temps = Vec::with_capacity(n);
@@ -241,10 +321,10 @@ impl PositionBatcher {
         let mut est_ranges = Vec::with_capacity(n);
         let mut rated_ranges = Vec::with_capacity(n);
         let mut usable_levels = Vec::with_capacity(n);
-        let mut tpms_fl = Vec::with_capacity(n);
-        let mut tpms_fr = Vec::with_capacity(n);
-        let mut tpms_rl = Vec::with_capacity(n);
-        let mut tpms_rr = Vec::with_capacity(n);
+        let mut tpms_fls = Vec::with_capacity(n);
+        let mut tpms_frs = Vec::with_capacity(n);
+        let mut tpms_rls = Vec::with_capacity(n);
+        let mut tpms_rrs = Vec::with_capacity(n);
 
         for p in batch {
             dates.push(p.date);
@@ -260,9 +340,9 @@ impl PositionBatcher {
             fan_statuses.push(p.fan_status);
             driver_temps.push(p.driver_temp_setting);
             passenger_temps.push(p.passenger_temp_setting);
-            is_climate_ons.push(p.is_climate_on);
-            is_rear_defrosters.push(p.is_rear_defroster_on);
-            is_front_defrosters.push(p.is_front_defroster_on);
+            climate_ons.push(p.is_climate_on);
+            rear_defrosters.push(p.is_rear_defroster_on);
+            front_defrosters.push(p.is_front_defroster_on);
             car_ids.push(p.car_id);
             drive_ids.push(p.drive_id);
             inside_temps.push(p.inside_temp);
@@ -272,14 +352,13 @@ impl PositionBatcher {
             est_ranges.push(p.est_battery_range_km);
             rated_ranges.push(p.rated_battery_range_km);
             usable_levels.push(p.usable_battery_level);
-            tpms_fl.push(p.tpms_pressure_fl);
-            tpms_fr.push(p.tpms_pressure_fr);
-            tpms_rl.push(p.tpms_pressure_rl);
-            tpms_rr.push(p.tpms_pressure_rr);
+            tpms_fls.push(p.tpms_pressure_fl);
+            tpms_frs.push(p.tpms_pressure_fr);
+            tpms_rls.push(p.tpms_pressure_rl);
+            tpms_rrs.push(p.tpms_pressure_rr);
         }
 
         let mut tx = self.pool.begin().await?;
-
         let rows = sqlx::query(
             "INSERT INTO public.positions (
                 date, latitude, longitude, speed, power, odometer,
@@ -316,9 +395,9 @@ impl PositionBatcher {
         .bind(&fan_statuses)
         .bind(&driver_temps)
         .bind(&passenger_temps)
-        .bind(&is_climate_ons)
-        .bind(&is_rear_defrosters)
-        .bind(&is_front_defrosters)
+        .bind(&climate_ons)
+        .bind(&rear_defrosters)
+        .bind(&front_defrosters)
         .bind(&car_ids)
         .bind(&drive_ids)
         .bind(&inside_temps)
@@ -328,10 +407,10 @@ impl PositionBatcher {
         .bind(&est_ranges)
         .bind(&rated_ranges)
         .bind(&usable_levels)
-        .bind(&tpms_fl)
-        .bind(&tpms_fr)
-        .bind(&tpms_rl)
-        .bind(&tpms_rr)
+        .bind(&tpms_fls)
+        .bind(&tpms_frs)
+        .bind(&tpms_rls)
+        .bind(&tpms_rrs)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -353,20 +432,38 @@ impl PositionBatcher {
             }
         }
 
+        // Throttle intermediate `UPDATE public.drives` touches to once per 60s per active drive
+        // (`close_drive` writes exact start_position_id & end_position_id atomically on completion).
+        // This cuts `public.drives` MVCC dead-tuple + index-rewrite SSD wear by >90%.
+        let now = Instant::now();
+        if self.drive_last_touched.len() > 64 {
+            self.drive_last_touched
+                .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(3600));
+        }
+
         let mut ordered_bounds: Vec<(i32, (i32, i32))> = drive_bounds.into_iter().collect();
         ordered_bounds.sort_unstable_by_key(|(did, _)| *did);
         for (did, (first_id, last_id)) in ordered_bounds {
-            sqlx::query(
-                "UPDATE public.drives
-                 SET start_position_id = COALESCE(start_position_id, $2),
-                     end_position_id = GREATEST(COALESCE(end_position_id, $3), $3)
-                 WHERE id = $1 AND end_date IS NULL",
-            )
-            .bind(did)
-            .bind(first_id)
-            .bind(last_id)
-            .execute(&mut *tx)
-            .await?;
+            let should_update = self
+                .drive_last_touched
+                .get(&did)
+                .is_none_or(|ts| now.saturating_duration_since(*ts) >= DRIVE_BOUND_TOUCH_INTERVAL);
+            if should_update {
+                sqlx::query(
+                    "UPDATE public.drives
+                     SET start_position_id = COALESCE(start_position_id, $2),
+                         end_position_id = GREATEST(COALESCE(end_position_id, $3), $3)
+                     WHERE id = $1
+                       AND end_date IS NULL
+                       AND (start_position_id IS NULL OR end_position_id IS DISTINCT FROM GREATEST(COALESCE(end_position_id, $3), $3))",
+                )
+                .bind(did)
+                .bind(first_id)
+                .bind(last_id)
+                .execute(&mut *tx)
+                .await?;
+                self.drive_last_touched.insert(did, now);
+            }
         }
 
         tx.commit().await?;

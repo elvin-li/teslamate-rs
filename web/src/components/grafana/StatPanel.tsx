@@ -1,3 +1,4 @@
+import { useId } from 'preact/hooks';
 import {
   applyValueMappings,
   formatGrafanaValue,
@@ -28,6 +29,7 @@ function StatSparkline({
   points: [number, number][];
   color: string;
 }) {
+  const rawGradId = useId();
   if (points.length < 2) return null;
   let sampled = points;
   if (points.length > 72) {
@@ -66,6 +68,7 @@ function StatSparkline({
     const py = 30 - ((y - minY) / spanY) * 20;
     return [Number(px.toFixed(1)), Number(py.toFixed(1))] as [number, number];
   });
+  const gradId = `tm-sp-${rawGradId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const line = coords.map(([x, y]) => `${x},${y}`).join(' ');
   const area = `0,32 ${line} 120,32`;
   return (
@@ -75,12 +78,18 @@ function StatSparkline({
       style={{ width: '100%', height: '28px', marginTop: '0.375rem', display: 'block', flexShrink: 0 }}
       aria-hidden="true"
     >
-      <polygon points={area} fill={color} fill-opacity="0.14" />
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color={color} stop-opacity="0.24" />
+          <stop offset="100%" stop-color={color} stop-opacity="0.01" />
+        </linearGradient>
+      </defs>
+      <polygon points={area} fill={`url(#${gradId})`} />
       <polyline
         points={line}
         fill="none"
         stroke={color}
-        stroke-width="1.5"
+        stroke-width="1.65"
         stroke-linecap="round"
         stroke-linejoin="round"
         vector-effect="non-scaling-stroke"

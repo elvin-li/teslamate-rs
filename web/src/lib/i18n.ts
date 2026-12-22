@@ -819,7 +819,7 @@ const EN_UI: Record<string, string> = {
   'detail.loading_drive': 'Loading Drive #{id} telemetry…',
   'detail.loading_charge': 'Loading Charge #{id}…',
   'detail.loading_chart': 'Loading chart…',
-  'detail.chart_title': 'Speed, Power, SoC & Elevation (uPlot · Hover to sync map)',
+  'detail.chart_title': 'Speed, Power, SoC & Elevation (Hover to sync map)',
   'detail.charge_curve_title': 'Charging Curve (Power kW / Voltage V / Current A / SoC %)',
 
   'detail.back': '← Back',

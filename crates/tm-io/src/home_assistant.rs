@@ -554,7 +554,7 @@ fn build_components(
         m.insert("name".to_owned(), json!("Parking Brake"));
         m.insert(
             "value_template".to_owned(),
-            json!("{% if value in ['', 'P'] %}ON{% elif value in ['D', 'N', 'R'] %}OFF{% else %}None{% endif %}"),
+            json!("{% if value in ['', 'P'] %}ON{% elif value in ['D', 'N', 'R'] %}OFF{% else %}{{ none }}{% endif %}"),
         );
         m.insert("icon".to_owned(), json!("mdi:car-brake-parking"));
         b.insert("park_brake", "binary_sensor", m);
@@ -896,7 +896,7 @@ fn build_components(
         let dist_tpl = if is_imperial {
             active_route_value_template("miles_to_arrival")
         } else {
-            "{% if value_json is mapping and not value_json.get('error') and value_json.get('miles_to_arrival') is not none %}{{ (value_json.get('miles_to_arrival') | float * 1.60934) | round(1) }}{% endif %}".to_owned()
+            "{% if value_json is mapping and not value_json.get('error') and value_json.get('miles_to_arrival') is not none %}{{ (value_json.get('miles_to_arrival') | float * 1.609344) | round(1) }}{% endif %}".to_owned()
         };
         let route_dist_unit = if is_imperial { "mi" } else { "km" };
         b.sensor(

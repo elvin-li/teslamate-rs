@@ -34,6 +34,10 @@ fn default_days_mask() -> i16 {
 
 /// Ensures the optional Time-of-Use tariff table exists alongside official Ecto tables.
 pub async fn ensure_tou_tariff_schema(pool: &PgPool) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let _ = sqlx::query("SET client_min_messages = WARNING")
+        .execute(&mut *conn)
+        .await;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS public.tm_geofence_tariffs (
             id SERIAL PRIMARY KEY,
@@ -45,16 +49,19 @@ pub async fn ensure_tou_tariff_schema(pool: &PgPool) -> Result<()> {
             days_mask SMALLINT NOT NULL DEFAULT 127
         )",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS tm_geofence_tariffs_geofence_id_idx
          ON public.tm_geofence_tariffs (geofence_id)",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
+    let _ = sqlx::query("SET client_min_messages = NOTICE")
+        .execute(&mut *conn)
+        .await;
     Ok(())
 }
 
@@ -428,6 +435,7 @@ async fn apply_tou_cost_for_charge_with_rules(
     tz: &ResolvedTz,
     preloaded_rules: Option<&[TariffRule]>,
 ) -> Result<Option<f64>> {
+    let mut tx = pool.begin().await?;
     let cp_row = sqlx::query(
         "SELECT
             cp.geofence_id,
@@ -441,10 +449,11 @@ async fn apply_tou_cost_for_charge_with_rules(
          JOIN public.cars c ON c.id = cp.car_id
          JOIN public.car_settings cs ON cs.id = c.settings_id
          LEFT JOIN public.geofences g ON g.id = cp.geofence_id
-         WHERE cp.id = $1",
+         WHERE cp.id = $1
+         FOR NO KEY UPDATE OF cp",
     )
     .bind(charging_process_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
     let Some(cp) = cp_row else {
@@ -481,7 +490,7 @@ async fn apply_tou_cost_for_charge_with_rules(
              )",
         )
         .bind(charging_process_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
         if is_supercharger {
             return Ok(None);
@@ -498,7 +507,7 @@ async fn apply_tou_cost_for_charge_with_rules(
          ORDER BY date ASC, id ASC",
     )
     .bind(charging_process_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
 
     if sample_rows.is_empty() {
@@ -555,7 +564,7 @@ async fn apply_tou_cost_for_charge_with_rules(
             "SELECT (start_date AT TIME ZONE 'UTC') FROM public.charging_processes WHERE id = $1",
         )
         .bind(charging_process_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
         let end_dt = last_dt.unwrap_or(start_dt);
         first_dt = Some(start_dt);
@@ -581,13 +590,19 @@ async fn apply_tou_cost_for_charge_with_rules(
 
     if let Some(dec) = Decimal::from_f64(total_cost).and_then(|d| d.round_dp(2).to_f64()) {
         let dec_val = Decimal::from_f64(dec).unwrap_or(Decimal::ZERO).round_dp(2);
-        sqlx::query("UPDATE public.charging_processes SET cost = $1 WHERE id = $2")
-            .bind(dec_val)
-            .bind(charging_process_id)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "UPDATE public.charging_processes
+             SET cost = $1
+             WHERE id = $2 AND cost IS DISTINCT FROM $1",
+        )
+        .bind(dec_val)
+        .bind(charging_process_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         return Ok(Some(dec));
     }
+    tx.commit().await?;
     Ok(None)
 }
 

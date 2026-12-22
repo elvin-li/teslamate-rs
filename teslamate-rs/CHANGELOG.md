@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.2
+
+- **Automotive Cockpit UI Overhaul**: Refined 12px/8px layered design tokens across all 6 palettes (Light & OLED Dark), custom automotive battery SoC gauge with charge-limit tick & cold-lock indicator, sidebar mini SoC progress bar, frosted glass sticky headers/modals, gradient sparklines, and flexbox responsive mobile data cards.
+- **Storage Performance & Zero-SSD-Wear Engine (`tm-db` & Built-in Dashboards)**:
+  - Restored targeted partial B-Tree & covering indexes on `public.positions` (`positions_drive_id_date_btree_idx`, `positions_missing_elev_drive_idx`, `positions_parked_car_date_idx`, `positions_car_date_tpms_idx`) and short-circuited `get_terrain_elevation_drives` / `get_positions_without_elevation`, eliminating `15.28s` single-drive SRTM backfill scans and hourly 10-day re-scan loops.
+  - Rewrote all 6 cross-column `OR` full-table-scan queries across `trip.json`, `charging-stats.json`, `efficiency.json`, and `statistics.json` into index-backed `UNION ALL` CTEs (`10.54s` / `9.08s` -> `<15ms`), added SQL-side pre-decimation to `get_footprint`, and enabled `SET LOCAL work_mem = '16MB'` in read-only analytics transactions to prevent `pgsql_tmp` SSD sort spills.
+  - Separated real-time write (`pool`) and read-only analytics (`analytics_pool`) connection pools; added `ParkedPositionGate` stationary deadband coalescing, 60s `public.drives` MVCC update throttling, `IS DISTINCT FROM` no-op write suppression on `cars`/`addresses`/`tm_accounts`/`tm_car_accounts`, and `VerifiedTokenCache` + 15-minute `tm_device_tokens` touch throttling.
+  - Preserved `tm_journey_drives` links during `merge_drives`, wrapped TOU tariff cost updates in `FOR NO KEY UPDATE` transactions, and guarded `drives.sql` against division-by-zero.
+- **Core State Machine, Anti-Vampire-Drain & OAuth Singleflight (`tm-core`, `tm-crypto-api`, `tm-bin`)**:
+  - Extracted `token_manager.rs` with `TokenRefreshMode::FailedToken` singleflight deduplication, bounded DB retry, and Cloak-encrypted `0o600` emergency journal fallback so rotated single-use Tesla `refresh_token`s are never lost.
+  - Added exponential backoff for streaming `TokenExpired` events, aligned streaming `401` retry threshold (`>= 5`) with REST polling, prevented `control:hello` from prematurely promoting `PreOnlineCheck::Probing` before real telemetry frames, bounded offline `Charging`/`Updating` polling to 30 minutes, and added wall-clock future-timestamp guards.
+  - Zeroized `Vault` keys on drop, enforced canonical DER TLV checks, decoupled WebSocket `Ping`/`Pong` keepalives from telemetry data timeouts, and implemented `MQTT_TLS_ACCEPT_INVALID_CERTS` + constant-memory idempotent TeslaFi CSV streaming import.
+- **Security & Deployment Hardening**:
+  - Extracted `grafana_security.rs` with nested `/* */` & `$tag$` SQL lexing, restricted table/superuser-function blocklist, and single-pass declared variable substitution; removed PostgreSQL `SUPERUSER` from runtime database roles.
+  - Hardened `web_push.rs` with DNS-pinned redirect-disabled HTTP delivery and IPv4-mapped IPv6/CGNAT/link-local SSRF guards, isolated `PairingRateLimiter` per client, enforced strict Bearer header validation & `TRUST_PROXY_HEADERS` CSRF checks, and switched `Dockerfile` to non-root UID `10001`.
+
 ## 0.9.1
 
 - **Supply-Chain & Zero-Trust Verification**:

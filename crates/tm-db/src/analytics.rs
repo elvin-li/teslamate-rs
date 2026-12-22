@@ -2119,7 +2119,30 @@ pub async fn get_footprint(
     let mut pending_last: Option<[f64; 2]> = None;
 
     {
-        let mut stream = sqlx::query_as::<_, (i32, f64, f64)>(
+        // Estimate candidate points via drives position-id spans (index-only on drives)
+        // so multi-month/year footprints pre-decimate in SQL before sorting/streaming 280k+ rows.
+        let est_points: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(GREATEST(COALESCE(d.end_position_id, 0)::bigint - COALESCE(d.start_position_id, 0)::bigint + 1, 1)), 0)::bigint
+             FROM public.drives d
+             WHERE d.car_id = $1
+               AND d.start_date >= $2
+               AND d.start_date < $3
+               AND d.end_date IS NOT NULL",
+        )
+        .bind(car_id)
+        .bind(from)
+        .bind(to)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+
+        let stride: i64 = if est_points > 24_000 {
+            (est_points / 18_000).clamp(2, 64)
+        } else {
+            1
+        };
+
+        let sql = if stride <= 1 {
             "SELECT
                 p.drive_id,
                 p.latitude::float8 AS lat,
@@ -2131,14 +2154,40 @@ pub async fn get_footprint(
                AND d.start_date < $3
                AND d.end_date IS NOT NULL
                AND p.car_id = $1
-               AND p.date >= $2 - INTERVAL '1 hour'
-               AND p.date <= $3 + INTERVAL '1 day'
-             ORDER BY d.start_date ASC, d.id ASC, p.date ASC, p.id ASC",
-        )
-        .bind(car_id)
-        .bind(from)
-        .bind(to)
-        .fetch(pool);
+             ORDER BY d.start_date ASC, d.id ASC, p.date ASC, p.id ASC"
+        } else {
+            "WITH numbered AS (
+                SELECT
+                    p.drive_id,
+                    d.start_date,
+                    p.date,
+                    p.id,
+                    p.latitude::float8 AS lat,
+                    p.longitude::float8 AS lon,
+                    row_number() OVER (PARTITION BY p.drive_id ORDER BY p.date ASC, p.id ASC) AS rn,
+                    count(*) OVER (PARTITION BY p.drive_id) AS cnt
+                FROM public.positions p
+                JOIN public.drives d ON d.id = p.drive_id
+                WHERE d.car_id = $1
+                  AND d.start_date >= $2
+                  AND d.start_date < $3
+                  AND d.end_date IS NOT NULL
+                  AND p.car_id = $1
+            )
+            SELECT drive_id, lat, lon
+            FROM numbered
+            WHERE rn = 1 OR rn = cnt OR (rn % $4) = 0
+            ORDER BY start_date ASC, drive_id ASC, date ASC, id ASC"
+        };
+
+        let mut q = sqlx::query_as::<_, (i32, f64, f64)>(sql)
+            .bind(car_id)
+            .bind(from)
+            .bind(to);
+        if stride > 1 {
+            q = q.bind(stride);
+        }
+        let mut stream = q.fetch(pool);
 
         while let Some((drive_id, lat, lon)) = stream.try_next().await? {
             if current_drive != Some(drive_id) {

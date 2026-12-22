@@ -7,6 +7,7 @@ pub const ONLINE_INTERVAL_SEC: u64 = 60;
 pub const DRIVING_INTERVAL_MS: u64 = 2500;
 pub const CHARGING_INTERVAL_SEC: u64 = 5;
 pub const DRIVE_TIMEOUT_MIN: i64 = 15;
+pub const OFFLINE_ACTIVITY_TIMEOUT_MIN: u64 = 30;
 pub const STREAMING_IDLE_MIN: i64 = 3;
 pub const STREAMING_SUSPEND_MIN: i64 = 10;
 
@@ -90,6 +91,8 @@ pub struct VehicleState {
     pub stream_connected: bool,
     pub driving_offline_polls: u8,
     pub driving_offline_since_ms: Option<i64>,
+    #[serde(default)]
+    pub activity_offline_since_ms: Option<MonoMs>,
     pub last_driving_snapshot: Option<Box<VehicleDataSnapshot>>,
     pub last_payload_ts_ms: Option<i64>,
     pub last_poll_ts_ms: Option<i64>,
@@ -116,6 +119,7 @@ impl VehicleState {
             stream_connected: false,
             driving_offline_polls: 0,
             driving_offline_since_ms: None,
+            activity_offline_since_ms: None,
             last_driving_snapshot: None,
             last_payload_ts_ms: None,
             last_poll_ts_ms: None,

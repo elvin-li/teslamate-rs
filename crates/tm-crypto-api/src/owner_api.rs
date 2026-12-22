@@ -219,7 +219,7 @@ impl OwnerApiClient {
             .http
             .get(&url)
             .bearer_auth(access_token)
-            .header(reqwest::header::USER_AGENT, "TeslaMate-RS/0.6")
+            .header(reqwest::header::USER_AGENT, concat!("TeslaMate-RS/", env!("CARGO_PKG_VERSION")))
             .send()
             .await?;
 

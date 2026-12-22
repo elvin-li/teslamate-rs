@@ -964,3 +964,88 @@ fn offline_charge_start_snapshot_clamped_not_before_newest_drive_stream_ts() {
     assert_eq!(rec.timestamp_ms, Some(500_000));
     assert_eq!(rec.charge.timestamp_ms, Some(500_000));
 }
+
+#[test]
+fn anti_wakeup_probing_does_not_wake_car_on_control_hello_without_telemetry_frame() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let state = VehicleState::new(1_000);
+    let (s1, eff1) = transition(
+        state,
+        InputEvent::VehicleSummary {
+            api_state: "online".to_owned(),
+            display_name: None,
+        },
+        2_000,
+        &settings,
+    );
+    assert_eq!(s1.pre_online_check, PreOnlineCheck::Probing);
+    assert!(eff1.contains(&Effect::ConnectStream));
+
+    // `control:hello` emits StreamConnected, NOT a real vehicle telemetry frame
+    let (s2, _) = transition(s1, InputEvent::StreamConnected, 2_500, &settings);
+    assert!(s2.stream_connected);
+
+    // Next PollVehicleSummary while still Probing MUST NOT emit FetchVehicleData!
+    let (s3, eff3) = transition(
+        s2,
+        InputEvent::VehicleSummary {
+            api_state: "online".to_owned(),
+            display_name: None,
+        },
+        32_500,
+        &settings,
+    );
+    assert_eq!(s3.pre_online_check, PreOnlineCheck::Probing);
+    assert!(!eff3.contains(&Effect::FetchVehicleData));
+
+    // Only a StreamFrame with `power_kw.is_some()` confirms real wakeup
+    let (s4, eff4) = transition(
+        s3,
+        InputEvent::StreamFrame(StreamSnapshot {
+            timestamp_ms: 33_000,
+            power_kw: Some(0),
+            ..Default::default()
+        }),
+        33_000,
+        &settings,
+    );
+    assert_eq!(s4.pre_online_check, PreOnlineCheck::ConfirmedReal);
+    assert!(eff4.contains(&Effect::FetchVehicleData));
+}
+
+#[test]
+fn charging_offline_times_out_after_30_minutes_instead_of_infinite_10s_polling() {
+    let settings = CarSettings::default();
+    let mut state = VehicleState::new(1_000);
+    state.phase = VehiclePhase::Charging;
+    state.active_charging_id = Some(88);
+
+    // At t=10s offline -> stays Charging and schedules 10s recheck
+    let (s1, eff1) = transition(
+        state,
+        InputEvent::VehicleSummary {
+            api_state: "offline".to_owned(),
+            display_name: None,
+        },
+        10_000,
+        &settings,
+    );
+    assert_eq!(s1.phase, VehiclePhase::Charging);
+    assert!(eff1.contains(&Effect::ScheduleFetch { after_ms: 10_000 }));
+
+    // After 30m + 1s offline -> finalizes charge and transitions to Offline
+    let (s2, eff2) = transition(
+        s1,
+        InputEvent::VehicleSummary {
+            api_state: "offline".to_owned(),
+            display_name: None,
+        },
+        10_000 + 30 * 60_000 + 1_000,
+        &settings,
+    );
+    assert_eq!(s2.phase, VehiclePhase::Offline);
+    assert!(eff2.contains(&Effect::CompleteCharging { charging_id: 88 }));
+}

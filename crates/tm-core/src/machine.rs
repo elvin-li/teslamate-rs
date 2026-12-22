@@ -1,5 +1,5 @@
 use crate::types::{
-    ASLEEP_INTERVAL_SEC, CHARGING_INTERVAL_SEC, CarSettings, DEFAULT_INTERVAL_SEC, DRIVE_TIMEOUT_MIN,
+    ASLEEP_INTERVAL_SEC, CHARGING_INTERVAL_SEC, CarSettings, DEFAULT_INTERVAL_SEC, DRIVE_TIMEOUT_MIN, OFFLINE_ACTIVITY_TIMEOUT_MIN,
     DRIVING_INTERVAL_MS, DbStateKind, Effect, Effects, InputEvent, MonoMs, ONLINE_INTERVAL_SEC,
     PreOnlineCheck, STREAMING_IDLE_MIN, STREAMING_SUSPEND_MIN, VehicleDataSnapshot, VehiclePhase,
     VehicleState,
@@ -255,7 +255,7 @@ pub fn transition(
                         && frame.power_kw.is_some_and(|p| p < 0)
                         && !state.suppress_stream_charge_detect;
                     let usage_power = matches!(frame.shift_state.as_deref(), None | Some("P"))
-                        && frame.power_kw.is_some_and(|p| p > 0);
+                        && frame.power_kw.is_some_and(|p| p >= 2);
                     if frame.power_kw == Some(0) {
                         state.suppress_stream_charge_detect = false;
                     }
@@ -344,20 +344,15 @@ pub fn transition(
                                     });
                                 }
                                 PreOnlineCheck::Probing => {
-                                    if state.stream_connected {
-                                        state.pre_online_check = PreOnlineCheck::ConfirmedReal;
-                                        emit_api_or_defer(
-                                            &state,
-                                            now_ms,
-                                            Effect::FetchVehicleData,
-                                            &mut effects,
-                                        );
-                                    } else {
+                                    // `stream_connected` fires on `control:hello` before any vehicle telemetry.
+                                    // Keep waiting for a real `StreamFrame` with `power_kw.is_some()` instead of
+                                    // prematurely waking the car via `FetchVehicleData`.
+                                    if !state.stream_connected {
                                         effects.push(Effect::ConnectStream);
-                                        effects.push(Effect::ScheduleFetch {
-                                            after_ms: ASLEEP_INTERVAL_SEC * 1000,
-                                        });
                                     }
+                                    effects.push(Effect::ScheduleFetch {
+                                        after_ms: ASLEEP_INTERVAL_SEC * 1000,
+                                    });
                                 }
                                 PreOnlineCheck::ConfirmedFake => {
                                     effects.push(Effect::ScheduleFetch {
@@ -384,10 +379,12 @@ pub fn transition(
                     }
                     VehiclePhase::Suspended => {
                         if settings.use_streaming_api {
-                            if !state.stream_connected {
+                            let suspend_sec = if state.stream_connected {
+                                STREAMING_SUSPEND_MIN as u64 * 60
+                            } else {
                                 effects.push(Effect::ConnectStream);
-                            }
-                            let suspend_sec = settings.suspend_min.max(1) as u64 * 60;
+                                settings.suspend_min.max(1) as u64 * 60
+                            };
                             effects.push(Effect::ScheduleFetch {
                                 after_ms: suspend_sec * 1000,
                             });
@@ -548,6 +545,7 @@ fn process_vehicle_data(
 ) {
     state.healthy = true;
     state.retry_after_until_ms = None;
+    state.activity_offline_since_ms = None;
     if let (Some(ts), Some(last_ts)) = (data.drive.timestamp_ms, state.last_poll_ts_ms)
         && ts < last_ts
     {
@@ -622,7 +620,6 @@ fn process_vehicle_data(
             state.driving_offline_polls = 0;
             state.last_used_ms = now_ms;
             if settings.use_streaming_api && !state.stream_connected {
-                state.stream_connected = true;
                 effects.push(Effect::ConnectStream);
             }
         }
@@ -650,19 +647,14 @@ fn handle_asleep_or_offline(
             close_pending_activities(state, effects);
             transition_to_sleep(state, target, db_kind, now_ms, effects);
         }
-        VehiclePhase::Charging => {
+        VehiclePhase::Charging | VehiclePhase::Updating => {
             if target == VehiclePhase::Offline {
-                // Vehicle went offline briefly while charging: stay in Charging & recheck
-                effects.push(Effect::ScheduleFetch { after_ms: 10_000 });
-                return;
-            }
-            close_pending_activities(state, effects);
-            transition_to_sleep(state, target, db_kind, now_ms, effects);
-        }
-        VehiclePhase::Updating => {
-            if target == VehiclePhase::Offline {
-                effects.push(Effect::ScheduleFetch { after_ms: 10_000 });
-                return;
+                let since = *state.activity_offline_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) < OFFLINE_ACTIVITY_TIMEOUT_MIN * 60_000 {
+                    // Vehicle went offline briefly while charging/updating: stay & recheck
+                    effects.push(Effect::ScheduleFetch { after_ms: 10_000 });
+                    return;
+                }
             }
             close_pending_activities(state, effects);
             transition_to_sleep(state, target, db_kind, now_ms, effects);
@@ -694,8 +686,10 @@ fn transition_to_sleep(
     state.asleep_interval_sec = ASLEEP_INTERVAL_SEC;
     state.driving_offline_polls = 0;
     state.driving_offline_since_ms = None;
+    state.activity_offline_since_ms = None;
     state.last_driving_snapshot = None;
     state.last_poll_ts_ms = None;
+    state.last_stream_ts_ms = None;
     effects.push(Effect::FlushPositions);
     effects.push(Effect::RecordDbState {
         status: db_kind,

@@ -53,7 +53,7 @@ use tm_db::queries::{
     update_global_settings,
 };
 use tm_db::{NewPosition, PositionBatcher};
-use tm_io::{list_importable_csv_files, parse_teslafi_csv_reader};
+use tm_io::{list_importable_csv_files, parse_teslafi_csv_streaming};
 
 use crate::actor::{AppState, CarActorCmd};
 use crate::assets;
@@ -176,7 +176,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/ws/live", get(ws_live))
         .fallback(assets::serve_static)
         .layer(middleware::from_fn(compress_api_json))
-        .layer(middleware::from_fn(same_origin_csrf_guard))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            same_origin_csrf_guard,
+        ))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             optional_basic_auth,
@@ -237,7 +240,11 @@ fn extract_header_host(raw: &str) -> Option<String> {
     )
 }
 
-async fn same_origin_csrf_guard(req: Request, next: Next) -> Response {
+async fn same_origin_csrf_guard(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let is_state_changing = matches!(
         req.method(),
         &Method::POST | &Method::PUT | &Method::PATCH | &Method::DELETE
@@ -269,11 +276,14 @@ async fn same_origin_csrf_guard(req: Request, next: Next) -> Response {
             let Some(oh) = origin_host else {
                 return (StatusCode::FORBIDDEN, "Invalid Origin header").into_response();
             };
-            let fwd_host = req
-                .headers()
-                .get("x-forwarded-host")
-                .and_then(|v| v.to_str().ok())
-                .and_then(extract_header_host);
+            let fwd_host = if state.config.trust_proxy_headers {
+                req.headers()
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(extract_header_host)
+            } else {
+                None
+            };
             let host = req
                 .headers()
                 .get(header::HOST)
@@ -325,15 +335,28 @@ async fn optional_basic_auth(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     if let Some(ref raw_hdr) = auth_hdr
-        && let Some(bearer) = crate::device_auth::extract_bearer_token(raw_hdr)
+        && crate::device_auth::has_bearer_scheme(raw_hdr)
     {
+        let Some(bearer) = crate::device_auth::extract_bearer_token(raw_hdr) else {
+            return unauthorized_response();
+        };
         let prefs = state.feature_prefs.read().await.clone();
         if !prefs.device_tokens_enabled {
             return (StatusCode::FORBIDDEN, "Device tokens disabled").into_response();
         }
         let hash = crate::device_auth::sha256_hex(bearer.as_bytes());
-        match tm_db::extensions::verify_device_token_hash(&state.pool, &hash).await {
-            Ok(Some((token_id, _, scope))) => {
+        let verified = if let Some((tid, scope)) = state.verified_tokens.get(&hash) {
+            Some((tid, scope))
+        } else if let Ok(Some((tid, _, scope))) =
+            tm_db::extensions::verify_device_token_hash(&state.pool, &hash).await
+        {
+            state.verified_tokens.insert(hash, tid, scope.clone());
+            Some((tid, scope))
+        } else {
+            None
+        };
+        match verified {
+            Some((token_id, scope)) => {
                 if !crate::device_auth::is_allowed_for_token(
                     &method,
                     &path,
@@ -349,7 +372,7 @@ async fn optional_basic_auth(
                     });
                 return next.run(req).await;
             }
-            _ => return unauthorized_response(),
+            None => return unauthorized_response(),
         }
     }
 
@@ -1496,7 +1519,7 @@ async fn monthly_report(
     let prefs = state.feature_prefs.read().await.clone();
     let (month, _, _) = resolve_month_bounds(q.month.as_deref(), tz_offset);
     let res = get_monthly_report_ext(
-        &state.pool,
+        &state.analytics_pool,
         q.car_id,
         &month,
         tz_offset,
@@ -1514,7 +1537,7 @@ async fn monthly_footprint(
 ) -> ApiRes<tm_db::analytics::FootprintResponse> {
     let tz_offset = q.tz_offset.unwrap_or(0);
     let (_, from_utc, to_utc) = resolve_month_bounds(q.month.as_deref(), tz_offset);
-    let res = get_footprint(&state.pool, q.car_id, from_utc, to_utc)
+    let res = get_footprint(&state.analytics_pool, q.car_id, from_utc, to_utc)
         .await
         .map_err(db_err)?;
     Ok(Json(res))
@@ -1639,7 +1662,7 @@ async fn efficiency_temp(
     } else {
         None
     };
-    let bins = get_efficiency_by_temp_range(&state.pool, q.car_id, settings.preferred_range, bounds)
+    let bins = get_efficiency_by_temp_range(&state.analytics_pool, q.car_id, settings.preferred_range, bounds)
         .await
         .map_err(db_err)?;
     Ok(Json(bins))
@@ -1661,7 +1684,7 @@ async fn year_review(
         return Err((StatusCode::NOT_FOUND, "Year in Review is disabled".to_owned()));
     }
     let rep = get_year_review(
-        &state.pool,
+        &state.analytics_pool,
         q.car_id,
         q.year,
         q.tz_offset.unwrap_or(0),
@@ -1864,6 +1887,7 @@ async fn device_tokens_revoke(
     Path(id): Path<i32>,
 ) -> ApiRes<serde_json::Value> {
     let ok = revoke_device_token(&state.pool, id).await.map_err(db_err)?;
+    state.verified_tokens.clear();
     Ok(Json(serde_json::json!({ "ok": ok })))
 }
 
@@ -1909,12 +1933,30 @@ struct RedeemPairingBody {
 
 async fn pairing_redeem(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(body): Json<RedeemPairingBody>,
 ) -> ApiRes<serde_json::Value> {
     if !state.feature_prefs.read().await.device_tokens_enabled {
         return Err((StatusCode::FORBIDDEN, "Device pairing is disabled".to_owned()));
     }
-    if !state.pair_limiter.lock().await.allow() {
+    let client_key = if state.config.trust_proxy_headers {
+        headers
+            .get("cf-connecting-ip")
+            .or_else(|| headers.get("x-real-ip"))
+            .or_else(|| headers.get("x-forwarded-for"))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("direct")
+    } else {
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|ua| &ua[..ua.len().min(64)])
+            .unwrap_or("direct")
+    };
+    if !state.pair_limiter.lock().await.allow_for_client(client_key) {
         return Err((StatusCode::TOO_MANY_REQUESTS, "Too many pairing attempts".to_owned()));
     }
     let norm = crate::device_auth::normalize_pairing_code(&body.code);
@@ -2165,64 +2207,143 @@ async fn execute_csv_import(
         if completed.contains(&(file_info.filename.clone(), fp.clone())) {
             continue;
         }
-        let f = File::open(&file_info.path).map_err(|e| e.to_string())?;
-        let (rows, rejected) = parse_teslafi_csv_reader(BufReader::new(f), tz_offset_secs)
-            .map_err(|e| e.to_string())?;
-        for rej in rejected {
-            total_rejected += 1;
-            let _ = record_import_rejection(
-                &state.pool,
-                run.id,
-                &file_info.filename,
-                &fp,
-                rej.row_number as i32,
-                &rej.reason,
-                &rej.fields,
+        // Stream CSV in bounded 1,024-row chunks (O(1) heap RAM) and skip timestamps already present
+        // for `target_car_id` in this month's window so partial-file retries never insert duplicate rows.
+        let month_start = chrono::NaiveDate::from_ymd_opt(file_info.year, file_info.month, 1)
+            .and_then(|d| d.and_hms_opt(0, 0, 0));
+        let mut existing_dates: HashSet<chrono::NaiveDateTime> = if let Some(ms) = month_start {
+            let win_from = ms - chrono::Duration::days(2);
+            let win_to = ms + chrono::Duration::days(34);
+            sqlx::query_scalar::<_, chrono::NaiveDateTime>(
+                "SELECT date FROM public.positions WHERE car_id = $1 AND date >= $2 AND date < $3",
             )
-            .await;
-        }
-        let mut batcher = PositionBatcher::new(state.pool.clone());
-        for row in rows {
-            if let (Some(lat), Some(lon)) = (row.snapshot.drive.latitude, row.snapshot.drive.longitude)
-                && let (Some(lat_d), Some(lon_d)) = (dec6(lat), dec6(lon))
-            {
-                batcher
-                    .enqueue(NewPosition {
-                        date: row.timestamp_utc,
-                        latitude: lat_d,
-                        longitude: lon_d,
-                        speed: row.snapshot.drive.speed_kmh,
-                        power: row.snapshot.drive.power_kw,
-                        odometer: row.snapshot.odometer_km,
-                        ideal_battery_range_km: dec2(row.snapshot.charge.ideal_battery_range_km),
-                        battery_level: row.snapshot.charge.battery_level,
-                        outside_temp: dec1(row.snapshot.outside_temp),
-                        elevation: state.srtm.elevation(lat, lon),
-                        fan_status: row.snapshot.fan_status,
-                        driver_temp_setting: dec1(row.snapshot.driver_temp_setting),
-                        passenger_temp_setting: dec1(row.snapshot.passenger_temp_setting),
-                        is_climate_on: row.snapshot.is_climate_on,
-                        is_rear_defroster_on: row.snapshot.is_rear_defroster_on,
-                        is_front_defroster_on: row.snapshot.is_front_defroster_on,
-                        car_id: target_car_id,
-                        drive_id: None,
-                        inside_temp: dec1(row.snapshot.inside_temp),
-                        battery_heater: row.snapshot.battery_heater,
-                        battery_heater_on: row.snapshot.charge.battery_heater_on,
-                        battery_heater_no_power: row.snapshot.battery_heater_no_power,
-                        est_battery_range_km: dec2(row.snapshot.charge.est_battery_range_km),
-                        rated_battery_range_km: dec2(row.snapshot.charge.rated_battery_range_km),
-                        usable_battery_level: row.snapshot.charge.usable_battery_level,
-                        tpms_pressure_fl: dec1(row.snapshot.tpms_pressure_fl),
-                        tpms_pressure_fr: dec1(row.snapshot.tpms_pressure_fr),
-                        tpms_pressure_rl: dec1(row.snapshot.tpms_pressure_rl),
-                        tpms_pressure_rr: dec1(row.snapshot.tpms_pressure_rr),
-                    })
-                    .await
-                    .map_err(|e| format!("failed to write imported position batch: {e}"))?;
-                total_rows += 1;
+            .bind(target_car_id)
+            .bind(win_from)
+            .bind(win_to)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let file_path = file_info.path.clone();
+        let (chunk_tx, mut chunk_rx) =
+            tokio::sync::mpsc::channel::<Result<Vec<tm_io::ImportedRow>, tm_io::RejectedImportRow>>(4);
+        let parse_join = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let f = File::open(&file_path).map_err(|e| e.to_string())?;
+            let mut buf = Vec::with_capacity(1024);
+            parse_teslafi_csv_streaming::<_, _, _, std::io::Error>(
+                BufReader::new(f),
+                tz_offset_secs,
+                |row| {
+                    buf.push(row);
+                    if buf.len() >= 1024 {
+                        let batch = std::mem::replace(&mut buf, Vec::with_capacity(1024));
+                        if chunk_tx.blocking_send(Ok(batch)).is_err() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "import receiver closed",
+                            ));
+                        }
+                    }
+                    Ok(())
+                },
+                |rej| {
+                    let _ = chunk_tx.blocking_send(Err(rej));
+                    Ok(())
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            if !buf.is_empty() {
+                let _ = chunk_tx.blocking_send(Ok(buf));
+            }
+            Ok(())
+        });
+
+        let mut batcher = PositionBatcher::new_bulk_import(state.pool.clone());
+        while let Some(item) = chunk_rx.recv().await {
+            match item {
+                Err(rej) => {
+                    total_rejected += 1;
+                    let _ = record_import_rejection(
+                        &state.pool,
+                        run.id,
+                        &file_info.filename,
+                        &fp,
+                        rej.row_number as i32,
+                        &rej.reason,
+                        &rej.fields,
+                    )
+                    .await;
+                }
+                Ok(chunk) => {
+                    for row in chunk {
+                        if !existing_dates.insert(row.timestamp_utc) {
+                            continue;
+                        }
+                        if let (Some(lat), Some(lon)) =
+                            (row.snapshot.drive.latitude, row.snapshot.drive.longitude)
+                            && let (Some(lat_d), Some(lon_d)) = (dec6(lat), dec6(lon))
+                        {
+                            batcher
+                                .enqueue(NewPosition {
+                                    date: row.timestamp_utc,
+                                    latitude: lat_d,
+                                    longitude: lon_d,
+                                    speed: row.snapshot.drive.speed_kmh,
+                                    power: row.snapshot.drive.power_kw,
+                                    odometer: row.snapshot.odometer_km,
+                                    ideal_battery_range_km: dec2(
+                                        row.snapshot.charge.ideal_battery_range_km,
+                                    ),
+                                    battery_level: row.snapshot.charge.battery_level,
+                                    outside_temp: dec1(row.snapshot.outside_temp),
+                                    elevation: state.srtm.elevation(lat, lon),
+                                    fan_status: row.snapshot.fan_status,
+                                    driver_temp_setting: dec1(row.snapshot.driver_temp_setting),
+                                    passenger_temp_setting: dec1(
+                                        row.snapshot.passenger_temp_setting,
+                                    ),
+                                    is_climate_on: row.snapshot.is_climate_on,
+                                    is_rear_defroster_on: row.snapshot.is_rear_defroster_on,
+                                    is_front_defroster_on: row.snapshot.is_front_defroster_on,
+                                    car_id: target_car_id,
+                                    drive_id: None,
+                                    inside_temp: dec1(row.snapshot.inside_temp),
+                                    battery_heater: row.snapshot.battery_heater,
+                                    battery_heater_on: row.snapshot.charge.battery_heater_on,
+                                    battery_heater_no_power: row
+                                        .snapshot
+                                        .battery_heater_no_power,
+                                    est_battery_range_km: dec2(
+                                        row.snapshot.charge.est_battery_range_km,
+                                    ),
+                                    rated_battery_range_km: dec2(
+                                        row.snapshot.charge.rated_battery_range_km,
+                                    ),
+                                    usable_battery_level: row
+                                        .snapshot
+                                        .charge
+                                        .usable_battery_level,
+                                    tpms_pressure_fl: dec1(row.snapshot.tpms_pressure_fl),
+                                    tpms_pressure_fr: dec1(row.snapshot.tpms_pressure_fr),
+                                    tpms_pressure_rl: dec1(row.snapshot.tpms_pressure_rl),
+                                    tpms_pressure_rr: dec1(row.snapshot.tpms_pressure_rr),
+                                })
+                                .await
+                                .map_err(|e| format!("failed to write imported position batch: {e}"))?;
+                            total_rows += 1;
+                        }
+                    }
+                }
             }
         }
+        parse_join
+            .await
+            .map_err(|e| format!("CSV parser worker join error: {e}"))??;
         batcher
             .flush()
             .await
@@ -3066,7 +3187,7 @@ async fn grafana_dashboard_get(
 ) -> Result<Response, (StatusCode, String)> {
     let norm = state
         .grafana
-        .get_normalized(&state.pool, &uid)
+        .get_normalized(&state.analytics_pool, &uid)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, e))?;
     let etag = format!("\"gf-dash-{uid}-v{}\"", state.grafana.catalog_version());
@@ -3085,7 +3206,7 @@ async fn grafana_dashboard_query(
         .is_some_and(|enc| enc.split(',').any(|p| p.trim().starts_with("gzip")));
     let (body, is_gzip) = state
         .grafana
-        .query_encoded(&state.pool, &uid, &req, accepts_gzip)
+        .query_encoded(&state.analytics_pool, &uid, &req, accepts_gzip)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let mut builder = Response::builder()
@@ -3510,9 +3631,11 @@ mod tests {
         let (ws_tx, _) = broadcast::channel(8);
         let (shutdown_tx, _) = watch::channel(false);
 
+        let analytics_pool = pool.clone();
         let state = Arc::new(AppState {
             config: cfg,
             pool,
+            analytics_pool,
             vault: None,
             http,
             owner_api,
@@ -3543,6 +3666,8 @@ mod tests {
             pair_limiter: Arc::new(tokio::sync::Mutex::new(
                 crate::device_auth::PairingRateLimiter::default(),
             )),
+            verified_tokens: crate::device_auth::VerifiedTokenCache::default(),
+            weather_inflight: tokio::sync::Mutex::new(HashSet::new()),
         });
 
         build_router(state)

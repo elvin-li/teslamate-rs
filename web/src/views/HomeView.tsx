@@ -169,10 +169,17 @@ function CarCard({
             width={116}
           />
           <div class="media-content">
-            <p class="title is-5 mb-1" title={info.car.vin}>
-              {carName}
-            </p>
-            <p class="subtitle is-6 has-text-weight-light mb-0">
+            <div class="tm-car-title-row mb-1">
+              <p class="title is-5 mb-0" title={info.car.vin}>
+                {carName}
+              </p>
+              {info.car.vin && (
+                <span class="tm-vin-pill" title={info.car.vin}>
+                  ••{info.car.vin.slice(-6)}
+                </span>
+              )}
+            </div>
+            <p class="subtitle is-6 has-text-weight-normal has-text-grey mb-0" style={{ fontSize: '0.82rem' }}>
               {formatTeslaModelLabel(info.car)}
               {!info.settings.enabled && t(lang, 'home.logging_disabled')}
             </p>
@@ -272,22 +279,71 @@ function CarCard({
                       <tr>
                         <th>{t(lang, 'home.soc')}</th>
                         <td>
-                          <div class="is-flex is-align-items-center" style={{ gap: '0.5rem' }}>
+                          <div class="tm-soc-wrap">
                             <strong class="is-tabular">{soc != null ? `${soc}%` : '—'}</strong>
                             {summary.usable_battery_level != null &&
                               summary.usable_battery_level !== soc && (
-                                <span class="is-size-7 has-text-grey">
+                                <span class="is-size-7 has-text-grey is-tabular">
                                   ({summary.usable_battery_level}% {t(lang, 'home.usable')})
                                 </span>
                               )}
-                            {soc != null && (
-                              <progress
-                                class={`progress is-small mb-0 ${soc > 20 ? 'is-success' : 'is-warning'}`}
-                                style={{ maxWidth: '120px' }}
-                                value={soc}
-                                max={100}
-                              />
-                            )}
+                            {soc != null && (() => {
+                              const usable = summary.usable_battery_level;
+                              const effFill =
+                                usable != null && usable < soc ? Math.max(0, usable) : soc;
+                              const coldSpan =
+                                usable != null && usable < soc
+                                  ? Math.max(0, Math.min(100 - effFill, soc - usable))
+                                  : 0;
+                              const isChg =
+                                summary.state === 'charging' ||
+                                summary.charging_state === 'Charging';
+                              const fillTone = isChg
+                                ? 'is-charging'
+                                : soc <= 10
+                                ? 'is-critical'
+                                : soc <= 20
+                                ? 'is-low'
+                                : '';
+                              const limitSoc =
+                                summary.charge_limit_soc != null &&
+                                summary.charge_limit_soc > 0 &&
+                                summary.charge_limit_soc <= 100
+                                  ? summary.charge_limit_soc
+                                  : null;
+                              return (
+                                <div
+                                  class="tm-soc-meter"
+                                  role="progressbar"
+                                  aria-valuenow={soc}
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                >
+                                  <div class="tm-soc-track">
+                                    <div
+                                      class={`tm-soc-fill ${fillTone}`}
+                                      style={{ width: `${Math.max(2, Math.min(100, effFill))}%` }}
+                                    />
+                                    {coldSpan > 0 && (
+                                      <div
+                                        class="tm-soc-cold-lock"
+                                        style={{
+                                          left: `${Math.min(100, effFill)}%`,
+                                          width: `${coldSpan}%`,
+                                        }}
+                                      />
+                                    )}
+                                  </div>
+                                  {limitSoc != null && (
+                                    <span
+                                      class="tm-soc-limit-tick"
+                                      style={{ left: `${limitSoc}%` }}
+                                      title={`${t(lang, 'home.limit')}: ${limitSoc}%`}
+                                    />
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </div>
                         </td>
                       </tr>
@@ -794,7 +850,7 @@ export function HomeView({
                 </div>
                 <div class="tm-bento-value is-tabular">
                   {homeLoading ? (
-                    '…'
+                    <span class="tm-shimmer" style={{ width: '92px', height: '24px' }} />
                   ) : hasSummary ? (
                     <>
                       {Math.round(totalDist).toLocaleString('en-US')}{' '}
@@ -827,7 +883,7 @@ export function HomeView({
                 </div>
                 <div class="tm-bento-value is-tabular">
                   {homeLoading ? (
-                    '…'
+                    <span class="tm-shimmer" style={{ width: '92px', height: '24px' }} />
                   ) : hasSummary && avgKwhPer100 > 0 ? (
                     <>
                       {avgKwhPer100.toFixed(1)}{' '}
@@ -857,7 +913,7 @@ export function HomeView({
                 </div>
                 <div class="tm-bento-value is-tabular">
                   {homeLoading ? (
-                    '…'
+                    <span class="tm-shimmer" style={{ width: '92px', height: '24px' }} />
                   ) : hasSummary ? (
                     <>
                       {addedKwh.toFixed(1)} <span class="tm-bento-unit">kWh</span>
@@ -886,7 +942,7 @@ export function HomeView({
                 </div>
                 <div class="tm-bento-value is-tabular">
                   {homeLoading ? (
-                    '…'
+                    <span class="tm-shimmer" style={{ width: '84px', height: '24px' }} />
                   ) : hasSummary && healthPct != null ? (
                     <>
                       {healthPct.toFixed(1)}

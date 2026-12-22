@@ -1,4 +1,5 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use axum::http::Method;
@@ -62,8 +63,14 @@ pub fn normalize_pairing_code(raw: &str) -> String {
         .collect()
 }
 
+/// Returns `true` if `header_val` begins with an `Authorization: Bearer` scheme
+/// (case-insensitive), regardless of whether the token format is valid.
+pub fn has_bearer_scheme(header_val: &str) -> bool {
+    header_val.len() >= 7 && header_val.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ")
+}
+
 pub fn extract_bearer_token(header_val: &str) -> Option<&str> {
-    if header_val.len() < 7 || !header_val.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
+    if !has_bearer_scheme(header_val) {
         return None;
     }
     let tok = header_val[7..].trim();
@@ -123,10 +130,66 @@ pub fn is_allowed_for_token(
     true
 }
 
-/// Lightweight fixed-window rate limiter for pairing-code redemption attempts.
+/// Short-TTL in-memory cache of verified device token hashes to avoid PostgreSQL
+/// queries and `last_used_at` WAL writes on every polled HTTP/MCP request.
+/// Immediately cleared whenever any device token is revoked or modified.
+pub struct VerifiedTokenCache {
+    ttl: Duration,
+    entries: RwLock<HashMap<String, (Instant, i32, String)>>,
+}
+
+impl Default for VerifiedTokenCache {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(60))
+    }
+}
+
+impl VerifiedTokenCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn get(&self, token_hash: &str) -> Option<(i32, String)> {
+        let map = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let (ts, id, scope) = map.get(token_hash)?;
+        if ts.elapsed() < self.ttl {
+            Some((*id, scope.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&self, token_hash: String, token_id: i32, scope: String) {
+        let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 256 {
+            let ttl = self.ttl;
+            map.retain(|_, (ts, _, _)| ts.elapsed() < ttl);
+            if map.len() >= 256 {
+                map.clear();
+            }
+        }
+        map.insert(token_hash, (Instant::now(), token_id, scope));
+    }
+
+    pub fn clear(&self) {
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// Per-client bucketed sliding-window rate limiter for pairing-code redemption attempts,
+/// preventing an unauthenticated caller from globally locking out legitimate device pairing.
 pub struct PairingRateLimiter {
-    attempts: VecDeque<Instant>,
-    max_attempts: usize,
+    buckets: HashMap<String, VecDeque<Instant>>,
+    global_attempts: VecDeque<Instant>,
+    max_per_client: usize,
+    max_global: usize,
+    max_buckets: usize,
     window: Duration,
 }
 
@@ -137,27 +200,61 @@ impl Default for PairingRateLimiter {
 }
 
 impl PairingRateLimiter {
-    pub fn new(max_attempts: usize, window: Duration) -> Self {
+    pub fn new(max_per_client: usize, window: Duration) -> Self {
         Self {
-            attempts: VecDeque::new(),
-            max_attempts,
+            buckets: HashMap::new(),
+            global_attempts: VecDeque::new(),
+            max_per_client,
+            max_global: max_per_client.saturating_mul(20).max(50),
+            max_buckets: 256,
             window,
         }
     }
 
-    pub fn allow(&mut self) -> bool {
+    pub fn allow_for_client(&mut self, client_key: &str) -> bool {
         let now = Instant::now();
-        while let Some(&front) = self.attempts.front() {
-            if now.duration_since(front) >= self.window {
-                self.attempts.pop_front();
+        let win = self.window;
+
+        while let Some(&front) = self.global_attempts.front() {
+            if now.duration_since(front) >= win {
+                self.global_attempts.pop_front();
             } else {
                 break;
             }
         }
-        if self.attempts.len() >= self.max_attempts {
+        if self.global_attempts.len() >= self.max_global {
             return false;
         }
-        self.attempts.push_back(now);
+
+        if self.buckets.len() >= self.max_buckets && !self.buckets.contains_key(client_key) {
+            self.buckets.retain(|_, q| {
+                while let Some(&f) = q.front() {
+                    if now.duration_since(f) >= win {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+            if self.buckets.len() >= self.max_buckets {
+                return false;
+            }
+        }
+
+        let q = self.buckets.entry(client_key.to_owned()).or_default();
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) >= win {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= self.max_per_client {
+            return false;
+        }
+        q.push_back(now);
+        self.global_attempts.push_back(now);
         true
     }
 }
@@ -174,6 +271,8 @@ mod tests {
         assert_eq!(hash.len(), 64);
         assert_eq!(extract_bearer_token(&format!("Bearer {tok}")), Some(tok.as_str()));
         assert_eq!(extract_bearer_token("Basic abc"), None);
+        assert!(has_bearer_scheme("Bearer invalid_token"));
+        assert!(!has_bearer_scheme("Basic dXNlcjpwYXNz"));
 
         let (code, chash) = generate_pairing_code();
         assert_eq!(code.len(), 9);
@@ -206,10 +305,12 @@ mod tests {
     }
 
     #[test]
-    fn pairing_rate_limiter_enforces_limit() {
+    fn pairing_rate_limiter_isolates_clients_against_global_dos() {
         let mut rl = PairingRateLimiter::new(2, Duration::from_secs(60));
-        assert!(rl.allow());
-        assert!(rl.allow());
-        assert!(!rl.allow());
+        assert!(rl.allow_for_client("attacker_ip"));
+        assert!(rl.allow_for_client("attacker_ip"));
+        assert!(!rl.allow_for_client("attacker_ip"));
+        // Legitimate client on a different IP is NOT locked out!
+        assert!(rl.allow_for_client("legit_phone_ip"));
     }
 }

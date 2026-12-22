@@ -59,7 +59,19 @@ pub fn is_valid_frame(frame: &StreamFrame) -> bool {
     let valid_lng = frame
         .est_lng
         .is_none_or(|lng| lng.is_finite() && lng.abs() <= 180.0);
-    valid_shift && valid_lat && valid_lng
+    let valid_soc = frame.soc.is_none_or(|s| (0..=100).contains(&s));
+    let valid_speed = frame
+        .speed_mph
+        .is_none_or(|s| s.is_finite() && (-5.0..=300.0).contains(&s));
+    valid_shift && valid_lat && valid_lng && valid_soc && valid_speed
+}
+
+fn round_checked_i16(v: f64, min: f64, max: f64) -> Option<i16> {
+    if v.is_finite() && (min..=max).contains(&v) {
+        Some(v.round() as i16)
+    } else {
+        None
+    }
 }
 
 pub fn parse_stream_csv(csv: &str) -> Option<StreamFrame> {
@@ -68,11 +80,21 @@ pub fn parse_stream_csv(csv: &str) -> Option<StreamFrame> {
     let speed_mph = parse_opt_f64(parts.next());
     let odometer_mi = parse_opt_f64(parts.next());
     let soc = parse_opt_i16(parts.next());
-    let elevation_m = parse_opt_f64(parts.next()).map(|v| v.round() as i16);
+    let raw_elev = parts.next().map(str::trim).unwrap_or("");
+    let elevation_m = if raw_elev.is_empty() {
+        None
+    } else {
+        Some(round_checked_i16(raw_elev.parse::<f64>().ok()?, -1_000.0, 12_000.0)?)
+    };
     let est_heading = parse_opt_i32(parts.next());
     let est_lat = parse_opt_f64(parts.next());
     let est_lng = parse_opt_f64(parts.next());
-    let power_kw = parse_opt_f64(parts.next()).map(|v| v.round() as i16);
+    let raw_power = parts.next().map(str::trim).unwrap_or("");
+    let power_kw = if raw_power.is_empty() {
+        None
+    } else {
+        Some(round_checked_i16(raw_power.parse::<f64>().ok()?, -2_000.0, 2_000.0)?)
+    };
     let shift_state = parts
         .next()
         .map(str::trim)
@@ -171,10 +193,13 @@ pub async fn run_stream_session(
         "tag": vehicle_tag,
     });
     let sub_text = sub.to_string();
-    write
-        .send(Message::Text(sub_text.clone().into()))
-        .await
-        .map_err(|e| ApiError::Streaming(e.to_string()))?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        write.send(Message::Text(sub_text.clone().into())),
+    )
+    .await
+    .map_err(|_| ApiError::Streaming("initial subscribe send timed out".to_owned()))?
+    .map_err(|e| ApiError::Streaming(e.to_string()))?;
 
     let mut had_data = false;
     let mut sent_connected = false;
@@ -220,7 +245,7 @@ pub async fn run_stream_session(
                 break StreamSessionEnd::Timeout { had_data };
             }
             item = read.next() => {
-                deadline.as_mut().reset(tokio::time::Instant::now() + recv_timeout);
+                // Do NOT reset `deadline` on Ping/Pong keepalives so a hung telemetry feed still times out
                 item
             }
         };
@@ -246,6 +271,7 @@ pub async fn run_stream_session(
                 };
                 match env.msg_type.as_str() {
                     "control:hello" => {
+                        deadline.as_mut().reset(tokio::time::Instant::now() + recv_timeout);
                         debug!(
                             connection_timeout = ?env.connection_timeout,
                             "tesla stream control:hello"
@@ -258,6 +284,7 @@ pub async fn run_stream_session(
                         }
                     }
                     "data:update" => {
+                        deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(30));
                         if env.tag.as_deref().is_some_and(|t| t != vehicle_tag) {
                             continue;
                         }

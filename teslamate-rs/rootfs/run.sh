@@ -72,7 +72,13 @@ mkdir -p "$BACKUP_DIR" "$IMPORT_DIR" "$SRTM_CACHE_DIR"
 
 export PORT="4000"
 export HTTP_BINDING_ADDRESS="0.0.0.0"
-export DATABASE_POOL_SIZE="${DATABASE_POOL_SIZE:-3}"
+export DATABASE_POOL_SIZE="${DATABASE_POOL_SIZE:-6}"
+if bashio::config.has_value 'auth_password'; then
+  export AUTH_PASSWORD="$(bashio::config 'auth_password')"
+fi
+if bashio::config.has_value 'database_ssl_ca_cert_file'; then
+  export DATABASE_SSL_CA_CERT_FILE="$(bashio::config 'database_ssl_ca_cert_file')"
+fi
 
 if [[ "$DB_MODE" == "embedded" ]]; then
   if [[ -z "$ENCRYPTION_KEY_CFG" ]]; then
@@ -153,9 +159,9 @@ DECLARE
   v_pass text := current_setting('tm.pass');
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
-    EXECUTE format('CREATE ROLE %I WITH LOGIN SUPERUSER PASSWORD %L', v_role, v_pass);
+    EXECUTE format('CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', v_role, v_pass);
   ELSE
-    EXECUTE format('ALTER ROLE %I WITH LOGIN SUPERUSER PASSWORD %L', v_role, v_pass);
+    EXECUTE format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', v_role, v_pass);
   END IF;
 END
 \$\$;
@@ -173,6 +179,10 @@ SELECT format('CREATE DATABASE %I OWNER %I ENCODING ''UTF8''', current_setting('
 \gexec
 SQL
   fi
+  su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d "$DB_NAME" >/dev/null <<SQL
+CREATE EXTENSION IF NOT EXISTS cube;
+CREATE EXTENSION IF NOT EXISTS earthdistance;
+SQL
   su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d "$DB_NAME" >/dev/null <<SQL
 SELECT format('ALTER SCHEMA public OWNER TO %I', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'));
 \gexec

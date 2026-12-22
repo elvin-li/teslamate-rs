@@ -252,16 +252,21 @@ pub async fn mcp_handler(
                 .into_response();
         };
         let hash = sha256_hex(tok.as_bytes());
-        match verify_device_token_hash(&state.pool, &hash).await {
-            Ok(Some((_, _, scope))) if scope == "mcp" || scope == "readonly" => {}
-            _ => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    [(header::WWW_AUTHENTICATE, "Bearer realm=\"TeslaMate-RS MCP\"")],
-                    Json(json!({ "error": "Invalid or revoked Bearer token" })),
-                )
-                    .into_response();
-            }
+        let verified_scope = if let Some((_, scope)) = state.verified_tokens.get(&hash) {
+            Some(scope)
+        } else if let Ok(Some((tid, _, scope))) = verify_device_token_hash(&state.pool, &hash).await {
+            state.verified_tokens.insert(hash, tid, scope.clone());
+            Some(scope)
+        } else {
+            None
+        };
+        if !matches!(verified_scope.as_deref(), Some("mcp" | "readonly")) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer realm=\"TeslaMate-RS MCP\"")],
+                Json(json!({ "error": "Invalid or revoked Bearer token" })),
+            )
+                .into_response();
         }
     } else if let Some(expected_pass) = basic_pass {
         let expected_user = if state.config.auth_username.trim().is_empty() {
@@ -271,10 +276,15 @@ pub async fn mcp_handler(
         };
         let bearer_ok = if let Some(tok) = extract_bearer_token(auth_hdr) {
             let hash = sha256_hex(tok.as_bytes());
-            matches!(
-                verify_device_token_hash(&state.pool, &hash).await,
-                Ok(Some((_, _, scope))) if scope == "mcp" || scope == "readonly"
-            )
+            if let Some((_, scope)) = state.verified_tokens.get(&hash) {
+                scope == "mcp" || scope == "readonly"
+            } else if let Ok(Some((tid, _, scope))) = verify_device_token_hash(&state.pool, &hash).await {
+                let ok = scope == "mcp" || scope == "readonly";
+                state.verified_tokens.insert(hash, tid, scope);
+                ok
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -290,6 +300,14 @@ pub async fn mcp_handler(
             )
                 .into_response();
         }
+    } else {
+        // Fail closed when both `mcp_require_token` is disabled and `AUTH_PASSWORD` is unset
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer realm=\"TeslaMate-RS MCP\"")],
+            Json(json!({ "error": "MCP requires either mcp_require_token=true or AUTH_PASSWORD configured" })),
+        )
+            .into_response();
     }
 
     let id = req.id.clone().unwrap_or(Value::Null);

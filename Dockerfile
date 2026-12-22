@@ -30,9 +30,13 @@ RUN cargo build --locked --release --bin teslamate-rs
 
 # Stage 3: Ultra-lean minimal runtime (< 20 MB with pg_dump)
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata postgresql17-client
+RUN apk add --no-cache ca-certificates tzdata postgresql17-client \
+    && adduser -D -H -u 10001 teslamate \
+    && mkdir -p /backups /import /srtm_cache \
+    && chown -R teslamate:teslamate /backups /import /srtm_cache
 COPY --from=rust-builder /app/target/release/teslamate-rs /usr/local/bin/teslamate-rs
+USER 10001:10001
 EXPOSE 4000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD wget -qO- "http://127.0.0.1:${PORT:-4000}/health/ready" >/dev/null 2>&1 || exit 1
+  CMD [ -n "$HTTP_UNIX_SOCKET" ] && [ -S "$HTTP_UNIX_SOCKET" ] || wget -qO- "http://127.0.0.1:${PORT:-4000}/health/ready" >/dev/null 2>&1 || exit 1
 ENTRYPOINT ["/usr/local/bin/teslamate-rs"]

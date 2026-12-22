@@ -16,8 +16,8 @@ UPDATE public.drives SET
   end_km = $16,
   distance = $17,
   duration_min = $18::integer,
-  ascent = $19::bigint,
-  descent = $20::bigint,
+  ascent = $19::bigint::smallint,
+  descent = $20::bigint::smallint,
   start_geofence_id = COALESCE($21, start_geofence_id),
   end_geofence_id = COALESCE($22, end_geofence_id)
 WHERE id = $1

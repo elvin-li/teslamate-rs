@@ -29,7 +29,7 @@ FROM (
       END AS range_diff,
       car.efficiency AS car_efficiency,
       outside_temp_avg,
-      distance / coalesce(NULLIF(duration_min, 0) * 60, extract(epoch FROM end_date - start_date)) * 3600 AS avg_speed,
+      distance / NULLIF(coalesce(NULLIF(duration_min, 0) * 60, extract(epoch FROM end_date - start_date)), 0) * 3600 AS avg_speed,
       speed_max,
       power_max,
       ascent,

@@ -6,6 +6,7 @@ mod config;
 mod device_auth;
 mod grafana_store;
 mod mcp;
+mod token_manager;
 mod weather;
 mod web;
 mod web_push;
@@ -27,7 +28,7 @@ use tm_db::queries::{
 };
 use tm_db::types::{LengthUnit, PressureUnit, TemperatureUnit};
 use tm_db::accounts::ensure_multi_account_schema;
-use tm_db::{create_pool, run_migrations};
+use tm_db::{create_isolated_pools, run_migrations};
 use tm_io::{OsmGeocoder, SrtmError, SrtmReader, spawn_mqtt_client};
 
 use crate::actor::{AppState, start_vehicle_supervisor};
@@ -59,7 +60,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     let db_cfg = cfg.to_db_config().map_err(std::io::Error::other)?;
-    let pool = create_pool(&db_cfg).await?;
+    let pools = create_isolated_pools(&db_cfg).await?;
+    let pool = pools.write;
+    let analytics_pool = pools.analytics;
 
     // Native Ecto schema_migrations runner (never creates _sqlx_migrations)
     run_migrations(&pool).await?;
@@ -159,6 +162,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(AppState {
         config: cfg.clone(),
         pool: pool.clone(),
+        analytics_pool: analytics_pool.clone(),
         vault,
         http: http.clone(),
         owner_api,
@@ -189,6 +193,8 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         pair_limiter: Arc::new(tokio::sync::Mutex::new(
             device_auth::PairingRateLimiter::default(),
         )),
+        verified_tokens: device_auth::VerifiedTokenCache::default(),
+        weather_inflight: tokio::sync::Mutex::new(HashSet::new()),
     });
 
     let terrain_handle = if !cfg.disable_terrain && cfg.srtm_cache_dir.is_some() {
@@ -226,6 +232,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     let hk_state = Arc::clone(&state);
     let mut hk_shut = shutdown_rx.clone();
     let hk_handle = tokio::spawn(async move {
+        let mut ticks: u64 = 0;
         loop {
             tokio::select! {
                 _ = hk_shut.changed() => {
@@ -234,7 +241,12 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                    ticks = ticks.wrapping_add(1);
                     hk_state.grafana.evict_expired().await;
+                    // Once every 24h (1440 min), prune expired pairing codes & >90d push dedup logs
+                    if ticks % 1440 == 60 {
+                        let _ = tm_db::extensions::prune_stale_ephemeral_rows(&hk_state.pool).await;
+                    }
                     let prefs = hk_state.feature_prefs.read().await.clone();
                     if prefs.web_push_enabled && prefs.push_on_monthly_report {
                         use chrono::Datelike;
@@ -326,7 +338,16 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 std::fs::remove_file(sock_path)?;
             }
-            let listener = tokio::net::UnixListener::bind(sock_path)?;
+            unsafe extern "C" {
+                fn umask(mask: u32) -> u32;
+            }
+            // Close TOCTOU window by creating the Unix socket directly with 0o600 (umask 0o177)
+            let prev_umask = unsafe { umask(0o177) };
+            let bind_res = tokio::net::UnixListener::bind(sock_path);
+            unsafe {
+                umask(prev_umask);
+            }
+            let listener = bind_res?;
             std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))?;
             info!(
                 socket = %sock_path.display(),
@@ -384,6 +405,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         let _ = h.await;
     }
     let _ = hk_handle.await;
+    analytics_pool.close().await;
     pool.close().await;
     info!("teslamate-rs stopped cleanly");
     Ok(())

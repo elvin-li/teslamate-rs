@@ -183,8 +183,13 @@ pub struct FeaturePrefsPatch {
 /// Ensures additive extension tables exist without touching `public.schema_migrations`
 /// or altering any upstream TeslaMate table.
 pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let _ = sqlx::query("SET client_min_messages = WARNING")
+        .execute(&mut *conn)
+        .await;
+    let pool_exec = &mut *conn;
     sqlx::query("CREATE SCHEMA IF NOT EXISTS private")
-        .execute(pool)
+        .execute(&mut *pool_exec)
         .await?;
 
     sqlx::query(
@@ -194,7 +199,7 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             updated_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')
         )",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
     sqlx::query(
@@ -207,14 +212,14 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             updated_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')
         )",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS tm_journeys_car_id_idx
          ON public.tm_journeys (car_id)",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
     sqlx::query(
@@ -224,14 +229,14 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             PRIMARY KEY (journey_id, drive_id)
         )",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS tm_journey_drives_drive_id_idx
          ON public.tm_journey_drives (drive_id)",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
     sqlx::query(
@@ -245,7 +250,7 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             updated_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')
         )",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
     sqlx::query(
@@ -261,7 +266,7 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             PRIMARY KEY (grid_lat, grid_lon, hour_utc)
         )",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
     sqlx::query(
@@ -277,7 +282,7 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             revoked_at TIMESTAMP(0) WITHOUT TIME ZONE
         )",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
     sqlx::query(
@@ -291,7 +296,7 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             created_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')
         )",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
     sqlx::query(
@@ -303,7 +308,7 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             created_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')
         )",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
     sqlx::query(
@@ -320,7 +325,7 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             last_error TEXT
         )",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
     sqlx::query(
@@ -329,9 +334,44 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             sent_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')
         )",
     )
-    .execute(pool)
+    .execute(&mut *pool_exec)
     .await?;
 
+
+    // Restore critical targeted B-Tree & covering partial indexes on `public.positions`
+    // (upstream BRIN replacement degraded single-drive SRTM checks to 15.28s and parked/TPMS queries).
+    // Guarded by `to_regclass(...) IS NULL` so normal restarts perform 0 DDL / WAL writes.
+    for (idx_name, ddl) in [
+        (
+            "public.positions_drive_id_date_btree_idx",
+            "CREATE INDEX IF NOT EXISTS positions_drive_id_date_btree_idx              ON public.positions (drive_id, date, id) WHERE drive_id IS NOT NULL",
+        ),
+        (
+            "public.positions_missing_elev_drive_idx",
+            "CREATE INDEX IF NOT EXISTS positions_missing_elev_drive_idx              ON public.positions (drive_id) WHERE drive_id IS NOT NULL AND elevation IS NULL",
+        ),
+        (
+            "public.positions_parked_car_date_idx",
+            "CREATE INDEX IF NOT EXISTS positions_parked_car_date_idx              ON public.positions (car_id, date)              INCLUDE (odometer, ideal_battery_range_km, rated_battery_range_km)              WHERE drive_id IS NULL AND ideal_battery_range_km IS NOT NULL",
+        ),
+        (
+            "public.positions_car_date_tpms_idx",
+            "CREATE INDEX IF NOT EXISTS positions_car_date_tpms_idx              ON public.positions (car_id, date)              INCLUDE (tpms_pressure_fl, tpms_pressure_fr, tpms_pressure_rl, tpms_pressure_rr, outside_temp)              WHERE ideal_battery_range_km IS NOT NULL AND tpms_pressure_fl IS NOT NULL",
+        ),
+    ] {
+        let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+            .bind(idx_name)
+            .fetch_one(&mut *pool_exec)
+            .await
+            .unwrap_or(None);
+        if exists.is_none() {
+            let _ = sqlx::query(ddl).execute(&mut *pool_exec).await;
+        }
+    }
+
+    let _ = sqlx::query("SET client_min_messages = NOTICE")
+        .execute(&mut *pool_exec)
+        .await;
     Ok(())
 }
 
@@ -1877,10 +1917,13 @@ pub async fn verify_device_token_hash(
     .fetch_optional(pool)
     .await?;
     if let Some((id, label, scope, last_used)) = row {
-        let should_touch = last_used.is_none_or(|t| (Utc::now().naive_utc() - t).num_seconds() > 300);
+        let should_touch = last_used.is_none_or(|t| (Utc::now().naive_utc() - t).num_seconds() > 900);
         if should_touch {
             let _ = sqlx::query(
-                "UPDATE private.tm_device_tokens SET last_used_at = NOW() AT TIME ZONE 'UTC' WHERE id = $1",
+                "UPDATE private.tm_device_tokens
+                 SET last_used_at = NOW() AT TIME ZONE 'UTC'
+                 WHERE id = $1
+                   AND (last_used_at IS NULL OR last_used_at < NOW() AT TIME ZONE 'UTC' - INTERVAL '15 minutes')",
             )
             .bind(id)
             .execute(pool)
@@ -2142,6 +2185,28 @@ fn round1(v: f64) -> f64 {
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+/// Low-frequency housekeeping pruner (run once per 24h) to keep ephemeral dedup and
+/// expired pairing tables compact without unnecessary autovacuum churn.
+pub async fn prune_stale_ephemeral_rows(pool: &PgPool) -> Result<u64> {
+    let r1 = sqlx::query(
+        "DELETE FROM private.tm_pairing_codes
+         WHERE expires_at < NOW() AT TIME ZONE 'UTC' - INTERVAL '7 days'",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+
+    let r2 = sqlx::query(
+        "DELETE FROM private.tm_web_push_log
+         WHERE sent_at < NOW() AT TIME ZONE 'UTC' - INTERVAL '90 days'",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+
+    Ok(r1 + r2)
 }
 
 #[cfg(test)]

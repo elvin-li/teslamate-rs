@@ -4,7 +4,7 @@
   $widescreen-enabled: false,
   $fullhd-enabled: false,
   $radius: 10px,
-  $radius-large: 10px
+  $radius-large: 12px
 );
 
 @use "bulma/sass/components/modal" with (
@@ -23,7 +23,7 @@
 );
 
 @use "bulma/sass/components/card" with (
-  $card-radius: 10px
+  $card-radius: 12px
 );
 
 @use "bulma/sass/utilities/mixins" as mx;
@@ -91,6 +91,9 @@ input[type="checkbox"].switch {
       box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
       transition: transform 0.16s ease;
     }
+  }
+  &:focus-visible + label::before {
+    box-shadow: var(--tm-ring, 0 0 0 3px rgba(59, 130, 246, 0.25));
   }
   &:checked + label::before {
     background: var(--tm-accent, #10b981);
@@ -333,7 +336,7 @@ nav.navbar {
   }
 
   .tm-osm-map-wrap {
-    border-radius: 10px 10px 0 0;
+    border-radius: 12px 12px 0 0;
   }
 
   .card-image {
@@ -342,7 +345,7 @@ nav.navbar {
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    border-radius: 10px 10px 0 0;
+    border-radius: 12px 12px 0 0;
 
     .tm-car-map-slot {
       position: relative;
@@ -484,17 +487,18 @@ nav.navbar {
       order: 0;
       min-width: 300px;
       flex: 0 0 44%;
-      border-radius: 10px 0 0 10px;
+      border-radius: 12px 0 0 12px;
+      border-right: 1px solid var(--tm-border-subtle);
 
       .tm-car-map-slot {
-        min-height: 240px;
+        min-height: 250px;
       }
 
       .tm-osm-map-wrap:not(.is-map-fullscreen) {
         position: absolute !important;
         inset: 0;
         height: 100% !important;
-        border-radius: 10px 0 0 10px;
+        border-radius: 12px 0 0 12px;
       }
     }
 
@@ -1250,14 +1254,19 @@ input[type="range"] {
 }
 
 .tm-car-switcher {
-  margin: 0.6rem 0.65rem 0.35rem;
-  padding: 0.55rem 0.65rem;
-  border-radius: var(--tm-radius, 10px);
-  background: var(--tm-surface-2);
+  margin: 0.65rem 0.65rem 0.4rem;
+  padding: 0.62rem 0.7rem;
+  border-radius: var(--tm-radius, 12px);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--tm-surface) 65%, var(--tm-surface-2)) 0%,
+    var(--tm-surface-2) 100%
+  );
   border: 1px solid var(--tm-border);
+  box-shadow: var(--tm-shadow);
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
+  gap: 0.45rem;
 }
 
 .tm-car-head {
@@ -1384,8 +1393,9 @@ input[type="range"] {
       top: 6px;
       bottom: 6px;
       width: 3px;
-      border-radius: 0 3px 3px 0;
+      border-radius: 0 4px 4px 0;
       background: var(--tm-accent);
+      box-shadow: 0 0 10px color-mix(in srgb, var(--tm-accent) 45%, transparent);
     }
   }
 }
@@ -1555,7 +1565,9 @@ html[data-style-theme="graphite"][data-theme="light"] {
     display: block;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.52);
+    background: rgba(8, 11, 18, 0.54);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
     z-index: 1110;
   }
 
@@ -1568,7 +1580,9 @@ html[data-style-theme="graphite"][data-theme="light"] {
     top: 0;
     z-index: 1040;
     padding: 0.55rem 0.85rem;
-    background: var(--tm-sidebar-bg);
+    background: color-mix(in srgb, var(--tm-sidebar-bg) 86%, transparent);
+    backdrop-filter: blur(var(--tm-glass-blur, 14px));
+    -webkit-backdrop-filter: blur(var(--tm-glass-blur, 14px));
     border-bottom: 1px solid var(--tm-border);
   }
 
@@ -2806,4 +2820,324 @@ main.section {
   border-radius: 999px;
   background: color-mix(in srgb, var(--tm-accent, #3b82f6) 14%, transparent);
   color: var(--tm-accent, #3b82f6);
+}
+
+/* v0.9.2 Automotive Cockpit UI Refinement */
+@keyframes tm-live-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 36%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 0%, transparent);
+  }
+}
+
+@keyframes tm-charge-flow {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes tm-shimmer-sweep {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tm-state-dot.is-driving,
+  .tm-state-dot.is-charging,
+  .tm-state-dot.is-updating {
+    color: var(--tm-status-success-fg, #10b981);
+    animation: tm-live-pulse 2.2s infinite ease-in-out;
+  }
+
+  .tm-state-dot.is-driving,
+  .tm-state-dot.is-updating {
+    color: var(--tm-status-info-fg, #38bdf8);
+  }
+}
+
+/* Sidebar Fleet Switcher Mini Battery Bar */
+.tm-car-mini-soc {
+  margin-top: 0.26rem;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tm-muted) 18%, transparent);
+  overflow: hidden;
+}
+
+.tm-car-mini-soc-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--tm-status-success-fg, #10b981);
+  transition: width var(--tm-med, 220ms) var(--tm-ease, ease);
+
+  &.is-low {
+    background: var(--tm-status-warning-fg, #f59e0b);
+  }
+
+  &.is-critical {
+    background: var(--tm-status-danger-fg, #ef4444);
+  }
+
+  &.is-charging {
+    background: linear-gradient(
+      90deg,
+      var(--tm-status-success-fg, #10b981) 0%,
+      #34d399 50%,
+      var(--tm-status-success-fg, #10b981) 100%
+    );
+    background-size: 200% 100%;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tm-car-mini-soc-fill.is-charging {
+    animation: tm-charge-flow 2.6s linear infinite;
+  }
+}
+
+.tm-sidebar.is-collapsed .tm-car-mini-soc {
+  display: none;
+}
+
+/* Hero Vehicle Card: VIN Tail Pill & Automotive Battery SoC Gauge */
+.tm-car-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.tm-vin-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.44rem;
+  border-radius: 999px;
+  border: 1px solid var(--tm-border);
+  background: var(--tm-surface-2);
+  color: var(--tm-muted);
+  font-family: var(--tm-font-mono);
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1.35;
+}
+
+.tm-soc-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+
+.tm-soc-meter {
+  position: relative;
+  flex: 1 1 132px;
+  max-width: 176px;
+  min-width: 104px;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--tm-surface-2);
+  box-shadow: inset 0 0 0 1px var(--tm-border), inset 0 1px 2px rgba(0, 0, 0, 0.08);
+  overflow: visible;
+}
+
+.tm-soc-track {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.tm-soc-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #059669 0%, #10b981 100%);
+  transition: width var(--tm-med, 220ms) var(--tm-ease, ease);
+
+  &.is-low {
+    background: linear-gradient(90deg, #d97706 0%, #f59e0b 100%);
+  }
+
+  &.is-critical {
+    background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%);
+  }
+
+  &.is-charging {
+    background: linear-gradient(90deg, #059669 0%, #34d399 48%, #38bdf8 78%, #059669 100%);
+    background-size: 200% 100%;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tm-soc-fill.is-charging {
+    animation: tm-charge-flow 2.4s linear infinite;
+  }
+}
+
+.tm-soc-cold-lock {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(56, 189, 248, 0.45);
+}
+
+.tm-soc-limit-tick {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 2px;
+  background: var(--bulma-text-strong);
+  opacity: 0.65;
+  pointer-events: auto;
+  z-index: 2;
+}
+
+/* Telemetry Table Row Polish & TPMS Spotlight */
+.car .card-content .table.is-narrow tbody tr {
+  transition: background-color var(--tm-fast, 140ms) ease;
+
+  &:hover td,
+  &:hover th {
+    background-color: color-mix(in srgb, var(--tm-surface-2) 48%, transparent);
+  }
+}
+
+.tm-tpms-card {
+  background: radial-gradient(
+      circle at 50% 44%,
+      color-mix(in srgb, var(--tm-accent) 7%, transparent) 0%,
+      transparent 72%
+    ),
+    var(--tm-surface-2);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.tm-tpms-readout {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  transition: border-color var(--tm-fast, 140ms) ease, transform var(--tm-fast, 140ms) ease;
+
+  &:hover {
+    border-color: var(--tm-accent);
+  }
+}
+
+/* Bento 30-Day KPI Cards Ambient Glow & Skeleton Shimmer */
+.tm-bento-card {
+  position: relative;
+  overflow: hidden;
+
+  &::after {
+    content: '';
+    position: absolute;
+    top: -28px;
+    right: -28px;
+    width: 96px;
+    height: 96px;
+    border-radius: 50%;
+    background: radial-gradient(
+      circle,
+      color-mix(in srgb, var(--tm-accent) 11%, transparent) 0%,
+      transparent 70%
+    );
+    pointer-events: none;
+    opacity: 0.75;
+    transition: opacity var(--tm-med, 220ms) ease, transform var(--tm-med, 220ms) ease;
+  }
+
+  &:hover {
+    transform: translateY(-2px);
+
+    &::after {
+      opacity: 1;
+      transform: scale(1.12);
+    }
+  }
+}
+
+.tm-shimmer {
+  display: inline-block;
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    var(--tm-surface-2) 15%,
+    color-mix(in srgb, var(--tm-muted) 16%, var(--tm-surface-2)) 50%,
+    var(--tm-surface-2) 85%
+  );
+  background-size: 200% 100%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tm-shimmer {
+    animation: tm-shimmer-sweep 1.5s ease-in-out infinite;
+  }
+}
+
+.tm-skeleton-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 1.35rem;
+}
+
+/* Modal Frosted Backdrop & Elevated Card */
+.modal-background {
+  background-color: rgba(8, 11, 18, 0.56);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+}
+
+.modal-card {
+  border-radius: var(--tm-radius-lg, 14px);
+  border: 1px solid var(--tm-border-strong, var(--tm-border));
+  box-shadow: 0 24px 48px -12px rgba(0, 0, 0, 0.38);
+  overflow: hidden;
+
+  .modal-card-head,
+  .modal-card-foot {
+    background-color: var(--tm-surface-2);
+    border-color: var(--tm-border);
+  }
+
+  .modal-card-body {
+    background-color: var(--tm-surface);
+  }
+}
+
+/* 24h Day Timeline Interactive Hover */
+.tm-timeline-bar {
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--tm-border);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.tm-timeline-seg {
+  transition: filter 120ms ease, opacity 120ms ease;
+
+  &:hover {
+    filter: brightness(1.14);
+    z-index: 2;
+  }
+}
+
+/* Sticky Frosted Dashboard Header */
+.tm-dash-header {
+  background-color: var(--tm-glass-bg, color-mix(in srgb, var(--tm-surface) 86%, transparent)) !important;
+  backdrop-filter: blur(var(--tm-glass-blur, 14px));
+  -webkit-backdrop-filter: blur(var(--tm-glass-blur, 14px));
 }

@@ -23,8 +23,8 @@
   </dict>
 
   <key>StandardOutPath</key>
-  <string>/tmp/teslamate-rs.out.log</string>
+  <string>/Users/SHARED_OR_USER/Library/Logs/teslamate-rs.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/teslamate-rs.err.log</string>
+  <string>/Users/SHARED_OR_USER/Library/Logs/teslamate-rs.err.log</string>
 </dict>
 </plist>

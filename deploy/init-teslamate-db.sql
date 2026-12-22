@@ -18,9 +18,9 @@ DECLARE
   v_pass text := current_setting('tm.pass');
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'teslamate') THEN
-    EXECUTE format('CREATE ROLE teslamate WITH LOGIN SUPERUSER PASSWORD %L', v_pass);
+    EXECUTE format('CREATE ROLE teslamate WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', v_pass);
   ELSE
-    EXECUTE format('ALTER ROLE teslamate WITH LOGIN SUPERUSER PASSWORD %L', v_pass);
+    EXECUTE format('ALTER ROLE teslamate WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', v_pass);
   END IF;
 END
 $$;
@@ -34,7 +34,11 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'teslamate')\gexec
 
 ALTER SCHEMA public OWNER TO teslamate;
 
--- Verify contrib extensions required by Ecto migrations (earthdistance requires SUPERUSER on PG 15-19)
+-- Pre-install contrib extensions as postgres superuser so the runtime `teslamate` role never needs SUPERUSER
+CREATE EXTENSION IF NOT EXISTS cube;
+CREATE EXTENSION IF NOT EXISTS earthdistance;
+
+-- Verify contrib extensions required by Ecto migrations
 SELECT name, default_version, installed_version
 FROM pg_available_extensions
 WHERE name IN ('cube', 'earthdistance')

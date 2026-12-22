@@ -107,17 +107,22 @@ fn parse_import_filename(name: &str) -> Option<(i32, u32)> {
     }
 }
 
-/// Streams a TeslaFi CSV from `reader` line-by-line, converting local `Date` timestamps
-/// using `tz_offset_secs` (`utc = local - tz_offset_secs`) and miles/mph units to km/kmh.
-pub fn parse_teslafi_csv_reader<R: BufRead>(
+/// Constant-memory (`O(1)` RAM) streaming TeslaFi CSV parser that invokes callbacks per row,
+/// preventing multi-hundred-MB heap spikes on multi-year CSV archives.
+pub fn parse_teslafi_csv_streaming<R, FRow, FRej, E>(
     mut reader: R,
     tz_offset_secs: i32,
-) -> std::io::Result<(Vec<ImportedRow>, Vec<RejectedImportRow>)> {
-    let mut rows = Vec::new();
-    let mut rejected = Vec::new();
-
+    mut on_row: FRow,
+    mut on_reject: FRej,
+) -> Result<(), E>
+where
+    R: BufRead,
+    FRow: FnMut(ImportedRow) -> Result<(), E>,
+    FRej: FnMut(RejectedImportRow) -> Result<(), E>,
+    E: From<std::io::Error>,
+{
     let Some(mut headers) = read_csv_record(&mut reader)? else {
-        return Ok((rows, rejected));
+        return Ok(());
     };
     if let Some(first) = headers.first_mut()
         && let Some(stripped) = first.strip_prefix('\u{feff}')
@@ -126,13 +131,13 @@ pub fn parse_teslafi_csv_reader<R: BufRead>(
     }
     if headers.len() == 1 {
         if !headers[0].trim().is_empty() {
-            rejected.push(RejectedImportRow {
+            on_reject(RejectedImportRow {
                 row_number: 1,
                 reason: "unsupported_delimiter".to_owned(),
                 fields: vec![],
-            });
+            })?;
         }
-        return Ok((rows, rejected));
+        return Ok(());
     }
 
     let col_count = headers.len();
@@ -144,20 +149,42 @@ pub fn parse_teslafi_csv_reader<R: BufRead>(
             continue;
         }
         if fields.len() != col_count {
-            rejected.push(RejectedImportRow {
+            on_reject(RejectedImportRow {
                 row_number,
                 reason: "column_count_mismatch".to_owned(),
                 fields: vec!["columns".to_owned()],
-            });
+            })?;
             continue;
         }
 
         match parse_row(row_number, &headers, &fields, tz_offset_secs) {
-            Ok(row) => rows.push(row),
-            Err(rej) => rejected.push(rej),
+            Ok(row) => on_row(row)?,
+            Err(rej) => on_reject(rej)?,
         }
     }
 
+    Ok(())
+}
+
+/// Convenience reader collecting rows into `Vec`s (built atop `parse_teslafi_csv_streaming`).
+pub fn parse_teslafi_csv_reader<R: BufRead>(
+    reader: R,
+    tz_offset_secs: i32,
+) -> std::io::Result<(Vec<ImportedRow>, Vec<RejectedImportRow>)> {
+    let mut rows = Vec::new();
+    let mut rejected = Vec::new();
+    parse_teslafi_csv_streaming::<_, _, _, std::io::Error>(
+        reader,
+        tz_offset_secs,
+        |r| {
+            rows.push(r);
+            Ok(())
+        },
+        |rej| {
+            rejected.push(rej);
+            Ok(())
+        },
+    )?;
     Ok((rows, rejected))
 }
 
@@ -271,13 +298,9 @@ fn parse_teslafi_datetime(raw: &str) -> Option<NaiveDateTime> {
 
 fn parse_bool(raw: &str) -> Option<bool> {
     match raw.trim() {
-        "TRUE" | "True" | "true" => Some(true),
-        "FALSE" | "False" | "false" => Some(false),
-        other => match other.parse::<i64>() {
-            Ok(0) => Some(false),
-            Ok(_) => Some(true),
-            Err(_) => None,
-        },
+        "TRUE" | "True" | "true" | "1" => Some(true),
+        "FALSE" | "False" | "false" | "0" => Some(false),
+        _ => None,
     }
 }
 

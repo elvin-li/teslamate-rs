@@ -515,6 +515,19 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
         .execute(&mut *tx)
         .await?;
 
+    // Preserve Journey associations (`tm_journey_drives` has ON DELETE CASCADE on drive_id)
+    sqlx::query(
+        "INSERT INTO public.tm_journey_drives (journey_id, drive_id)
+         SELECT DISTINCT journey_id, $1
+         FROM public.tm_journey_drives
+         WHERE drive_id = ANY($2)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(primary_id)
+    .bind(&secondary_ids)
+    .execute(&mut *tx)
+    .await?;
+
     sqlx::query("DELETE FROM public.drives WHERE id = ANY($1)")
         .bind(&secondary_ids)
         .execute(&mut *tx)

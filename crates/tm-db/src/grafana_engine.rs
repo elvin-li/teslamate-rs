@@ -444,73 +444,10 @@ fn infer_missing_grid_pos(panels: &[NormalizedPanel], missing_idx: usize) -> Val
     serde_json::json!({ "x": 0, "y": max_bottom, "w": 24, "h": fallback_h })
 }
 
-/// Verify SQL is strictly a single read-only SELECT/WITH statement (no DDL/DML/multi-statement).
+/// Verify SQL is strictly a single read-only SELECT/WITH/SHOW statement with no restricted
+/// tables/functions, comment smuggling, or dollar-quote escapes.
 pub fn validate_read_only_sql(sql: &str) -> std::result::Result<(), String> {
-    let trimmed = strip_leading_sql_comments(sql).trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    if !(upper.starts_with("SELECT")
-        || upper.starts_with("WITH")
-        || upper.starts_with("SHOW ")
-        || upper.starts_with("("))
-    {
-        return Err("only SELECT / WITH / SHOW queries are permitted".to_owned());
-    }
-    // Check for disallowed top-level semicolons before the very end
-    let bytes = trimmed.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if !in_double && b == b'\'' {
-            if in_single && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                i += 2;
-                continue;
-            }
-            in_single = !in_single;
-        } else if !in_single && b == b'"' {
-            in_double = !in_double;
-        } else if !in_single && !in_double {
-            if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if b == b';' {
-                let rest = trimmed[i + 1..].trim();
-                if !rest.is_empty() {
-                    return Err("multi-statement SQL is not allowed".to_owned());
-                }
-            }
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
-fn strip_leading_sql_comments(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if s.starts_with("--") {
-            if let Some(nl) = s.find('\n') {
-                s = &s[nl + 1..];
-            } else {
-                return "";
-            }
-        } else if s.starts_with("/*") {
-            if let Some(end) = s.find("*/") {
-                s = &s[end + 2..];
-            } else {
-                return "";
-            }
-        } else {
-            return s;
-        }
-    }
+    crate::grafana_security::validate_read_only_sql(sql)
 }
 
 fn quote_sql_literal(s: &str) -> String {
@@ -733,13 +670,23 @@ pub fn compile_grafana_sql_with_texts(
         format!("{col} AS time")
     });
 
-    // Step 3: Substitute user/template vars sorted longest-first so $min_distance matches before $min_dist
-    let mut var_keys: Vec<&String> = vars.keys().collect();
-    var_keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-
-    for key in var_keys {
-        let raw_val = vars.get(key).map(String::as_str).unwrap_or("");
-        let safe_val = sanitize_var_value(key, raw_val, trusted_raw_vars.contains(key));
+    // Step 3: Single-pass template variable substitution (never re-expands substituted values)
+    let allows_multi_car = {
+        let low = s.to_ascii_lowercase();
+        low.contains("in ($car_id)") || low.contains("in (${car_id})")
+    };
+    let mut prepared: HashMap<String, crate::grafana_security::PreparedVarValues> =
+        HashMap::with_capacity(vars.len());
+    for (key, val) in vars {
+        let raw_val = val.as_str();
+        let is_trusted = trusted_raw_vars.contains(key);
+        let mut safe_val = sanitize_var_value(key, raw_val, is_trusted);
+        if matches!(key.as_str(), "car_id" | "selected_car_id")
+            && !allows_multi_car
+            && let Some((first_id, _)) = safe_val.split_once(',')
+        {
+            safe_val = first_id.to_owned();
+        }
         let bare_val = if key == "geofence" {
             safe_val.replace('|', ",")
         } else {
@@ -747,31 +694,22 @@ pub fn compile_grafana_sql_with_texts(
         };
         let text_val = var_texts
             .get(key)
-            .map(|t| t.replace('\'', "''").replace('"', ""))
+            .map(|t| crate::grafana_security::sanitize_custom_var_fallback(t))
             .unwrap_or_else(|| safe_val.clone());
-
-        // Braced variants: forbid unquoted arbitrary raw SQL for untrusted variables
-        let braced_raw = format!("${{{key}:raw}}");
-        if s.contains(&braced_raw) {
-            if trusted_raw_vars.contains(key) {
-                s = s.replace(&braced_raw, raw_val);
-            } else if is_strict_numeric_var_key(key) {
-                s = s.replace(&braced_raw, &safe_val);
-            } else {
-                s = s.replace(&braced_raw, "");
-            }
-        }
-        s = s
-            .replace(&format!("${{{key}:pipe}}"), &safe_val)
-            .replace(&format!("${{{key}:text}}"), &text_val)
-            .replace(&format!("${{{key}:sqlstring}}"), &quote_sql_literal(raw_val))
-            .replace(&format!("${{{key}}}"), &bare_val)
-            .replace(&format!("[[{key}]]"), &bare_val);
-
-        // Bare $var replacement (boundary check: next char must not be [a-zA-Z0-9_])
-        let needle = format!("${key}");
-        s = replace_bare_var(&s, &needle, &bare_val);
+        prepared.insert(
+            key.clone(),
+            crate::grafana_security::PreparedVarValues {
+                raw_val: raw_val.to_owned(),
+                safe_val,
+                bare_val,
+                text_val,
+                sqlstring_val: quote_sql_literal(raw_val),
+                is_trusted_raw: is_trusted,
+                is_strict_numeric: is_strict_numeric_var_key(key),
+            },
+        );
     }
+    s = crate::grafana_security::substitute_vars_single_pass(&s, &prepared);
 
     // Step 3: On multi-week/yearly spans (>= 14 days), coarsen 2m/5s buckets to fit row caps
     // while keeping coordinate track queries at fine sub-minute granularity.
@@ -949,27 +887,10 @@ fn sanitize_var_value(key: &str, raw: &str, is_trusted_raw: bool) -> String {
                 .join(",");
             if joined.is_empty() { "''".to_owned() } else { joined }
         }
-        _ => t.replace('\'', "''"),
+        _ => crate::grafana_security::sanitize_custom_var_fallback(t),
     }
 }
 
-fn replace_bare_var(input: &str, needle: &str, replacement: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(needle) {
-        out.push_str(&rest[..pos]);
-        let after_idx = pos + needle.len();
-        let next_ch = rest[after_idx..].chars().next();
-        if next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
-            out.push_str(needle);
-        } else {
-            out.push_str(replacement);
-        }
-        rest = &rest[after_idx..];
-    }
-    out.push_str(rest);
-    out
-}
 
 fn expand_macro<F: Fn(&[&str]) -> String>(input: &str, name: &str, build: F) -> String {
     let mut out = String::with_capacity(input.len());
@@ -1078,6 +999,11 @@ pub async fn resolve_dashboard_vars_full(
 
     // Apply request overrides before resolving dependent query vars, blocking hidden
     // computed (`hide == 2`) overrides other than route/car selection IDs.
+    let declared_vars: HashSet<&str> = dash
+        .templating
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
     let hidden_query_vars: HashSet<&str> = dash
         .templating
         .iter()
@@ -1086,12 +1012,14 @@ pub async fn resolve_dashboard_vars_full(
         .collect();
     let mut req_keys: HashSet<String> = HashSet::new();
     for (k, v) in &req.vars {
-        if hidden_query_vars.contains(k.as_str())
-            && !matches!(
-                k.as_str(),
-                "car_id" | "selected_car_id" | "drive_id" | "charging_process_id"
-            )
-        {
+        let is_builtin_selector = matches!(
+            k.as_str(),
+            "car_id" | "selected_car_id" | "drive_id" | "charging_process_id"
+        );
+        if !is_builtin_selector && !declared_vars.contains(k.as_str()) {
+            continue;
+        }
+        if hidden_query_vars.contains(k.as_str()) && !is_builtin_selector {
             continue;
         }
         vars.insert(k.clone(), v.clone());
@@ -1680,7 +1608,12 @@ async fn begin_readonly_tx(
         .execute(&mut *tx)
         .await
         .map_err(|e| format!("tx timezone error: {e}"))?;
-    sqlx::query("SET LOCAL statement_timeout = '25000ms'")
+    // Keep window/group sorts in RAM instead of spilling temporary files (`pgsql_tmp`) to SSD
+    sqlx::query("SET LOCAL work_mem = '16MB'")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("tx work_mem error: {e}"))?;
+    sqlx::query("SET LOCAL statement_timeout = '15000ms'")
         .execute(&mut *tx)
         .await
         .map_err(|e| format!("tx timeout error: {e}"))?;

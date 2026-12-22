@@ -202,38 +202,62 @@ pub async fn upsert_car_discovered(
     .await?;
 
     let car = if let Some(c) = existing {
-        sqlx::query_as(
-            "UPDATE public.cars
-             SET eid = CASE WHEN $12 THEN $2 ELSE eid END,
-                 vid = $3,
-                 vin = $4,
-                 name = COALESCE($5, name),
-                 model = COALESCE($6, model),
-                 trim_badging = COALESCE($7, trim_badging),
-                 marketing_name = COALESCE($8, marketing_name),
-                 exterior_color = COALESCE($9, exterior_color),
-                 spoiler_type = COALESCE($10, spoiler_type),
-                 wheel_type = COALESCE($11, wheel_type),
-                 updated_at = NOW() AT TIME ZONE 'UTC'
-             WHERE id = $1
-             RETURNING id, eid, vid, vin, name, model, efficiency, trim_badging,
-                       marketing_name, exterior_color, spoiler_type, wheel_type,
-                       display_priority, settings_id, inserted_at, updated_at",
-        )
-        .bind(c.id)
-        .bind(input.eid)
-        .bind(input.vid)
-        .bind(&input.vin)
-        .bind(&input.name)
-        .bind(&input.model)
-        .bind(&input.trim_badging)
-        .bind(&input.marketing_name)
-        .bind(&input.exterior_color)
-        .bind(&input.spoiler_type)
-        .bind(&input.wheel_type)
-        .bind(allow_eid_update)
-        .fetch_one(pool)
-        .await?
+        let next_eid = if allow_eid_update { input.eid } else { c.eid };
+        let next_name = input.name.as_ref().or(c.name.as_ref());
+        let next_model = input.model.as_ref().or(c.model.as_ref());
+        let next_trim = input.trim_badging.as_ref().or(c.trim_badging.as_ref());
+        let next_mkt = input.marketing_name.as_ref().or(c.marketing_name.as_ref());
+        let next_color = input.exterior_color.as_ref().or(c.exterior_color.as_ref());
+        let next_spoiler = input.spoiler_type.as_ref().or(c.spoiler_type.as_ref());
+        let next_wheel = input.wheel_type.as_ref().or(c.wheel_type.as_ref());
+
+        let unchanged = next_eid == c.eid
+            && input.vid == c.vid
+            && input.vin == c.vin
+            && next_name == c.name.as_ref()
+            && next_model == c.model.as_ref()
+            && next_trim == c.trim_badging.as_ref()
+            && next_mkt == c.marketing_name.as_ref()
+            && next_color == c.exterior_color.as_ref()
+            && next_spoiler == c.spoiler_type.as_ref()
+            && next_wheel == c.wheel_type.as_ref();
+
+        if unchanged {
+            c
+        } else {
+            sqlx::query_as(
+                "UPDATE public.cars
+                 SET eid = CASE WHEN $12 THEN $2 ELSE eid END,
+                     vid = $3,
+                     vin = $4,
+                     name = COALESCE($5, name),
+                     model = COALESCE($6, model),
+                     trim_badging = COALESCE($7, trim_badging),
+                     marketing_name = COALESCE($8, marketing_name),
+                     exterior_color = COALESCE($9, exterior_color),
+                     spoiler_type = COALESCE($10, spoiler_type),
+                     wheel_type = COALESCE($11, wheel_type),
+                     updated_at = NOW() AT TIME ZONE 'UTC'
+                 WHERE id = $1
+                 RETURNING id, eid, vid, vin, name, model, efficiency, trim_badging,
+                           marketing_name, exterior_color, spoiler_type, wheel_type,
+                           display_priority, settings_id, inserted_at, updated_at",
+            )
+            .bind(c.id)
+            .bind(input.eid)
+            .bind(input.vid)
+            .bind(&input.vin)
+            .bind(&input.name)
+            .bind(&input.model)
+            .bind(&input.trim_badging)
+            .bind(&input.marketing_name)
+            .bind(&input.exterior_color)
+            .bind(&input.spoiler_type)
+            .bind(&input.wheel_type)
+            .bind(allow_eid_update)
+            .fetch_one(pool)
+            .await?
+        }
     } else {
         let mut tx = pool.begin().await?;
         let (settings_id,): (i64,) = sqlx::query_as(
@@ -428,6 +452,35 @@ pub async fn find_address_near(
 }
 
 pub async fn upsert_address(pool: &PgPool, addr: &NewAddress) -> Result<AddressRow> {
+    if let Some(existing) = sqlx::query_as::<_, AddressRow>(
+        "SELECT id, display_name, latitude, longitude, name, house_number, road,
+                neighbourhood, city, county, postcode, state, state_district,
+                country, osm_id, osm_type
+         FROM public.addresses
+         WHERE osm_id = $1 AND osm_type = $2
+         LIMIT 1",
+    )
+    .bind(addr.osm_id)
+    .bind(&addr.osm_type)
+    .fetch_optional(pool)
+    .await?
+        && existing.display_name == addr.display_name
+        && existing.latitude == addr.latitude
+        && existing.longitude == addr.longitude
+        && existing.name == addr.name
+        && existing.house_number == addr.house_number
+        && existing.road == addr.road
+        && existing.neighbourhood == addr.neighbourhood
+        && existing.city == addr.city
+        && existing.county == addr.county
+        && existing.postcode == addr.postcode
+        && existing.state == addr.state
+        && existing.state_district == addr.state_district
+        && existing.country == addr.country
+    {
+        return Ok(existing);
+    }
+
     let row: AddressRow = sqlx::query_as(
         "INSERT INTO public.addresses (
             display_name, latitude, longitude, name, house_number, road,
@@ -1234,17 +1287,25 @@ pub enum TerrainStatus {
 }
 
 const STREAM_GAP_RULES_CTE: &str = "
-    WITH segments_by_date AS (
+    WITH base_positions AS MATERIALIZED (
         SELECT
             p.id,
-            (p.odometer IS NOT NULL AND p.ideal_battery_range_km IS NULL) AS stream_position,
-            count(*) FILTER (WHERE p.odometer IS NOT NULL AND p.ideal_battery_range_km IS NULL)
-                OVER (PARTITION BY p.drive_id) AS stream_positions,
-            count(*) FILTER (WHERE p.odometer IS NOT NULL AND p.ideal_battery_range_km IS NULL)
-                OVER (ORDER BY p.date ASC, p.id ASC) AS segment,
-            p.date
+            p.date,
+            p.latitude,
+            p.longitude,
+            p.elevation,
+            (p.odometer IS NOT NULL AND p.ideal_battery_range_km IS NULL) AS stream_position
         FROM public.positions p
         WHERE p.drive_id = $1
+    ),
+    segments_by_date AS (
+        SELECT
+            b.id,
+            b.stream_position,
+            count(*) FILTER (WHERE b.stream_position) OVER () AS stream_positions,
+            count(*) FILTER (WHERE b.stream_position) OVER (ORDER BY b.date ASC, b.id ASC) AS segment,
+            b.date
+        FROM base_positions b
     ),
     by_date AS (
         SELECT
@@ -1265,14 +1326,11 @@ const STREAM_GAP_RULES_CTE: &str = "
     ),
     segments_by_arrival AS (
         SELECT
-            p.id,
-            (p.odometer IS NOT NULL AND p.ideal_battery_range_km IS NULL) AS stream_position,
-            count(*) FILTER (WHERE p.odometer IS NOT NULL AND p.ideal_battery_range_km IS NULL)
-                OVER (PARTITION BY p.drive_id) AS stream_positions,
-            count(*) FILTER (WHERE p.odometer IS NOT NULL AND p.ideal_battery_range_km IS NULL)
-                OVER (ORDER BY p.id ASC) AS segment
-        FROM public.positions p
-        WHERE p.drive_id = $1
+            b.id,
+            b.stream_position,
+            count(*) FILTER (WHERE b.stream_position) OVER () AS stream_positions,
+            count(*) FILTER (WHERE b.stream_position) OVER (ORDER BY b.id ASC) AS segment
+        FROM base_positions b
     ),
     by_arrival AS (
         SELECT
@@ -1306,6 +1364,8 @@ pub async fn get_terrain_elevation_drives(
     now: Option<NaiveDateTime>,
 ) -> Result<Vec<TerrainDrive>> {
     let window_start = now.unwrap_or_else(|| Utc::now().naive_utc()) - chrono::Duration::days(10);
+    // Filter out completed drives that have 0 NULL-elevation non-stream positions via partial index,
+    // preventing hourly 15s re-scans of already-backfilled drives over the 10-day window.
     let rows: Vec<TerrainDrive> = sqlx::query_as(
         "SELECT
             d.id,
@@ -1313,7 +1373,17 @@ pub async fn get_terrain_elevation_drives(
             (q.drive_id IS NOT NULL) AS queued
          FROM public.drives d
          LEFT JOIN public.terrain_elevation_queue q ON q.drive_id = d.id
-         WHERE d.start_date > $1 OR q.drive_id IS NOT NULL
+         WHERE q.drive_id IS NOT NULL
+            OR (
+                d.start_date > $1
+                AND EXISTS (
+                    SELECT 1
+                    FROM public.positions p
+                    WHERE p.drive_id = d.id
+                      AND p.elevation IS NULL
+                      AND NOT (p.odometer IS NOT NULL AND p.ideal_battery_range_km IS NULL)
+                )
+            )
          ORDER BY
             (d.end_date IS NULL) ASC,
             q.attempted_at ASC NULLS FIRST,
@@ -1329,20 +1399,36 @@ pub async fn get_positions_without_elevation(
     pool: &PgPool,
     drive_id: i32,
 ) -> Result<Vec<MissingElevPos>> {
+    // Microsecond short-circuit via `positions_missing_elev_drive_idx` before materializing window CTEs
+    let has_missing: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1
+            FROM public.positions p
+            WHERE p.drive_id = $1
+              AND p.elevation IS NULL
+              AND NOT (p.odometer IS NOT NULL AND p.ideal_battery_range_km IS NULL)
+        )",
+    )
+    .bind(drive_id)
+    .fetch_one(pool)
+    .await?;
+    if !has_missing {
+        return Ok(Vec::new());
+    }
+
     let sql = format!(
         "{STREAM_GAP_RULES_CTE}
          SELECT
-            p.id::bigint AS id,
-            p.latitude::float8 AS latitude,
-            p.longitude::float8 AS longitude
-         FROM public.positions p
-         JOIN public.drives d ON d.id = p.drive_id
-         JOIN terrain_elevation_positions rule ON rule.id = p.id
-         WHERE p.drive_id = $1
-           AND p.elevation IS NULL
+            b.id::bigint AS id,
+            b.latitude::float8 AS latitude,
+            b.longitude::float8 AS longitude
+         FROM base_positions b
+         JOIN public.drives d ON d.id = $1
+         JOIN terrain_elevation_positions rule ON rule.id = b.id
+         WHERE b.elevation IS NULL
            AND rule.in_stream_gap_by_date
            AND (rule.in_stream_gap_by_arrival OR d.end_date IS NOT NULL)
-         ORDER BY p.id ASC"
+         ORDER BY b.id ASC"
     );
     let rows: Vec<MissingElevPos> = sqlx::query_as(&sql).bind(drive_id).fetch_all(pool).await?;
     Ok(rows)

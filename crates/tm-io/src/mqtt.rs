@@ -472,7 +472,16 @@ pub fn spawn_mqtt_client(
         opts.set_credentials(u, p);
     }
     if cfg.tls {
-        opts.set_transport(Transport::tls_with_default_config());
+        if cfg.tls_accept_invalid_certs {
+            warn!(
+                host = %cfg.host,
+                port = cfg.port,
+                "MQTT TLS certificate verification disabled (MQTT_TLS_ACCEPT_INVALID_CERTS=true)"
+            );
+            opts.set_transport(build_insecure_tls_transport());
+        } else {
+            opts.set_transport(Transport::tls_with_default_config());
+        }
     }
 
     let (client, mut event_loop) = AsyncClient::new(opts, 128);
@@ -678,6 +687,78 @@ fn push_offline(buf: &mut VecDeque<OutgoingMessage>, msg: OutgoingMessage) {
         buf.pop_front();
     }
     buf.push_back(msg);
+}
+
+
+#[allow(deprecated)]
+fn build_insecure_tls_transport() -> Transport {
+    use rumqttc::tokio_rustls::rustls::client::danger::{
+        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+    };
+    use rumqttc::tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rumqttc::tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
+
+    #[derive(Debug)]
+    struct InsecureCertVerifier;
+
+    impl ServerCertVerifier for InsecureCertVerifier {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![
+                SignatureScheme::RSA_PKCS1_SHA256,
+                SignatureScheme::RSA_PKCS1_SHA384,
+                SignatureScheme::RSA_PKCS1_SHA512,
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+                SignatureScheme::ECDSA_NISTP521_SHA512,
+                SignatureScheme::RSA_PSS_SHA256,
+                SignatureScheme::RSA_PSS_SHA384,
+                SignatureScheme::RSA_PSS_SHA512,
+                SignatureScheme::ED25519,
+            ]
+        }
+    }
+
+    let provider = rumqttc::tokio_rustls::rustls::crypto::ring::default_provider();
+    if let Ok(builder) = ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+        .with_safe_default_protocol_versions()
+    {
+        let cfg = builder
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(InsecureCertVerifier))
+            .with_no_client_auth();
+        Transport::tls_with_config(cfg.into())
+    } else {
+        Transport::tls_with_default_config()
+    }
 }
 
 #[cfg(test)]

@@ -417,10 +417,31 @@ pub(crate) fn apply_pg_env(cmd: &mut Command, db: &DbConfig) {
         cmd.env("PGDATABASE", &db.name);
     }
 
+    let url_ssl_params = db
+        .database_url
+        .as_deref()
+        .and_then(|u| url::Url::parse(u.trim()).ok())
+        .map(|parsed| {
+            let mut mode = None;
+            let mut root = None;
+            for (k, v) in parsed.query_pairs() {
+                if k.eq_ignore_ascii_case("sslmode") && !v.is_empty() {
+                    mode = Some(v.into_owned());
+                } else if k.eq_ignore_ascii_case("sslrootcert") && !v.is_empty() {
+                    root = Some(v.into_owned());
+                }
+            }
+            (mode, root)
+        });
     let has_db_url = db.database_url.as_deref().is_some_and(|s| !s.trim().is_empty());
     match &db.ssl {
         SslConfig::Disable => {
-            if !has_db_url {
+            if let Some((Some(m), root_opt)) = url_ssl_params {
+                cmd.env("PGSSLMODE", m);
+                if let Some(rc) = root_opt {
+                    cmd.env("PGSSLROOTCERT", rc);
+                }
+            } else if !has_db_url {
                 cmd.env("PGSSLMODE", "disable");
             }
         }

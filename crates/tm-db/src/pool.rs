@@ -39,12 +39,22 @@ impl Default for DbConfig {
             port: 5432,
             name: "teslamate".to_owned(),
             socket_dir: None,
-            pool_size: 3,
-            timeout_ms: 60_000,
+            pool_size: 6,
+            timeout_ms: 30_000,
             idle_timeout_secs: 180,
             ssl: SslConfig::Disable,
         }
     }
+}
+
+/// Workload-isolated PostgreSQL pool pair:
+/// - `write`: reserved for real-time vehicle actors (`PositionBatcher`, `close_drive`, OAuth token persistence)
+/// - `analytics`: bounded scale-to-zero pool dedicated to read-only Grafana dashboards & multi-year footprint queries
+///   so heavy analytical queries can never starve real-time vehicle telemetry writes.
+#[derive(Clone, Debug)]
+pub struct DbPools {
+    pub write: PgPool,
+    pub analytics: PgPool,
 }
 
 pub fn build_connect_options(cfg: &DbConfig) -> Result<PgConnectOptions> {
@@ -79,12 +89,12 @@ pub fn build_connect_options(cfg: &DbConfig) -> Result<PgConnectOptions> {
             .ssl_root_cert(ca_cert_file),
     };
 
-    Ok(opts.statement_cache_capacity(64))
+    Ok(opts.statement_cache_capacity(96))
 }
 
 /// Creates a scale-to-zero PostgreSQL connection pool:
-/// - `min_connections(0)` allows dropping to 0 active connections during vehicle sleep
-/// - `max_connections(pool_size)` defaults to 3
+/// - `min_connections(0)` allows dropping to 0 active connections during vehicle sleep (0 idle I/O)
+/// - `max_connections(pool_size)` defaults to 6
 /// - `idle_timeout(180s)` releases idle connections promptly
 pub async fn create_pool(cfg: &DbConfig) -> Result<PgPool> {
     let opts = build_connect_options(cfg)?;
@@ -97,4 +107,25 @@ pub async fn create_pool(cfg: &DbConfig) -> Result<PgPool> {
         .connect_with(opts)
         .await?;
     Ok(pool)
+}
+
+/// Creates a dedicated scale-to-zero analytics pool (`max_connections` bounded to `2..=4`)
+/// so concurrent Grafana panels or footprint scans never block real-time vehicle telemetry writes.
+pub async fn create_analytics_pool(cfg: &DbConfig) -> Result<PgPool> {
+    let opts = build_connect_options(cfg)?;
+    let analytics_max = (cfg.pool_size / 2).clamp(2, 4);
+    let pool = PgPoolOptions::new()
+        .min_connections(0)
+        .max_connections(analytics_max)
+        .idle_timeout(Some(Duration::from_secs(120)))
+        .acquire_timeout(Duration::from_millis(cfg.timeout_ms.min(25_000)))
+        .test_before_acquire(false)
+        .connect_with(opts)
+        .await?;
+    Ok(pool)
+}
+
+pub async fn create_isolated_pools(cfg: &DbConfig) -> Result<DbPools> {
+    let (write, analytics) = tokio::try_join!(create_pool(cfg), create_analytics_pool(cfg))?;
+    Ok(DbPools { write, analytics })
 }

@@ -387,11 +387,12 @@ pub fn load_config(dir: &Path, vault: Option<&Vault>) -> Result<CloudBackupConfi
         return Ok(CloudBackupConfig::default());
     }
     let raw = fs::read(&path).map_err(|e| format!("failed to read cloud config: {e}"))?;
-    let json_str = if let Some(v) = vault {
-        v.decrypt(&raw).map_err(|e| format!("failed to decrypt cloud config: {e}"))?
-    } else {
-        String::from_utf8(raw).map_err(|e| format!("invalid utf8 cloud config: {e}"))?
-    };
+    let v = vault.ok_or_else(|| {
+        "ENCRYPTION_KEY is required to read encrypted cloud backup configuration".to_owned()
+    })?;
+    let json_str = v
+        .decrypt(&raw)
+        .map_err(|e| format!("failed to decrypt cloud config: {e}"))?;
     serde_json::from_str(&json_str).map_err(|e| format!("invalid cloud config json: {e}"))
 }
 

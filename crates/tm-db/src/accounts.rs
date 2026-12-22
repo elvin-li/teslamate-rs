@@ -51,8 +51,11 @@ async fn sync_private_tokens_tx(
 
 /// Ensures additive multi-account schema in `private` without modifying `public.schema_migrations` or any Ecto table.
 pub async fn ensure_multi_account_schema(pool: &PgPool) -> Result<()> {
+    {
+        let mut conn = pool.acquire().await?;
+        let _ = sqlx::query("SET client_min_messages = WARNING").execute(&mut *conn).await;
     sqlx::query("CREATE SCHEMA IF NOT EXISTS private")
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
 
     sqlx::query(
@@ -70,7 +73,7 @@ pub async fn ensure_multi_account_schema(pool: &PgPool) -> Result<()> {
             updated_at timestamp(0) without time zone NOT NULL
         )",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
@@ -78,7 +81,7 @@ pub async fn ensure_multi_account_schema(pool: &PgPool) -> Result<()> {
          ON private.tm_accounts (is_primary)
          WHERE is_primary = TRUE",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
@@ -91,15 +94,18 @@ pub async fn ensure_multi_account_schema(pool: &PgPool) -> Result<()> {
             PRIMARY KEY (car_id, account_id)
         )",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS tm_car_accounts_account_id_idx
          ON private.tm_car_accounts (account_id)",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
+
+        let _ = sqlx::query("SET client_min_messages = NOTICE").execute(&mut *conn).await;
+    }
 
     // Lossless bidirectional sync with official `private.tokens`
     let token_row: Option<(Vec<u8>, Vec<u8>, NaiveDateTime, NaiveDateTime)> = sqlx::query_as(
@@ -291,7 +297,10 @@ pub async fn update_account_sync_status(
              SET last_synced_at = NOW() AT TIME ZONE 'UTC',
                  last_error = $2,
                  updated_at = NOW() AT TIME ZONE 'UTC'
-             WHERE id = $1",
+             WHERE id = $1
+               AND (last_error IS DISTINCT FROM $2
+                    OR last_synced_at IS NULL
+                    OR last_synced_at < NOW() AT TIME ZONE 'UTC' - INTERVAL '15 minutes')",
         )
         .bind(id)
         .bind(last_error)
@@ -302,7 +311,8 @@ pub async fn update_account_sync_status(
             "UPDATE private.tm_accounts
              SET last_error = $2,
                  updated_at = NOW() AT TIME ZONE 'UTC'
-             WHERE id = $1",
+             WHERE id = $1
+               AND last_error IS DISTINCT FROM $2",
         )
         .bind(id)
         .bind(last_error)
@@ -357,7 +367,9 @@ pub async fn upsert_car_account_binding(
          VALUES ($1, $2, $3, NOW() AT TIME ZONE 'UTC')
          ON CONFLICT (car_id, account_id) DO UPDATE
          SET remote_eid = EXCLUDED.remote_eid,
-             last_seen_at = EXCLUDED.last_seen_at",
+             last_seen_at = EXCLUDED.last_seen_at
+         WHERE private.tm_car_accounts.remote_eid IS DISTINCT FROM EXCLUDED.remote_eid
+            OR private.tm_car_accounts.last_seen_at < EXCLUDED.last_seen_at - INTERVAL '6 hours'",
     )
     .bind(car_id)
     .bind(account_id)

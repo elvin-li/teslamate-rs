@@ -28,6 +28,16 @@ impl std::fmt::Debug for Vault {
     }
 }
 
+impl Drop for Vault {
+    fn drop(&mut self) {
+        for byte in &mut self.key {
+            // SAFETY: `byte` is a valid aligned mutable reference into `self.key`.
+            unsafe { std::ptr::write_volatile(byte, 0u8) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl Vault {
     pub fn new(encryption_key: &str) -> Self {
         let mut hasher = Sha256::new();
@@ -149,6 +159,9 @@ fn decode_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
     if input.len() < 2 {
         return Err(ApiError::Vault("missing TLV header".to_owned()));
     }
+    if input[0] != 0x01 {
+        return Err(ApiError::Vault("invalid Cloak TLV tag type byte".to_owned()));
+    }
     let len_byte = input[1];
     let (header_len, tag_len) = if len_byte < 128 {
         (2usize, len_byte as usize)
@@ -157,12 +170,15 @@ fn decode_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
         if num_len_bytes == 0 || num_len_bytes > std::mem::size_of::<usize>() {
             return Err(ApiError::Vault("invalid DER TLV length".to_owned()));
         }
-        if input.len() < 2 + num_len_bytes {
-            return Err(ApiError::Vault("truncated DER TLV length".to_owned()));
+        if input.len() < 2 + num_len_bytes || input[2] == 0 {
+            return Err(ApiError::Vault("non-canonical or truncated DER TLV length".to_owned()));
         }
         let mut val = 0usize;
         for &b in &input[2..2 + num_len_bytes] {
             val = (val << 8) | (b as usize);
+        }
+        if val < 128 {
+            return Err(ApiError::Vault("non-canonical short DER TLV length".to_owned()));
         }
         (2 + num_len_bytes, val)
     };

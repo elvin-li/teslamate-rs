@@ -31,8 +31,9 @@ function makeLazyView<P extends object>(loader: () => Promise<ComponentType<P>>)
     }, []);
     if (!Mod) {
       return (
-        <div class="box has-text-centered py-6 is-size-7 has-text-grey">
-          …
+        <div class="box tm-skeleton-card" aria-busy="true">
+          <span class="tm-shimmer" style={{ width: '32%', height: '16px' }} />
+          <span class="tm-shimmer" style={{ width: '100%', height: '120px' }} />
         </div>
       );
     }
@@ -61,6 +62,15 @@ function SidebarCarHead({
 }) {
   const summary = useLiveCarSummary(car.id);
   const st = summary ? translateVehicleState(lang, summary.state) : null;
+  const soc = summary?.battery_level ?? null;
+  const socCls =
+    summary?.state === 'charging' || summary?.charging_state === 'Charging'
+      ? 'is-charging'
+      : soc != null && soc <= 10
+      ? 'is-critical'
+      : soc != null && soc <= 20
+      ? 'is-low'
+      : '';
   return (
     <div class="tm-car-head">
       <TeslaVehicleSvg
@@ -77,8 +87,16 @@ function SidebarCarHead({
         <div class="tm-car-sub is-tabular">
           <span class={`tm-state-dot is-${summary?.state || 'offline'}`} aria-hidden="true" />
           <span>{st ? st.label : '—'}</span>
-          {summary?.battery_level != null ? ` · ${summary.battery_level}%` : ''}
+          {soc != null ? ` · ${soc}%` : ''}
         </div>
+        {soc != null && (
+          <div class="tm-car-mini-soc" aria-hidden="true">
+            <div
+              class={`tm-car-mini-soc-fill ${socCls}`}
+              style={{ width: `${Math.max(2, Math.min(100, soc))}%` }}
+            />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -453,6 +471,7 @@ export function App() {
     let closed = false;
     let timer: number | undefined;
     let ws: WebSocket | null = null;
+    let retryAttempt = 0;
     function connect() {
       if (closed) return;
       const wsUrl = new URL('ws/live', document.baseURI);
@@ -461,6 +480,7 @@ export function App() {
       ws = cur;
       cur.onopen = () => {
         if (closed || cur !== ws) return;
+        retryAttempt = 0;
         setWsConnected(true);
       };
       cur.onmessage = (ev) => {
@@ -477,7 +497,12 @@ export function App() {
       cur.onclose = () => {
         setWsConnected(false);
         if (ws === cur) ws = null;
-        if (!closed) timer = window.setTimeout(connect, 3000);
+        if (!closed) {
+          const baseMs = Math.min(30000, 2000 * Math.pow(2, Math.min(retryAttempt, 4)));
+          const jitterMs = Math.floor(Math.random() * 800);
+          retryAttempt += 1;
+          timer = window.setTimeout(connect, baseMs + jitterMs);
+        }
       };
     }
     connect();
@@ -1093,6 +1118,11 @@ export function App() {
             </button>
             <TeslaBrandEmblem size={20} />
             <strong class="is-size-6 is-truncated">{mobilePageTitle}</strong>
+            <span
+              class={`ws-dot ${wsConnected ? 'is-online' : 'is-offline'}`}
+              style={{ marginLeft: '2px' }}
+              title={wsConnected ? t(lang, 'nav.ws_connected') : t(lang, 'nav.ws_reconnecting')}
+            />
           </div>
           <div class="is-flex is-align-items-center" style={{ gap: '0.35rem' }}>
             <button type="button" class="tm-icon-btn" onClick={toggleThemeMode}>

@@ -10,7 +10,7 @@ pub use geofence::{haversine_meters, match_geofence};
 pub use home_assistant::{build_device_discovery_message, legacy_discovery_topics};
 pub use importer::{
     ImportCsvFile, ImportedRow, RejectedImportRow, list_importable_csv_files,
-    parse_teslafi_csv_reader,
+    parse_teslafi_csv_reader, parse_teslafi_csv_streaming,
 };
 pub use mqtt::{
     DirtyTracker, MqttCommand, MqttConfig, MqttStatus, MqttStatusSnapshot, OutgoingMessage,

@@ -1,5 +1,5 @@
 name: "TeslaMate-RS"
-version: "0.9.1"
+version: "0.9.2"
 slug: "teslamate_rs"
 description: "Ultra-lean single-binary Rust TeslaMate replacement with 25 built-in dashboards, TOU tariffs, live MQTT status, cloud backup & optional embedded PG17"
 url: "https://github.com/elvin-li/teslamate-rs"
@@ -32,7 +32,9 @@ options:
   database_user: "teslamate"
   database_pass: ""
   database_ssl: "false"
+  database_ssl_ca_cert_file: ""
   encryption_key: ""
+  auth_password: ""
   mqtt_enabled: true
   mqtt_host: ""
   mqtt_port: 1883
@@ -53,8 +55,10 @@ schema:
   database_name: str
   database_user: str
   database_pass: password?
-  database_ssl: "list(false|noverify)"
+  database_ssl: "list(false|noverify|true)"
+  database_ssl_ca_cert_file: str?
   encryption_key: password?
+  auth_password: password?
   mqtt_enabled: bool
   mqtt_host: str?
   mqtt_port: port?

@@ -44,7 +44,7 @@ pub struct AppConfig {
     #[arg(long, env = "DATABASE_SOCKET_DIR", value_parser = parse_allow_empty_path)]
     pub database_socket_dir: Option<PathBuf>,
 
-    #[arg(long, env = "DATABASE_POOL_SIZE", default_value_t = 3)]
+    #[arg(long, env = "DATABASE_POOL_SIZE", default_value_t = 6)]
     pub database_pool_size: u32,
 
     #[arg(long, env = "DATABASE_TIMEOUT", default_value_t = 60_000)]
@@ -143,6 +143,9 @@ pub struct AppConfig {
 
     #[arg(long, env = "AUTH_PASSWORD")]
     pub auth_password: Option<String>,
+
+    #[arg(long, env = "TRUST_PROXY_HEADERS", default_value_t = false)]
+    pub trust_proxy_headers: bool,
 }
 
 impl AppConfig {
@@ -281,7 +284,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(cfg.port, 4001);
-        assert_eq!(cfg.database_pool_size, 3);
+        assert_eq!(cfg.database_pool_size, 6);
         let db = cfg.to_db_config().unwrap();
         let opts = build_connect_options(&db).unwrap();
         assert_eq!(opts.get_host(), "127.0.0.1");

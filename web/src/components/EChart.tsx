@@ -64,10 +64,19 @@ function withThemeTooltip(
     backgroundColor: surface,
     borderColor: border,
     borderWidth: 1,
-    padding: [8, 10],
+    padding: [9, 12],
+    axisPointer: {
+      type: 'line',
+      lineStyle: {
+        color: isDark ? 'rgba(148, 163, 184, 0.35)' : 'rgba(100, 116, 139, 0.32)',
+        width: 1,
+        type: 'dashed',
+      },
+      ...(tip?.axisPointer || {}),
+    },
     extraCssText: isDark
-      ? 'box-shadow: 0 8px 24px rgba(0,0,0,0.45); border-radius: 8px; max-width: 360px; font-variant-numeric: tabular-nums; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);'
-      : 'box-shadow: 0 8px 24px rgba(15,23,42,0.14); border-radius: 8px; max-width: 360px; font-variant-numeric: tabular-nums; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);',
+      ? 'box-shadow: 0 12px 28px rgba(0,0,0,0.52); border-radius: 10px; max-width: 360px; font-variant-numeric: tabular-nums; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);'
+      : 'box-shadow: 0 12px 28px rgba(15,23,42,0.14); border-radius: 10px; max-width: 360px; font-variant-numeric: tabular-nums; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);',
     textStyle: {
       color: text,
       fontSize: 12,

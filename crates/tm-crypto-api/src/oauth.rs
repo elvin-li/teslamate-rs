@@ -111,7 +111,7 @@ pub async fn refresh_access_token_with_region(
 
     let resp = client
         .post(url)
-        .header(reqwest::header::USER_AGENT, "TeslaMate-RS/0.6")
+        .header(reqwest::header::USER_AGENT, concat!("TeslaMate-RS/", env!("CARGO_PKG_VERSION")))
         .json(&body)
         .send()
         .await?;
