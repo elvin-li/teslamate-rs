@@ -728,4 +728,9 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn mqtt_tls_default_config_builds_with_ring_provider() {
+        let _ = Transport::tls_with_default_config();
+    }
 }

@@ -96,9 +96,20 @@ def load_npm_components(lock_path: pathlib.Path) -> list[dict]:
     return out
 
 
+def read_workspace_license() -> dict[str, str]:
+    cargo_toml = REPO_ROOT / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return {"id": "AGPL-3.0-or-later"}
+    data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    lic = data.get("workspace", {}).get("package", {}).get("license", "AGPL-3.0-or-later")
+    if lic.startswith("LicenseRef-"):
+        return {"name": lic}
+    return {"id": lic}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate CycloneDX 1.5 JSON SBOM")
-    parser.add_argument("--version", default="0.9.0", help="Application version string")
+    parser.add_argument("--version", default="0.9.1", help="Application version string")
     parser.add_argument("--output", required=True, help="Output JSON file path")
     args = parser.parse_args()
 
@@ -135,7 +146,7 @@ def main() -> int:
                 "type": "application",
                 "name": "teslamate-rs",
                 "version": args.version,
-                "licenses": [{"license": {"id": "AGPL-3.0-or-later"}}],
+                "licenses": [{"license": read_workspace_license()}],
             },
         },
         "components": sorted_components,

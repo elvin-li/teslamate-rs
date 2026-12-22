@@ -50,7 +50,7 @@ grep -rnE "https?://|wss?://" crates/ web/src/ web/public/ web/index.html
 
 ### 3. Generate & Inspect the SBOM (CycloneDX 1.5)
 ```bash
-python3 scripts/generate-sbom.py --version 0.9.0 --output sbom.cdx.json
+python3 scripts/generate-sbom.py --version 0.9.1 --output sbom.cdx.json
 ```
 
 ### 4. Try Read-Only Mode First (Zero Tesla Token Required)
@@ -104,7 +104,7 @@ The CI workflow `.github/workflows/ci.yml` (`security-audit` job) fails automati
   - `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()`
   - Intentionally omits `frame-ancestors 'none'` / `X-Frame-Options: DENY` so Home Assistant Ingress and Lovelace iframe panels keep working.
 - **Least-Privilege Container & Host Setup**: Default Docker Compose runs with `read_only: true`, `cap_drop: ALL`, `mem_limit: 64m`, and supports `--http-unix-socket` / `HTTP_UNIX_SOCKET` to avoid opening any local TCP port.
-- **Dependency Hygiene (`RUSTSEC-2023-0071`)**: `cargo audit` runs in CI. The advisory `RUSTSEC-2023-0071` (`rsa`) only exists inside the optional disabled `sqlx-mysql` crate in `Cargo.lock`; CI explicitly asserts `cargo tree -i rsa --locked` is empty so `rsa` is never compiled into any binary or container.
+- **Dependency Hygiene (`rumqttc 0.25` / `rustls 0.23` & `cargo audit`)**: MQTT TLS uses `rumqttc 0.25` (`use-rustls-no-provider`, pure `ring`, zero `aws-lc-rs`) so all TLS traffic runs exclusively on patched `rustls 0.23.49` + `rustls-webpki 0.103.17`. CI enforces `cargo tree` invariants proving `rsa` (`RUSTSEC-2023-0071`, unused optional `sqlx-mysql`), `libsqlite3-sys` (`RUSTSEC-2026-0459`, unused optional `sqlx-sqlite`), `rustls 0.22`, and `aws-lc-rs` are absent from the compiled graph, and that `rustls` never links `rustls-webpki 0.102` (which only remains in `rumqttc`'s unused `Error::WebPki` enum variant, `RUSTSEC-2026-0049/0098/0099/0104/0382`).
 
 ---
 
@@ -147,6 +147,6 @@ TeslaMate-RS 遵循 **“零信任，可验证（Don't trust, verify）”** 原
 - `MCP`（默认关闭、强制只读、自动剥离 VIN 与精确 GPS）与 `Web Push`（默认关闭、防内网 SSRF）均为独立可选开关。
 - 多设备令牌仅存 `SHA-256` 哈希，支持按设备吊销与一次性限时配对码。
 - 默认容器启用 `read_only: true` 与 `cap_drop: ALL`，并支持 `HTTP_UNIX_SOCKET` 无本地 TCP 端口部署。
-- CI 自动校验 `rsa` 不在活跃编译依赖树中（`RUSTSEC-2023-0071` 仅存在于未启用的可选 `sqlx-mysql` 锁文件条目中），并执行 `cargo audit`。
+- **依赖卫生与 `cargo audit`**：MQTT TLS 已升级至 `rumqttc 0.25`（`use-rustls-no-provider`，纯 `ring` 零 `aws-lc-rs`），所有 TLS 流量统一走已修复的 `rustls 0.23.49` + `rustls-webpki 0.103.17`；CI 强制校验活跃依赖树不包含 `rsa`（`RUSTSEC-2023-0071` 仅在未启用的可选 `sqlx-mysql` 中）、`libsqlite3-sys`（`RUSTSEC-2026-0459` 仅在未启用的可选 `sqlx-sqlite` 中）、`rustls 0.22` 或 `aws-lc-rs`，且 `rustls` 绝不依赖 `rustls-webpki 0.102`（仅作为 `rumqttc` 未使用的 `Error::WebPki` 枚举变体存在）。
 
 如发现潜在安全漏洞，请通过仓库 **GitHub Security Advisories** 私密提交，切勿在公开 Issue 中附带 `.env`、`ENCRYPTION_KEY`、OAuth Token 或个人行程坐标。

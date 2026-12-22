@@ -89,11 +89,18 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Verify uncompiled rsa crate stays absent from active dependency graph
+      - name: Verify active dependency graph invariants
         run: |
-          if cargo tree -i rsa --locked 2>/dev/null | grep -q .; then
-            echo "ERROR: rsa entered active dependency graph" >&2
-            cargo tree -i rsa --locked >&2
+          for forbidden in rsa libsqlite3-sys rustls@0.22 aws-lc-rs; do
+            if cargo tree -i "${forbidden}" --locked 2>/dev/null | grep -q .; then
+              echo "ERROR: ${forbidden} entered active dependency graph" >&2
+              cargo tree -i "${forbidden}" --locked >&2
+              exit 1
+            fi
+          done
+          if cargo tree -i rustls-webpki@0.102 --locked 2>/dev/null | grep -q 'rustls v'; then
+            echo "ERROR: rustls depends on vulnerable rustls-webpki 0.102" >&2
+            cargo tree -i rustls-webpki@0.102 --locked >&2
             exit 1
           fi
 
@@ -101,7 +108,18 @@ jobs:
         with:
           tool: cargo-audit
 
-      # RUSTSEC-2023-0071 only lives inside optional disabled sqlx-mysql -> rsa,
-      # and the previous step guarantees rsa is absent from the compiled graph.
+      # Ignored advisories are verified unreachable by the invariant step above:
+      # - RUSTSEC-2023-0071 (rsa): optional disabled sqlx-mysql lockfile entry only
+      # - RUSTSEC-2026-0459 (libsqlite3-sys): optional disabled sqlx-sqlite lockfile entry only
+      # - RUSTSEC-2026-0049/0098/0099/0104/0382 (rustls-webpki 0.102): unused Error::WebPki
+      #   enum variant in rumqttc 0.25; actual TLS uses rustls 0.23 + rustls-webpki 0.103
       - name: Run RustSec cargo-audit
-        run: cargo audit --ignore RUSTSEC-2023-0071
+        run: |
+          cargo audit \
+            --ignore RUSTSEC-2023-0071 \
+            --ignore RUSTSEC-2026-0459 \
+            --ignore RUSTSEC-2026-0049 \
+            --ignore RUSTSEC-2026-0098 \
+            --ignore RUSTSEC-2026-0099 \
+            --ignore RUSTSEC-2026-0104 \
+            --ignore RUSTSEC-2026-0382

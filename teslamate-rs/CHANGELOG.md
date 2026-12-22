@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.1
+
+- **Supply-Chain & Zero-Trust Verification**:
+  - **SLSA Build Provenance Attestations**: Signed via `actions/attest-build-provenance@v2` (GitHub OIDC) for the multi-arch GHCR container image, both Home Assistant Add-on images (`amd64`/`aarch64`), all 6 native binaries, the CycloneDX 1.5 SBOM, and `SHA256SUMS`.
+  - **Downloadable CycloneDX 1.5 SBOM**: Generated from `Cargo.lock` and `web/package-lock.json` via stdlib-only `scripts/generate-sbom.py` and attached to GitHub Releases.
+  - **Automated CI Outbound-URL Audit & Dependency Gate**: Added `scripts/audit-outbound.py` (enforces allowlist of all external URL literals + zero inline `<script>` tags), `cargo tree` active-graph invariants, and RustSec `cargo-audit` in `.github/workflows/ci.yml`.
+  - **Bilingual `SECURITY.md`**: Added complete outbound network inventory, 10-second verification commands, zero-token read-only trial guide, and private vulnerability reporting policy.
+- **Security Hardening**:
+  - **Strict CSP & HTTP Security Headers**: Extracted inline theme bootstrap into `/theme-init.js` and enforced `Content-Security-Policy` (`script-src 'self'`, `connect-src 'self'`, `object-src 'none'`, zero inline scripts/no `eval`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy`.
+  - **Upgraded `rumqttc` `0.24` → `0.25` (`use-rustls-no-provider`)**: Moved MQTT TLS onto `tokio-rustls 0.26` + `rustls 0.23.49` + `rustls-webpki 0.103.17` (pure `ring`, zero `aws-lc-rs`), eliminating legacy `rustls 0.22` advisories (`RUSTSEC-2026-0346`, `RUSTSEC-2026-0349`).
+- **Documentation & Architecture**:
+  - Added crisp English & Simplified Chinese SVG architecture overview diagrams (`docs/architecture.svg`, `docs/architecture.zh-CN.svg`).
+
 ## 0.9.0
 
 - **Modular Feature Suite (All Independently Toggleable in Settings → Features)**:
