@@ -866,14 +866,13 @@ export function ChargeDetailPanel({
               </div>
               <div class="control is-expanded">
                 <input
-                  type="number"
-                  min="0"
-                  step="any"
+                  type="text"
+                  inputMode="decimal"
                   class="input is-small is-tabular"
                   placeholder={costMode === 'total' ? '0.00' : '0.0000'}
                   value={activeDraft}
                   onInput={(e) => {
-                    const v = (e.target as HTMLInputElement).value;
+                    const v = (e.target as HTMLInputElement).value.replace(/[。，]/g, '.');
                     if (costMode === 'total') {
                       setTotalDraft(v);
                     } else {
@@ -1113,9 +1112,9 @@ export function MonthlyReportDashboardView({
             <>
               <div class="columns is-mobile is-multiline mb-0" style={{ marginLeft: 0, marginRight: 0 }}>
                 <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.distance')} value={fmtLen(rep.overview.distance_km, uLen, 1)} color={c.palette[0]} /></div>
-                <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.drives')} value={`${rep.overview.drive_count} (${Math.round(rep.overview.drive_duration_min / 60)}h)`} /></div>
+                <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.drives')} value={`${rep.overview.drive_count}`} sub={lang === 'zh' ? `累计 ${Math.round(rep.overview.drive_duration_min / 60)} 小时` : `${Math.round(rep.overview.drive_duration_min / 60)} h`} /></div>
                 <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.energy')} value={`${(uLen === 'mi' ? rep.overview.efficiency_wh_km * 1.60934 : rep.overview.efficiency_wh_km).toFixed(0)} Wh/${uLen}`} color={c.palette[1]} /></div>
-                <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.added')} value={`${rep.overview.energy_added_kwh.toFixed(1)} kWh`} /></div>
+                <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.added')} value={`${rep.overview.energy_added_kwh.toFixed(1)} kWh`} sub={`${rep.overview.charge_count}×`} /></div>
                 <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.cost')} value={rep.overview.total_cost.toFixed(2)} color={c.palette[4]} /></div>
                 <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={lang === 'zh' ? '最快超充峰值' : 'Fastest Charge'} value={rep.records.fastest_charge_kw != null ? `${rep.records.fastest_charge_kw} kW` : '—'} /></div>
               </div>

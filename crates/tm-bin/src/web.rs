@@ -2700,6 +2700,7 @@ async fn post_geofence(
 ) -> ApiRes<tm_db::types::GeofenceRow> {
     let row = create_geofence(&state.pool, &input).await.map_err(db_err)?;
     state.reload_geofences().await;
+    state.grafana.cache.clear().await;
     Ok(Json(row))
 }
 
@@ -2712,6 +2713,7 @@ async fn put_geofence(
         .await
         .map_err(db_err)?;
     state.reload_geofences().await;
+    state.grafana.cache.clear().await;
     Ok(Json(row))
 }
 
@@ -2721,6 +2723,7 @@ async fn del_geofence(
 ) -> ApiRes<serde_json::Value> {
     let ok = delete_geofence(&state.pool, id).await.map_err(db_err)?;
     state.reload_geofences().await;
+    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "ok": ok })))
 }
 
@@ -2785,6 +2788,7 @@ async fn geofence_tariffs_put(
     } else {
         0
     };
+    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({
         "rules": saved,
         "recalculated": recalculated,

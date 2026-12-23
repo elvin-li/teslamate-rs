@@ -176,7 +176,7 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
         <>
           <div class="columns is-mobile is-multiline mb-0" style={{ marginLeft: 0, marginRight: 0 }}>
             <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.distance')} value={fmtLen(rep.overview.distance_km, uLen, 0)} color={c.palette[0]} /></div>
-            <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.drives')} value={`${rep.overview.drive_count} (${Math.round(rep.overview.drive_duration_min / 60)}h)`} /></div>
+            <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.drives')} value={`${rep.overview.drive_count}`} sub={lang === 'zh' ? `累计 ${Math.round(rep.overview.drive_duration_min / 60)} 小时` : `${Math.round(rep.overview.drive_duration_min / 60)} h`} /></div>
             <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'yr.active_days')} value={`${rep.overview.active_days}`} sub={`${t(lang, 'yr.streak')}: ${rep.overview.longest_streak_days}d`} /></div>
             <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.energy')} value={`${(uLen === 'mi' ? rep.overview.efficiency_wh_km * 1.609344 : rep.overview.efficiency_wh_km).toFixed(0)} Wh/${uLen}`} color={c.palette[1]} /></div>
             <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.added')} value={`${rep.overview.energy_added_kwh.toFixed(0)} kWh`} sub={`${rep.overview.charge_count}×`} /></div>

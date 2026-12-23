@@ -130,9 +130,18 @@ export function StatPanel({
   color?: string;
 }) {
   return (
-    <div class="gf-panel is-justify-content-space-between" style={{ height: '100%' }}>
+    <div class="gf-panel" style={{ height: '100%' }}>
       <div class="gf-panel-title">{title}</div>
-      <div class="has-text-centered py-2">
+      <div
+        class="has-text-centered py-2"
+        style={{
+          flex: 1,
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
         <div class="gf-stat-value" style={color ? { color } : undefined}>
           {value}
         </div>

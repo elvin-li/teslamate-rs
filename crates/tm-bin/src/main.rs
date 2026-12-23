@@ -69,6 +69,12 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     ensure_multi_account_schema(&pool).await?;
     tm_db::tariffs::ensure_tou_tariff_schema(&pool).await?;
     tm_db::extensions::ensure_extensions_schema(&pool).await?;
+    if let Err(e) = tm_db::queries::sync_all_geofence_relations(&pool).await {
+        warn!(error = %e, "initial geofence relation sync failed");
+    }
+    if let Err(e) = tm_db::tariffs::backfill_unpriced_geofence_costs_in_tz(&pool, &cfg.tz).await {
+        warn!(error = %e, "initial TOU cost backfill failed");
+    }
     let initial_feature_prefs = tm_db::extensions::get_feature_prefs(&pool)
         .await
         .unwrap_or_default();

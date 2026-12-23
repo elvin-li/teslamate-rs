@@ -638,14 +638,82 @@ pub async fn recalculate_geofence_tou_costs_in_tz(
     recalculate_geofence_tou_costs_with_tz(pool, geofence_id, &resolved).await
 }
 
+/// Prices any unpriced (`cost IS NULL`) completed charging processes at geofences that have TOU rules.
+pub async fn backfill_unpriced_geofence_costs_in_tz(pool: &PgPool, tz: &str) -> Result<u64> {
+    let resolved = resolve_tz(pool, tz).await?;
+    let gids: Vec<i32> = sqlx::query_scalar(
+        "SELECT DISTINCT t.geofence_id
+         FROM public.tm_geofence_tariffs t
+         JOIN public.charging_processes cp ON cp.geofence_id = t.geofence_id
+         WHERE cp.end_date IS NOT NULL AND cp.cost IS NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut updated = 0u64;
+    for gid in gids {
+        let rules = list_geofence_tariffs(pool, gid).await?;
+        if rules.is_empty() {
+            continue;
+        }
+        let ids: Vec<i32> = sqlx::query_scalar(
+            "SELECT id FROM public.charging_processes
+             WHERE geofence_id = $1 AND end_date IS NOT NULL AND cost IS NULL
+             ORDER BY id DESC",
+        )
+        .bind(gid)
+        .fetch_all(pool)
+        .await?;
+        for id in ids {
+            if apply_tou_cost_for_charge_with_rules(pool, id, &resolved, Some(&rules))
+                .await?
+                .is_some()
+            {
+                updated += 1;
+            }
+        }
+    }
+    Ok(updated)
+}
+
 async fn recalculate_geofence_tou_costs_with_tz(
     pool: &PgPool,
     geofence_id: i32,
     tz: &ResolvedTz,
 ) -> Result<u64> {
+    crate::queries::sync_all_geofence_relations(pool).await?;
     let rules = list_geofence_tariffs(pool, geofence_id).await?;
     if rules.is_empty() {
-        return Ok(0);
+        let res = sqlx::query(
+            "UPDATE public.charging_processes cp
+             SET cost = CASE
+                 WHEN cs.free_supercharging AND EXISTS (
+                     SELECT 1 FROM public.charges c
+                     WHERE c.charging_process_id = cp.id
+                       AND c.charger_power > 0
+                       AND (c.fast_charger_brand = 'Tesla' OR c.fast_charger_type LIKE 'Tesla%')
+                 ) THEN 0
+                 WHEN g.billing_type = 'per_kwh' THEN
+                     round((COALESCE(COALESCE(cp.charge_energy_used, cp.charge_energy_added) * g.cost_per_unit, 0)
+                            + COALESCE(g.session_fee, 0))::numeric, 2)
+                 WHEN g.billing_type = 'per_minute' THEN
+                     round((COALESCE(cp.duration_min::numeric * g.cost_per_unit, 0)
+                            + COALESCE(g.session_fee, 0))::numeric, 2)
+                 ELSE cp.cost
+             END
+             FROM public.geofences g,
+                  public.cars car
+                  JOIN public.car_settings cs ON cs.id = car.settings_id
+             WHERE cp.geofence_id = $1
+               AND g.id = $1
+               AND car.id = cp.car_id
+               AND cp.end_date IS NOT NULL
+               AND (g.cost_per_unit IS NOT NULL OR g.session_fee IS NOT NULL)",
+        )
+        .bind(geofence_id)
+        .execute(pool)
+        .await?;
+        return Ok(res.rows_affected());
     }
 
     let ids: Vec<i32> = sqlx::query_scalar(
