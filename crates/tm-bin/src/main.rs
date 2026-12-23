@@ -69,12 +69,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     ensure_multi_account_schema(&pool).await?;
     tm_db::tariffs::ensure_tou_tariff_schema(&pool).await?;
     tm_db::extensions::ensure_extensions_schema(&pool).await?;
-    if let Err(e) = tm_db::queries::sync_all_geofence_relations(&pool).await {
-        warn!(error = %e, "initial geofence relation sync failed");
-    }
-    if let Err(e) = tm_db::tariffs::backfill_unpriced_geofence_costs_in_tz(&pool, &cfg.tz).await {
-        warn!(error = %e, "initial TOU cost backfill failed");
-    }
+
     let initial_feature_prefs = tm_db::extensions::get_feature_prefs(&pool)
         .await
         .unwrap_or_default();
@@ -234,6 +229,35 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let actor_handles = start_vehicle_supervisor(Arc::clone(&state), mqtt_cmd_rx).await;
+
+    // Run retroactive geofence relation & TOU cost backfill asynchronously so HTTP/Unix socket binds immediately
+    {
+        let bg_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut changed = false;
+            match tm_db::queries::sync_all_geofence_relations(&bg_state.pool).await {
+                Ok(()) => changed = true,
+                Err(e) => warn!(error = %e, "background geofence relation sync failed"),
+            }
+            match tm_db::tariffs::backfill_unpriced_geofence_costs_in_tz(
+                &bg_state.pool,
+                &bg_state.config.tz,
+            )
+            .await
+            {
+                Ok(n) if n > 0 => {
+                    info!(recalculated = n, "backfilled unpriced Time-of-Use charge costs");
+                    changed = true;
+                }
+                Ok(_) => {}
+                Err(e) => warn!(error = %e, "background TOU cost backfill failed"),
+            }
+            if changed {
+                bg_state.reload_geofences().await;
+                bg_state.grafana.cache.clear().await;
+            }
+        });
+    }
 
     let hk_state = Arc::clone(&state);
     let mut hk_shut = shutdown_rx.clone();

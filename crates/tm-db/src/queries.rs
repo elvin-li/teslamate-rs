@@ -55,6 +55,38 @@ pub struct GeofenceInput {
     pub billing_type: BillingType,
 }
 
+pub fn validate_geofence_input(input: &GeofenceInput) -> Result<()> {
+    if input.name.trim().is_empty() {
+        return Err(DbError::Config("geofence name cannot be empty".to_owned()));
+    }
+    let min_lat = Decimal::from(-90);
+    let max_lat = Decimal::from(90);
+    let min_lon = Decimal::from(-180);
+    let max_lon = Decimal::from(180);
+    if input.latitude < min_lat || input.latitude > max_lat {
+        return Err(DbError::Config(
+            "latitude must be between -90 and 90".to_owned(),
+        ));
+    }
+    if input.longitude < min_lon || input.longitude > max_lon {
+        return Err(DbError::Config(
+            "longitude must be between -180 and 180".to_owned(),
+        ));
+    }
+    if input.radius <= 0 {
+        return Err(DbError::Config(
+            "radius must be greater than 0 meters".to_owned(),
+        ));
+    }
+    if input.cost_per_unit.is_some_and(|c| c.is_sign_negative()) {
+        return Err(DbError::Config("cost_per_unit must be >= 0".to_owned()));
+    }
+    if input.session_fee.is_some_and(|f| f.is_sign_negative()) {
+        return Err(DbError::Config("session_fee must be >= 0".to_owned()));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CarUpsert {
     pub eid: i64,
@@ -360,11 +392,11 @@ pub async fn list_geofences(pool: &PgPool) -> Result<Vec<GeofenceRow>> {
 
 /// Synchronizes `drives.start_geofence_id`, `drives.end_geofence_id`, and
 /// `charging_processes.geofence_id` against `public.geofences` using PK position lookups
-/// (never scanning `public.positions` directly), and backfills flat-rate `cost` on any
-/// completed `charging_processes` where `cost IS NULL`.
+/// (never scanning `public.positions` directly), clears non-manual stale costs on charges
+/// whose geofence changed, and backfills flat-rate `cost` on completed unpriced charges.
 pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
     let has_geofences: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.geofences)")
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.geofences WHERE radius > 0)")
             .fetch_one(pool)
             .await?;
 
@@ -377,9 +409,16 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
         sqlx::query(
-            "UPDATE public.charging_processes
-             SET geofence_id = NULL
-             WHERE geofence_id IS NOT NULL",
+            "UPDATE public.charging_processes cp
+             SET geofence_id = NULL,
+                 cost = CASE
+                     WHEN EXISTS (
+                         SELECT 1 FROM public.tm_manual_charge_costs m
+                         WHERE m.charging_process_id = cp.id
+                     ) THEN cp.cost
+                     ELSE NULL
+                 END
+             WHERE cp.geofence_id IS NOT NULL",
         )
         .execute(pool)
         .await?;
@@ -392,10 +431,10 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
                  d.id,
                  d.start_geofence_id,
                  d.end_geofence_id,
-                 sp.latitude AS slat,
-                 sp.longitude AS slon,
-                 ep.latitude AS elat,
-                 ep.longitude AS elon
+                 sp.latitude::float8 AS slat,
+                 sp.longitude::float8 AS slon,
+                 ep.latitude::float8 AS elat,
+                 ep.longitude::float8 AS elon
              FROM public.drives d
              LEFT JOIN public.positions sp ON sp.id = d.start_position_id
              LEFT JOIN public.positions ep ON ep.id = d.end_position_id
@@ -410,15 +449,17 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
                  SELECT g.id
                  FROM public.geofences g
                  WHERE dp.slat IS NOT NULL AND dp.slon IS NOT NULL
-                   AND public.earth_box(public.ll_to_earth(g.latitude::numeric, g.longitude::numeric), g.radius)
-                         @> public.ll_to_earth(dp.slat::numeric, dp.slon::numeric)
+                   AND g.radius > 0
+                   AND g.latitude IS NOT NULL AND g.longitude IS NOT NULL
+                   AND public.earth_box(public.ll_to_earth(g.latitude::float8, g.longitude::float8), g.radius::float8)
+                         @> public.ll_to_earth(dp.slat, dp.slon)
                    AND public.earth_distance(
-                         public.ll_to_earth(g.latitude::numeric, g.longitude::numeric),
-                         public.ll_to_earth(dp.slat::numeric, dp.slon::numeric)
-                       ) < g.radius
+                         public.ll_to_earth(g.latitude::float8, g.longitude::float8),
+                         public.ll_to_earth(dp.slat, dp.slon)
+                       ) < g.radius::float8
                  ORDER BY public.earth_distance(
-                     public.ll_to_earth(g.latitude::numeric, g.longitude::numeric),
-                     public.ll_to_earth(dp.slat::numeric, dp.slon::numeric)
+                     public.ll_to_earth(g.latitude::float8, g.longitude::float8),
+                     public.ll_to_earth(dp.slat, dp.slon)
                  ) ASC
                  LIMIT 1
              ) sg ON true
@@ -426,15 +467,17 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
                  SELECT g.id
                  FROM public.geofences g
                  WHERE dp.elat IS NOT NULL AND dp.elon IS NOT NULL
-                   AND public.earth_box(public.ll_to_earth(g.latitude::numeric, g.longitude::numeric), g.radius)
-                         @> public.ll_to_earth(dp.elat::numeric, dp.elon::numeric)
+                   AND g.radius > 0
+                   AND g.latitude IS NOT NULL AND g.longitude IS NOT NULL
+                   AND public.earth_box(public.ll_to_earth(g.latitude::float8, g.longitude::float8), g.radius::float8)
+                         @> public.ll_to_earth(dp.elat, dp.elon)
                    AND public.earth_distance(
-                         public.ll_to_earth(g.latitude::numeric, g.longitude::numeric),
-                         public.ll_to_earth(dp.elat::numeric, dp.elon::numeric)
-                       ) < g.radius
+                         public.ll_to_earth(g.latitude::float8, g.longitude::float8),
+                         public.ll_to_earth(dp.elat, dp.elon)
+                       ) < g.radius::float8
                  ORDER BY public.earth_distance(
-                     public.ll_to_earth(g.latitude::numeric, g.longitude::numeric),
-                     public.ll_to_earth(dp.elat::numeric, dp.elon::numeric)
+                     public.ll_to_earth(g.latitude::float8, g.longitude::float8),
+                     public.ll_to_earth(dp.elat, dp.elon)
                  ) ASC
                  LIMIT 1
              ) eg ON true
@@ -455,8 +498,8 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
              SELECT
                  cp.id,
                  cp.geofence_id,
-                 p.latitude,
-                 p.longitude
+                 p.latitude::float8 AS lat,
+                 p.longitude::float8 AS lon
              FROM public.charging_processes cp
              JOIN public.positions p ON p.id = cp.position_id
          ),
@@ -468,22 +511,32 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
              LEFT JOIN LATERAL (
                  SELECT g.id
                  FROM public.geofences g
-                 WHERE public.earth_box(public.ll_to_earth(g.latitude::numeric, g.longitude::numeric), g.radius)
-                         @> public.ll_to_earth(cpp.latitude::numeric, cpp.longitude::numeric)
+                 WHERE cpp.lat IS NOT NULL AND cpp.lon IS NOT NULL
+                   AND g.radius > 0
+                   AND g.latitude IS NOT NULL AND g.longitude IS NOT NULL
+                   AND public.earth_box(public.ll_to_earth(g.latitude::float8, g.longitude::float8), g.radius::float8)
+                         @> public.ll_to_earth(cpp.lat, cpp.lon)
                    AND public.earth_distance(
-                         public.ll_to_earth(g.latitude::numeric, g.longitude::numeric),
-                         public.ll_to_earth(cpp.latitude::numeric, cpp.longitude::numeric)
-                       ) < g.radius
+                         public.ll_to_earth(g.latitude::float8, g.longitude::float8),
+                         public.ll_to_earth(cpp.lat, cpp.lon)
+                       ) < g.radius::float8
                  ORDER BY public.earth_distance(
-                     public.ll_to_earth(g.latitude::numeric, g.longitude::numeric),
-                     public.ll_to_earth(cpp.latitude::numeric, cpp.longitude::numeric)
+                     public.ll_to_earth(g.latitude::float8, g.longitude::float8),
+                     public.ll_to_earth(cpp.lat, cpp.lon)
                  ) ASC
                  LIMIT 1
              ) ng ON true
              WHERE cpp.geofence_id IS DISTINCT FROM ng.id
          )
          UPDATE public.charging_processes cp
-         SET geofence_id = r.new_gid
+         SET geofence_id = r.new_gid,
+             cost = CASE
+                 WHEN EXISTS (
+                     SELECT 1 FROM public.tm_manual_charge_costs m
+                     WHERE m.charging_process_id = cp.id
+                 ) THEN cp.cost
+                 ELSE NULL
+             END
          FROM resolved r
          WHERE cp.id = r.id",
     )
@@ -500,11 +553,25 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
                    AND (c.fast_charger_brand = 'Tesla' OR c.fast_charger_type LIKE 'Tesla%')
              ) THEN 0
              WHEN g.billing_type = 'per_kwh' THEN
-                 round((COALESCE(COALESCE(cp.charge_energy_used, cp.charge_energy_added) * g.cost_per_unit, 0)
-                        + COALESCE(g.session_fee, 0))::numeric, 2)
+                 round((
+                     COALESCE(COALESCE(NULLIF(cp.charge_energy_used, 0), cp.charge_energy_added) * g.cost_per_unit, 0)
+                     + CASE
+                           WHEN COALESCE(NULLIF(cp.charge_energy_used, 0), cp.charge_energy_added, 0) > 0
+                             OR COALESCE(cp.duration_min, 0) > 0
+                           THEN COALESCE(g.session_fee, 0)
+                           ELSE 0
+                       END
+                 )::numeric, 2)
              WHEN g.billing_type = 'per_minute' THEN
-                 round((COALESCE(cp.duration_min::numeric * g.cost_per_unit, 0)
-                        + COALESCE(g.session_fee, 0))::numeric, 2)
+                 round((
+                     COALESCE(cp.duration_min::numeric * g.cost_per_unit, 0)
+                     + CASE
+                           WHEN COALESCE(cp.duration_min, 0) > 0
+                             OR COALESCE(NULLIF(cp.charge_energy_used, 0), cp.charge_energy_added, 0) > 0
+                           THEN COALESCE(g.session_fee, 0)
+                           ELSE 0
+                       END
+                 )::numeric, 2)
              ELSE NULL
          END
          FROM public.geofences g,
@@ -514,6 +581,10 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
            AND car.id = cp.car_id
            AND cp.end_date IS NOT NULL
            AND cp.cost IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM public.tm_manual_charge_costs m
+               WHERE m.charging_process_id = cp.id
+           )
            AND (g.cost_per_unit IS NOT NULL OR g.session_fee IS NOT NULL)",
     )
     .execute(pool)
@@ -523,6 +594,8 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
 }
 
 pub async fn create_geofence(pool: &PgPool, input: &GeofenceInput) -> Result<GeofenceRow> {
+    validate_geofence_input(input)?;
+    let trimmed_name = input.name.trim();
     let row: GeofenceRow = sqlx::query_as(
         "INSERT INTO public.geofences (
             name, latitude, longitude, radius, cost_per_unit, session_fee,
@@ -532,7 +605,7 @@ pub async fn create_geofence(pool: &PgPool, input: &GeofenceInput) -> Result<Geo
          RETURNING id, name, latitude, longitude, radius, cost_per_unit,
                    session_fee, billing_type, inserted_at, updated_at",
     )
-    .bind(&input.name)
+    .bind(trimmed_name)
     .bind(input.latitude)
     .bind(input.longitude)
     .bind(input.radius)
@@ -550,6 +623,8 @@ pub async fn update_geofence(
     id: i32,
     input: &GeofenceInput,
 ) -> Result<GeofenceRow> {
+    validate_geofence_input(input)?;
+    let trimmed_name = input.name.trim();
     let row: GeofenceRow = sqlx::query_as(
         "UPDATE public.geofences
          SET name = $2,
@@ -565,7 +640,7 @@ pub async fn update_geofence(
                    session_fee, billing_type, inserted_at, updated_at",
     )
     .bind(id)
-    .bind(&input.name)
+    .bind(trimmed_name)
     .bind(input.latitude)
     .bind(input.longitude)
     .bind(input.radius)
@@ -601,15 +676,16 @@ pub async fn find_address_near(
                 neighbourhood, city, county, postcode, state, state_district,
                 country, osm_id, osm_type
          FROM public.addresses
-         WHERE public.earth_box(public.ll_to_earth($1::numeric, $2::numeric), $3)
-               @> public.ll_to_earth(latitude, longitude)
+         WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+           AND public.earth_box(public.ll_to_earth($1::float8, $2::float8), $3::float8)
+               @> public.ll_to_earth(latitude::float8, longitude::float8)
            AND public.earth_distance(
-                 public.ll_to_earth($1::numeric, $2::numeric),
-                 public.ll_to_earth(latitude, longitude)
-               ) < $3
+                 public.ll_to_earth($1::float8, $2::float8),
+                 public.ll_to_earth(latitude::float8, longitude::float8)
+               ) < $3::float8
          ORDER BY public.earth_distance(
-           public.ll_to_earth($1::numeric, $2::numeric),
-           public.ll_to_earth(latitude, longitude)
+           public.ll_to_earth($1::float8, $2::float8),
+           public.ll_to_earth(latitude::float8, longitude::float8)
          ) ASC
          LIMIT 1",
     )
@@ -999,6 +1075,12 @@ pub(crate) async fn complete_charging_process_with_energy_used<'c>(
         .and_then(|a| a.is_supercharger)
         .unwrap_or(false);
 
+    let effective_kwh = energy_used
+        .filter(|v| *v > Decimal::ZERO)
+        .or(added_clean);
+    let has_activity = effective_kwh.is_some_and(|v| v > Decimal::ZERO)
+        || dur_min.is_some_and(|m| m > 0);
+
     let mut cost: Option<Decimal> = cproc.cost;
     if cost.is_none()
         && let Some(gid) = cproc.geofence_id
@@ -1014,18 +1096,21 @@ pub(crate) async fn complete_charging_process_with_energy_used<'c>(
             && (cpu.is_some() || fee.is_some())
         {
             let unit_cost = match (billing, cpu) {
-                (BillingType::PerKwh, Some(rate)) => {
-                    energy_used.or(added_clean).map(|e| e * rate)
-                }
+                (BillingType::PerKwh, Some(rate)) => effective_kwh.map(|e| e * rate),
                 (BillingType::PerMinute, Some(rate)) => {
                     dur_min.map(|m| Decimal::from(m) * rate)
                 }
                 _ => None,
             };
-            let total = unit_cost.unwrap_or(Decimal::ZERO) + fee.unwrap_or(Decimal::ZERO);
+            let eff_fee = if has_activity {
+                fee.unwrap_or(Decimal::ZERO)
+            } else {
+                Decimal::ZERO
+            };
+            let total = unit_cost.unwrap_or(Decimal::ZERO) + eff_fee;
             cost = Some(total.round_dp(2));
         }
-    } else if free_sc && is_supercharger {
+    } else if cost.is_none() && free_sc && is_supercharger {
         cost = Some(Decimal::ZERO);
     }
 

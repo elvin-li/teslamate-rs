@@ -18,7 +18,36 @@ function timeToMin(v: string): number {
 }
 
 function cleanDecimalInput(raw: string): string {
-  return raw.replace(/[。，]/g, '.');
+  return raw.replace(/[。，]/g, '.').replace(/[－−]/g, '-');
+}
+
+function findTouOverlap(rules: TariffRuleInput[]): { ruleIdx: number; minute: number } | null {
+  const covered = new Uint8Array(7 * 1440);
+  for (let idx = 0; idx < rules.length; idx++) {
+    const r = rules[idx];
+    const mask = r.days_mask ?? 127;
+    const endNorm = r.end_minute === 1440 ? 0 : r.end_minute;
+    for (let wd = 0; wd < 7; wd++) {
+      if ((mask & (1 << wd)) === 0) continue;
+      const segs: [number, number, number][] =
+        r.start_minute === 0 && endNorm === 0
+          ? [[wd, 0, 1440]]
+          : r.start_minute < endNorm
+          ? [[wd, r.start_minute, endNorm]]
+          : [
+              [wd, r.start_minute, 1440],
+              [(wd + 1) % 7, 0, endNorm],
+            ];
+      for (const [d, s, e] of segs) {
+        for (let m = s; m < e; m++) {
+          const slot = d * 1440 + m;
+          if (covered[slot]) return { ruleIdx: idx, minute: m };
+          covered[slot] = 1;
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function fmtDecimalDraft(n: number | null | undefined): string {
@@ -166,9 +195,17 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
       )
     ).then((entries) => {
       if (cancelled) return;
-      const next: Record<number, TariffRule[]> = {};
-      for (const [id, rules] of entries) next[id] = rules;
-      setTouByGeofence(next);
+      const validIds = new Set(normalizedGeofences.map((g) => g.id));
+      setTouByGeofence((prev) => {
+        const next: Record<number, TariffRule[]> = {};
+        for (const id of validIds) {
+          if (prev[id]) next[id] = prev[id];
+        }
+        for (const [id, rules] of entries) {
+          if (validIds.has(id)) next[id] = rules;
+        }
+        return next;
+      });
     });
     return () => {
       cancelled = true;
@@ -315,7 +352,8 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
       for (let i = 0; i < touRules.length; i++) {
         const r = touRules[i];
         const pRate = parseReqNonNegDecimal(r.rateDraft);
-        if (!pRate.ok || r.start_minute === r.end_minute) {
+        const endNorm = r.end_minute === 1440 ? 0 : r.end_minute;
+        if (!pRate.ok || (r.start_minute === endNorm && r.start_minute !== 0)) {
           setMsgIsErr(true);
           setMsg(t(lang, 'geo.invalid_tou', { i: i + 1 }));
           return;
@@ -323,10 +361,21 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
         parsedTouRules.push({
           label: r.label.trim(),
           start_minute: r.start_minute,
-          end_minute: r.end_minute,
+          end_minute: endNorm,
           cost_per_kwh: pRate.value,
           days_mask: r.days_mask > 0 && r.days_mask <= 127 ? r.days_mask : 127,
         });
+      }
+      const overlap = findTouOverlap(parsedTouRules);
+      if (overlap) {
+        setMsgIsErr(true);
+        setMsg(
+          t(lang, 'geo.tou_overlap', {
+            i: overlap.ruleIdx + 1,
+            time: minToTime(overlap.minute),
+          })
+        );
+        return;
       }
     }
 
@@ -343,22 +392,32 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
     setBusy(true);
     setMsg(null);
     setMsgIsErr(false);
+    const wasNew = editId == null;
     try {
-      const saved =
-        editId == null
-          ? await api.createGeofence(payload)
-          : await api.updateGeofence(editId, payload);
+      const saved = wasNew
+        ? await api.createGeofence(payload)
+        : await api.updateGeofence(editId, payload);
+      if (wasNew) {
+        setEditId(saved.id);
+      }
 
       let recalculated = 0;
       let savedRules: TariffRule[] = [];
-      if (billingType === 'per_kwh') {
-        const touRes = await api.saveGeofenceTariffs(saved.id, parsedTouRules, touRecalc);
-        savedRules = touRes.rules || [];
-        recalculated = touRes.recalculated || 0;
-      } else if (editId != null) {
-        const touRes = await api.saveGeofenceTariffs(saved.id, [], touRecalc);
-        savedRules = touRes.rules || [];
-        recalculated = touRes.recalculated || 0;
+      try {
+        if (billingType === 'per_kwh') {
+          const touRes = await api.saveGeofenceTariffs(saved.id, parsedTouRules, touRecalc);
+          savedRules = touRes.rules || [];
+          recalculated = touRes.recalculated || 0;
+        } else if (!wasNew || touRecalc) {
+          const touRes = await api.saveGeofenceTariffs(saved.id, [], touRecalc);
+          savedRules = touRes.rules || [];
+          recalculated = touRes.recalculated || 0;
+        }
+      } catch (touErr) {
+        if (wasNew) {
+          await onUpdated().catch(() => {});
+        }
+        throw touErr;
       }
 
       setTouByGeofence((prev) => ({ ...prev, [saved.id]: savedRules }));

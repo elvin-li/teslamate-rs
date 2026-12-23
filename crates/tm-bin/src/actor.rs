@@ -132,8 +132,34 @@ impl AppState {
     }
 
     pub async fn reload_geofences(&self) {
-        if let Ok(list) = list_geofences(&self.pool).await {
-            *self.geofences.write().await = list;
+        match list_geofences(&self.pool).await {
+            Ok(list) => {
+                let mut changed_summaries = Vec::new();
+                {
+                    let mut summaries = self.summaries.write().await;
+                    for sum in summaries.values_mut() {
+                        if let (Some(lat), Some(lon)) = (sum.latitude, sum.longitude) {
+                            let next_gf = match_geofence(&list, lat, lon).map(|g| g.name.clone());
+                            if sum.geofence != next_gf {
+                                sum.geofence = next_gf;
+                                changed_summaries.push(sum.clone());
+                            }
+                        }
+                    }
+                }
+                *self.geofences.write().await = list;
+                for sum in changed_summaries {
+                    if let Ok(json) = serde_json::to_string(&sum) {
+                        let _ = self.ws_tx.send(json);
+                    }
+                    if let Some(ref tx) = self.mqtt_tx {
+                        let _ = tx.try_send(sum);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to reload geofences cache");
+            }
         }
     }
 

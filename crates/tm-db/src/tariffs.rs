@@ -59,6 +59,15 @@ pub async fn ensure_tou_tariff_schema(pool: &PgPool) -> Result<()> {
     .execute(&mut *conn)
     .await?;
 
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS public.tm_manual_charge_costs (
+            charging_process_id INTEGER PRIMARY KEY REFERENCES public.charging_processes(id) ON DELETE CASCADE,
+            updated_at TIMESTAMP NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')
+        )",
+    )
+    .execute(&mut *conn)
+    .await?;
+
     let _ = sqlx::query("SET client_min_messages = NOTICE")
         .execute(&mut *conn)
         .await;
@@ -370,23 +379,77 @@ where
     Ok(out)
 }
 
+/// Validates that no two Time-of-Use rules overlap on the same weekday and minute.
+pub fn validate_tou_rules(rules: &[TariffRuleInput]) -> Result<()> {
+    // 7 days * 1440 minutes = 10,080 booleans (stack-allocated, 10 KB, O(1) exact check)
+    let mut covered = [false; 7 * 1440];
+
+    for (idx, r) in rules.iter().enumerate() {
+        let end_norm = if r.end_minute == 1440 { 0 } else { r.end_minute };
+        if !(0..1440).contains(&r.start_minute) || !(0..1440).contains(&end_norm) {
+            return Err(DbError::Config(format!(
+                "rule #{}: start_minute and end_minute must be in 0..1439",
+                idx + 1
+            )));
+        }
+        if r.start_minute == end_norm && r.start_minute != 0 {
+            return Err(DbError::Config(format!(
+                "rule #{}: start_minute and end_minute cannot be identical unless 00:00-00:00 (24h)",
+                idx + 1
+            )));
+        }
+        if !r.cost_per_kwh.is_finite() || r.cost_per_kwh < 0.0 {
+            return Err(DbError::Config(format!(
+                "rule #{}: cost_per_kwh must be a finite non-negative number",
+                idx + 1
+            )));
+        }
+        if r.days_mask <= 0 || r.days_mask > 127 {
+            return Err(DbError::Config(format!(
+                "rule #{}: days_mask must enable at least one weekday bit (1..127)",
+                idx + 1
+            )));
+        }
+
+        for wd in 0..7usize {
+            if (r.days_mask & (1 << wd)) == 0 {
+                continue;
+            }
+            let segments: [(usize, usize, usize); 2] = if r.start_minute == 0 && end_norm == 0 {
+                [(wd, 0, 1440), (wd, 0, 0)]
+            } else if r.start_minute < end_norm {
+                [(wd, r.start_minute as usize, end_norm as usize), (wd, 0, 0)]
+            } else {
+                [
+                    (wd, r.start_minute as usize, 1440),
+                    ((wd + 1) % 7, 0, end_norm as usize),
+                ]
+            };
+            for (d, s, e) in segments {
+                for m in s..e {
+                    let slot = d * 1440 + m;
+                    if covered[slot] {
+                        return Err(DbError::Config(format!(
+                            "rule #{} overlaps with an earlier Time-of-Use rule at {:02}:{:02}",
+                            idx + 1,
+                            m / 60,
+                            m % 60
+                        )));
+                    }
+                    covered[slot] = true;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn replace_geofence_tariffs(
     pool: &PgPool,
     geofence_id: i32,
     rules: &[TariffRuleInput],
 ) -> Result<Vec<TariffRule>> {
-    for rule in rules {
-        if !rule.cost_per_kwh.is_finite() || rule.cost_per_kwh < 0.0 {
-            return Err(DbError::Config(
-                "cost_per_kwh must be a finite non-negative number".to_owned(),
-            ));
-        }
-        if (rule.days_mask & 127) == 0 {
-            return Err(DbError::Config(
-                "days_mask must enable at least one weekday bit (1..127)".to_owned(),
-            ));
-        }
-    }
+    validate_tou_rules(rules)?;
 
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM public.tm_geofence_tariffs WHERE geofence_id = $1")
@@ -396,7 +459,11 @@ pub async fn replace_geofence_tariffs(
 
     for rule in rules {
         let start_m = rule.start_minute.clamp(0, 1439);
-        let end_m = rule.end_minute.clamp(0, 1439);
+        let end_norm = if rule.end_minute == 1440 {
+            0
+        } else {
+            rule.end_minute.clamp(0, 1439)
+        };
         let mask = rule.days_mask & 127;
         let rate = Decimal::from_f64(rule.cost_per_kwh).unwrap_or(Decimal::ZERO);
         sqlx::query(
@@ -407,7 +474,7 @@ pub async fn replace_geofence_tariffs(
         .bind(geofence_id)
         .bind(rule.label.trim())
         .bind(start_m)
-        .bind(end_m)
+        .bind(end_norm)
         .bind(rate)
         .bind(mask)
         .execute(&mut *tx)
@@ -453,9 +520,15 @@ async fn apply_tou_cost_for_charge_with_rules(
     let cp_row = sqlx::query(
         "SELECT
             cp.geofence_id,
+            (cp.end_date IS NOT NULL) AS is_completed,
+            cp.duration_min,
             cp.charge_energy_used::float8 AS energy_used,
             cp.charge_energy_added::float8 AS energy_added,
             cs.free_supercharging,
+            EXISTS (
+                SELECT 1 FROM public.tm_manual_charge_costs m
+                WHERE m.charging_process_id = cp.id
+            ) AS is_manual_cost,
             g.cost_per_unit::float8 AS cost_per_unit,
             g.session_fee::float8 AS session_fee,
             g.billing_type
@@ -473,6 +546,11 @@ async fn apply_tou_cost_for_charge_with_rules(
     let Some(cp) = cp_row else {
         return Ok(None);
     };
+    let is_completed: bool = cp.try_get("is_completed")?;
+    let is_manual_cost: bool = cp.try_get("is_manual_cost")?;
+    if !is_completed || is_manual_cost {
+        return Ok(None);
+    }
     let Some(geofence_id) = cp.try_get::<Option<i32>, _>("geofence_id")? else {
         return Ok(None);
     };
@@ -507,7 +585,16 @@ async fn apply_tou_cost_for_charge_with_rules(
         .fetch_one(&mut *tx)
         .await?;
         if is_supercharger {
-            return Ok(None);
+            sqlx::query(
+                "UPDATE public.charging_processes
+                 SET cost = 0
+                 WHERE id = $1 AND cost IS DISTINCT FROM 0",
+            )
+            .bind(charging_process_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(Some(0.0));
         }
     }
 
@@ -599,11 +686,16 @@ async fn apply_tou_cost_for_charge_with_rules(
 
     let fallback = cp.try_get::<Option<f64>, _>("cost_per_unit")?;
     let session_fee = cp.try_get::<Option<f64>, _>("session_fee")?.unwrap_or(0.0);
+    let duration_min = cp.try_get::<Option<i32>, _>("duration_min")?.unwrap_or(0);
+    let has_activity = target_kwh > 0.0 || raw_sum > 0.0 || duration_min > 0;
+    let effective_fee = if has_activity { session_fee } else { 0.0 };
     let energy_cost = compute_tou_cost_spans(&spans, rules, fallback, &offset_changes);
-    let total_cost = ((energy_cost + session_fee) * 100.0).round() / 100.0;
+    let raw_total = energy_cost + effective_fee;
 
-    if let Some(dec) = Decimal::from_f64(total_cost).and_then(|d| d.round_dp(2).to_f64()) {
-        let dec_val = Decimal::from_f64(dec).unwrap_or(Decimal::ZERO).round_dp(2);
+    if let Some(dec_val) = Decimal::from_f64(raw_total).map(|d| d.round_dp(2)) {
+        let dec = dec_val
+            .to_f64()
+            .unwrap_or(((raw_total * 100.0).round()) / 100.0);
         sqlx::query(
             "UPDATE public.charging_processes
              SET cost = $1
@@ -645,7 +737,12 @@ pub async fn backfill_unpriced_geofence_costs_in_tz(pool: &PgPool, tz: &str) -> 
         "SELECT DISTINCT t.geofence_id
          FROM public.tm_geofence_tariffs t
          JOIN public.charging_processes cp ON cp.geofence_id = t.geofence_id
-         WHERE cp.end_date IS NOT NULL AND cp.cost IS NULL",
+         WHERE cp.end_date IS NOT NULL
+           AND cp.cost IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM public.tm_manual_charge_costs m
+               WHERE m.charging_process_id = cp.id
+           )",
     )
     .fetch_all(pool)
     .await?;
@@ -657,9 +754,16 @@ pub async fn backfill_unpriced_geofence_costs_in_tz(pool: &PgPool, tz: &str) -> 
             continue;
         }
         let ids: Vec<i32> = sqlx::query_scalar(
-            "SELECT id FROM public.charging_processes
-             WHERE geofence_id = $1 AND end_date IS NOT NULL AND cost IS NULL
-             ORDER BY id DESC",
+            "SELECT cp.id
+             FROM public.charging_processes cp
+             WHERE cp.geofence_id = $1
+               AND cp.end_date IS NOT NULL
+               AND cp.cost IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM public.tm_manual_charge_costs m
+                   WHERE m.charging_process_id = cp.id
+               )
+             ORDER BY cp.id DESC",
         )
         .bind(gid)
         .fetch_all(pool)
@@ -685,30 +789,55 @@ async fn recalculate_geofence_tou_costs_with_tz(
     let rules = list_geofence_tariffs(pool, geofence_id).await?;
     if rules.is_empty() {
         let res = sqlx::query(
-            "UPDATE public.charging_processes cp
-             SET cost = CASE
-                 WHEN cs.free_supercharging AND EXISTS (
-                     SELECT 1 FROM public.charges c
-                     WHERE c.charging_process_id = cp.id
-                       AND c.charger_power > 0
-                       AND (c.fast_charger_brand = 'Tesla' OR c.fast_charger_type LIKE 'Tesla%')
-                 ) THEN 0
-                 WHEN g.billing_type = 'per_kwh' THEN
-                     round((COALESCE(COALESCE(cp.charge_energy_used, cp.charge_energy_added) * g.cost_per_unit, 0)
-                            + COALESCE(g.session_fee, 0))::numeric, 2)
-                 WHEN g.billing_type = 'per_minute' THEN
-                     round((COALESCE(cp.duration_min::numeric * g.cost_per_unit, 0)
-                            + COALESCE(g.session_fee, 0))::numeric, 2)
-                 ELSE cp.cost
-             END
-             FROM public.geofences g,
-                  public.cars car
-                  JOIN public.car_settings cs ON cs.id = car.settings_id
-             WHERE cp.geofence_id = $1
-               AND g.id = $1
-               AND car.id = cp.car_id
-               AND cp.end_date IS NOT NULL
-               AND (g.cost_per_unit IS NOT NULL OR g.session_fee IS NOT NULL)",
+            "WITH computed AS (
+                 SELECT
+                     cp.id,
+                     CASE
+                         WHEN cs.free_supercharging AND EXISTS (
+                             SELECT 1 FROM public.charges c
+                             WHERE c.charging_process_id = cp.id
+                               AND c.charger_power > 0
+                               AND (c.fast_charger_brand = 'Tesla' OR c.fast_charger_type LIKE 'Tesla%')
+                         ) THEN 0::numeric
+                         WHEN g.cost_per_unit IS NULL AND g.session_fee IS NULL THEN NULL
+                         WHEN g.billing_type = 'per_kwh' THEN
+                             round((
+                                 COALESCE(COALESCE(NULLIF(cp.charge_energy_used, 0), cp.charge_energy_added) * g.cost_per_unit, 0)
+                                 + CASE
+                                       WHEN COALESCE(NULLIF(cp.charge_energy_used, 0), cp.charge_energy_added, 0) > 0
+                                         OR COALESCE(cp.duration_min, 0) > 0
+                                       THEN COALESCE(g.session_fee, 0)
+                                       ELSE 0
+                                   END
+                             )::numeric, 2)
+                         WHEN g.billing_type = 'per_minute' THEN
+                             round((
+                                 COALESCE(cp.duration_min::numeric * g.cost_per_unit, 0)
+                                 + CASE
+                                       WHEN COALESCE(cp.duration_min, 0) > 0
+                                         OR COALESCE(NULLIF(cp.charge_energy_used, 0), cp.charge_energy_added, 0) > 0
+                                       THEN COALESCE(g.session_fee, 0)
+                                       ELSE 0
+                                   END
+                             )::numeric, 2)
+                         ELSE cp.cost
+                     END AS new_cost
+                 FROM public.charging_processes cp
+                 JOIN public.geofences g ON g.id = $1
+                 JOIN public.cars car ON car.id = cp.car_id
+                 JOIN public.car_settings cs ON cs.id = car.settings_id
+                 WHERE cp.geofence_id = $1
+                   AND cp.end_date IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM public.tm_manual_charge_costs m
+                       WHERE m.charging_process_id = cp.id
+                   )
+             )
+             UPDATE public.charging_processes cp
+             SET cost = c.new_cost
+             FROM computed c
+             WHERE cp.id = c.id
+               AND cp.cost IS DISTINCT FROM c.new_cost",
         )
         .bind(geofence_id)
         .execute(pool)
@@ -717,9 +846,15 @@ async fn recalculate_geofence_tou_costs_with_tz(
     }
 
     let ids: Vec<i32> = sqlx::query_scalar(
-        "SELECT id FROM public.charging_processes
-         WHERE geofence_id = $1 AND end_date IS NOT NULL
-         ORDER BY id DESC",
+        "SELECT cp.id
+         FROM public.charging_processes cp
+         WHERE cp.geofence_id = $1
+           AND cp.end_date IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM public.tm_manual_charge_costs m
+               WHERE m.charging_process_id = cp.id
+           )
+         ORDER BY cp.id DESC",
     )
     .bind(geofence_id)
     .fetch_all(pool)
@@ -874,5 +1009,72 @@ mod tests {
         ];
         let c3 = compute_tou_cost_spans(&[(d0, d1, 2.0)], &dst_rules, Some(99.0), &changes);
         assert!((c3 - 6.0).abs() < 1e-6, "expected 6.0, got {c3}");
+    }
+
+    #[test]
+    fn validate_tou_rules_detects_overlaps_and_allows_24h_rule() {
+        let two_tier = vec![
+            TariffRuleInput {
+                label: "Valley".to_owned(),
+                start_minute: 22 * 60,
+                end_minute: 8 * 60,
+                cost_per_kwh: 0.31,
+                days_mask: 127,
+            },
+            TariffRuleInput {
+                label: "Peak".to_owned(),
+                start_minute: 8 * 60,
+                end_minute: 22 * 60,
+                cost_per_kwh: 0.62,
+                days_mask: 127,
+            },
+        ];
+        assert!(validate_tou_rules(&two_tier).is_ok());
+
+        let wk_we_24h = vec![
+            TariffRuleInput {
+                label: "Weekday 24h".to_owned(),
+                start_minute: 0,
+                end_minute: 0,
+                cost_per_kwh: 0.58,
+                days_mask: 31,
+            },
+            TariffRuleInput {
+                label: "Weekend 24h".to_owned(),
+                start_minute: 0,
+                end_minute: 0,
+                cost_per_kwh: 0.32,
+                days_mask: 96,
+            },
+        ];
+        assert!(validate_tou_rules(&wk_we_24h).is_ok());
+
+        // Monday overnight 22:00->08:00 spills into Tuesday 00:00..08:00, overlapping Tuesday 06:00->12:00
+        let cross_midnight_overlap = vec![
+            TariffRuleInput {
+                label: "Mon Night".to_owned(),
+                start_minute: 22 * 60,
+                end_minute: 8 * 60,
+                cost_per_kwh: 0.30,
+                days_mask: 1 << 0,
+            },
+            TariffRuleInput {
+                label: "Tue Morning".to_owned(),
+                start_minute: 6 * 60,
+                end_minute: 12 * 60,
+                cost_per_kwh: 0.60,
+                days_mask: 1 << 1,
+            },
+        ];
+        assert!(validate_tou_rules(&cross_midnight_overlap).is_err());
+
+        let zero_len_non_midnight = vec![TariffRuleInput {
+            label: "Invalid".to_owned(),
+            start_minute: 8 * 60,
+            end_minute: 8 * 60,
+            cost_per_kwh: 0.50,
+            days_mask: 127,
+        }];
+        assert!(validate_tou_rules(&zero_len_non_midnight).is_err());
     }
 }

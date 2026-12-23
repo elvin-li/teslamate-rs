@@ -635,8 +635,14 @@ export const api = {
   },
   chargeCurve: (chargeId: number, signal?: AbortSignal) =>
     req<ColumnarChargeTelemetry>(`/api/charges/${chargeId}/curve`, { signal }),
-  patchChargeCost: (chargeId: number, body: { cost?: number; cost_per_kwh?: number }) =>
-    req<{ cost: number }>(`/api/charges/${chargeId}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  patchChargeCost: (
+    chargeId: number,
+    body: { cost?: number; cost_per_kwh?: number; clear?: boolean }
+  ) =>
+    req<{ cost: number | null }>(`/api/charges/${chargeId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
   batteryHealth: (carId: number) => req<BatteryHealthReport>(`/api/battery-health?car_id=${carId}`),
   homeSummary: (carId: number, signal?: AbortSignal) =>
     req<{

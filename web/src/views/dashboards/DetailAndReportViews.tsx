@@ -541,11 +541,13 @@ export function ChargeDetailPanel({
   settings,
   lang = 'en',
   onClose,
+  onCostSaved,
 }: {
   chargeId: number;
   settings: GlobalSettings;
   lang?: Lang;
   onClose?: () => void;
+  onCostSaved?: () => void;
 }) {
   const [curve, setCurve] = useState<ColumnarChargeTelemetry | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -748,17 +750,18 @@ export function ChargeDetailPanel({
       ? curve.charge_energy_added
       : null;
   const activeDraft = costMode === 'total' ? totalDraft : rateDraft;
-  const trimmedDraft = activeDraft.trim();
-  const parsedDraft = trimmedDraft === '' ? NaN : Number(trimmedDraft);
+  const trimmedDraft = activeDraft.replace(/[。，]/g, '.').trim();
+  const isStrictDecimal = /^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmedDraft);
+  const parsedDraft = isStrictDecimal ? Number(trimmedDraft) : NaN;
   const draftValidationErr =
     trimmedDraft === ''
       ? lang === 'zh'
         ? '未填写（免费请明确输入 0）'
         : 'Empty — enter 0 explicitly for free'
-      : !Number.isFinite(parsedDraft) || parsedDraft < 0
+      : !isStrictDecimal || !Number.isFinite(parsedDraft) || parsedDraft < 0
       ? lang === 'zh'
-        ? '金额必须为非负数字'
-        : 'Value must be 0 or greater'
+        ? '金额必须为非负十进制数字（例如 0 或 12.50）'
+        : 'Value must be a non-negative decimal (e.g. 0 or 12.50)'
       : costMode === 'per_kwh' && billingEnergy == null
       ? lang === 'zh'
         ? '缺少有效电量，无法按度电单价计算'
@@ -787,7 +790,7 @@ export function ChargeDetailPanel({
         chargeId,
         costMode === 'total' ? { cost: num } : { cost_per_kwh: num }
       );
-      const savedCost = Number(res.cost);
+      const savedCost = res.cost == null ? NaN : Number(res.cost);
       if (!Number.isFinite(savedCost)) {
         throw new Error(lang === 'zh' ? '服务端返回的电费无效' : 'Invalid cost returned by server');
       }
@@ -802,6 +805,27 @@ export function ChargeDetailPanel({
           ? `已保存电费：${savedCost.toFixed(2)}`
           : `Saved cost: ${savedCost.toFixed(2)}`
       );
+      onCostSaved?.();
+    } catch (er: any) {
+      setMsgIsErr(true);
+      setMsg(er?.message || String(er));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function clearManualCost() {
+    setSaving(true);
+    setMsg(null);
+    setMsgIsErr(false);
+    try {
+      await api.patchChargeCost(chargeId, { clear: true });
+      setCurve((prev) => (prev ? { ...prev, cost: null } : prev));
+      setTotalDraft('');
+      setRateDraft('');
+      setMsgIsErr(false);
+      setMsg(t(lang, 'detail.cost_cleared'));
+      onCostSaved?.();
     } catch (er: any) {
       setMsgIsErr(true);
       setMsg(er?.message || String(er));
@@ -886,6 +910,18 @@ export function ChargeDetailPanel({
                   {t(lang, 'detail.save_cost')}
                 </button>
               </div>
+              {curve.cost != null && (
+                <div class="control">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    class="button is-small is-light"
+                    onClick={clearManualCost}
+                  >
+                    {t(lang, 'detail.clear_cost')}
+                  </button>
+                </div>
+              )}
             </div>
             <p class="is-size-7 has-text-grey mt-1">
               {previewTotal != null

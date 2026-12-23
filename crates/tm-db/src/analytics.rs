@@ -754,6 +754,18 @@ pub async fn update_charge_cost(
     cost: Option<Decimal>,
     cost_per_kwh: Option<Decimal>,
 ) -> Result<Decimal> {
+    update_charge_cost_opt(pool, charge_id, cost, cost_per_kwh, false)
+        .await?
+        .ok_or_else(|| DbError::Config("cost was cleared".to_owned()))
+}
+
+pub async fn update_charge_cost_opt(
+    pool: &PgPool,
+    charge_id: i32,
+    cost: Option<Decimal>,
+    cost_per_kwh: Option<Decimal>,
+    clear: bool,
+) -> Result<Option<Decimal>> {
     let existing: Option<(Option<Decimal>, Option<Decimal>)> = sqlx::query_as(
         "SELECT charge_energy_used, charge_energy_added FROM public.charging_processes WHERE id = $1",
     )
@@ -764,6 +776,20 @@ pub async fn update_charge_cost(
     let Some((used, added)) = existing else {
         return Err(DbError::ChargingProcessNotFound(charge_id));
     };
+
+    if clear {
+        let mut tx = pool.begin().await?;
+        sqlx::query("UPDATE public.charging_processes SET cost = NULL WHERE id = $1")
+            .bind(charge_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM public.tm_manual_charge_costs WHERE charging_process_id = $1")
+            .bind(charge_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(None);
+    }
 
     let new_cost = match (cost, cost_per_kwh) {
         (Some(c), _) => {
@@ -793,13 +819,23 @@ pub async fn update_charge_cost(
         }
     };
 
+    let mut tx = pool.begin().await?;
     sqlx::query("UPDATE public.charging_processes SET cost = $2 WHERE id = $1")
         .bind(charge_id)
         .bind(new_cost)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "INSERT INTO public.tm_manual_charge_costs (charging_process_id, updated_at)
+         VALUES ($1, NOW() AT TIME ZONE 'UTC')
+         ON CONFLICT (charging_process_id) DO UPDATE SET updated_at = EXCLUDED.updated_at",
+    )
+    .bind(charge_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
 
-    Ok(new_cost)
+    Ok(Some(new_cost))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

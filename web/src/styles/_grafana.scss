@@ -259,7 +259,8 @@ html:not([data-theme="light"]) .gf-panel-warn-badge {
   align-content: center;
   justify-content: center;
   gap: 0.42rem 0.68rem;
-  flex: 1 0 auto;
+  flex: 1 1 auto;
+  min-height: 0;
   min-width: 0;
   container-type: inline-size;
 

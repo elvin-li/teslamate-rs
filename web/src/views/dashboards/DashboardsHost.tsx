@@ -220,6 +220,9 @@ export function DashboardsHost({
           settings={settings}
           lang={lang}
           onClose={() => setChargeDetail(null)}
+          onCostSaved={() =>
+            setTimeRange((prev) => ({ ...prev, nonce: (prev.nonce || 0) + 1 }))
+          }
         />
       ) : uid === 'monthly-report' ? (
         <MonthlyReportDashboardView

@@ -30,7 +30,7 @@ use tm_db::analytics::{
     get_charge_telemetry, get_day_timeline, get_drive_gpx_meta, get_drive_speed_bands,
     get_drive_telemetry, get_efficiency_by_temp_range, get_footprint, get_frequent_places_ext,
     get_home_summary_ext, get_monthly_report_ext, list_charges, list_drives, list_drives_picker,
-    list_incomplete_records, summarize_charge_rows, update_charge_cost,
+    list_incomplete_records, summarize_charge_rows, update_charge_cost_opt,
 };
 use tm_db::extensions::{
     FeaturePrefs, FeaturePrefsPatch, JourneyPatch, PlaceOverrideInput,
@@ -754,6 +754,7 @@ async fn patch_car_settings(
     if patch.enabled.is_some() {
         state.reconcile_vehicles(false).await;
     }
+    state.grafana.cache.clear().await;
     Ok(Json(updated))
 }
 
@@ -1432,6 +1433,8 @@ async fn charge_curve(
 struct PatchCostBody {
     cost: Option<Decimal>,
     cost_per_kwh: Option<Decimal>,
+    #[serde(default)]
+    clear: bool,
 }
 
 async fn patch_charge_cost(
@@ -1439,7 +1442,7 @@ async fn patch_charge_cost(
     Path(id): Path<i32>,
     Json(body): Json<PatchCostBody>,
 ) -> ApiRes<serde_json::Value> {
-    let cost = update_charge_cost(&state.pool, id, body.cost, body.cost_per_kwh)
+    let cost = update_charge_cost_opt(&state.pool, id, body.cost, body.cost_per_kwh, body.clear)
         .await
         .map_err(|e| match e {
             tm_db::DbError::Config(msg) => (StatusCode::BAD_REQUEST, msg),
@@ -1775,6 +1778,7 @@ async fn journeys_create(
             tm_db::DbError::Config(m) => (StatusCode::BAD_REQUEST, m),
             other => db_err(other),
         })?;
+    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "id": id })))
 }
 
@@ -1793,6 +1797,7 @@ async fn journeys_update(
     if !ok {
         return Err((StatusCode::NOT_FOUND, "Journey not found".to_owned()));
     }
+    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -1801,6 +1806,7 @@ async fn journeys_delete(
     Path(id): Path<i32>,
 ) -> ApiRes<serde_json::Value> {
     let ok = delete_journey(&state.pool, id).await.map_err(db_err)?;
+    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "ok": ok })))
 }
 
@@ -1825,6 +1831,7 @@ async fn places_override_put(
             tm_db::DbError::Config(m) => (StatusCode::BAD_REQUEST, m),
             other => db_err(other),
         })?;
+    state.grafana.cache.clear().await;
     Ok(Json(row))
 }
 
@@ -1835,6 +1842,7 @@ async fn places_override_delete(
     let ok = delete_place_override(&state.pool, &loc_key)
         .await
         .map_err(db_err)?;
+    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "ok": ok })))
 }
 
@@ -2169,6 +2177,7 @@ async fn import_run(
         let res = execute_csv_import(&st, &dir, tz_offset_secs).await;
         match res {
             Ok(msg) => {
+                st.grafana.cache.clear().await;
                 *st.import_message.write().await = Some(msg);
             }
             Err(e) => {
@@ -2698,7 +2707,12 @@ async fn post_geofence(
     State(state): State<Arc<AppState>>,
     Json(input): Json<GeofenceInput>,
 ) -> ApiRes<tm_db::types::GeofenceRow> {
-    let row = create_geofence(&state.pool, &input).await.map_err(db_err)?;
+    let row = create_geofence(&state.pool, &input)
+        .await
+        .map_err(|e| match e {
+            tm_db::DbError::Config(msg) => (StatusCode::BAD_REQUEST, msg),
+            other => db_err(other),
+        })?;
     state.reload_geofences().await;
     state.grafana.cache.clear().await;
     Ok(Json(row))
@@ -2711,7 +2725,10 @@ async fn put_geofence(
 ) -> ApiRes<tm_db::types::GeofenceRow> {
     let row = update_geofence(&state.pool, id, &input)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| match e {
+            tm_db::DbError::Config(msg) => (StatusCode::BAD_REQUEST, msg),
+            other => db_err(other),
+        })?;
     state.reload_geofences().await;
     state.grafana.cache.clear().await;
     Ok(Json(row))
@@ -2749,35 +2766,16 @@ async fn geofence_tariffs_put(
     Path(id): Path<i32>,
     Json(body): Json<GeofenceTariffsPutBody>,
 ) -> ApiRes<serde_json::Value> {
-    for (idx, r) in body.rules.iter().enumerate() {
-        if !(0..1440).contains(&r.start_minute) || !(0..1440).contains(&r.end_minute) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("rule #{idx}: start_minute and end_minute must be in 0..1439"),
-            ));
-        }
-        if r.start_minute == r.end_minute {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("rule #{idx}: start_minute and end_minute must differ"),
-            ));
-        }
-        if !r.cost_per_kwh.is_finite() || r.cost_per_kwh < 0.0 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("rule #{idx}: cost_per_kwh must be >= 0"),
-            ));
-        }
-        if r.days_mask <= 0 || r.days_mask > 127 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("rule #{idx}: days_mask must be in 1..127"),
-            ));
-        }
-    }
+    tm_db::tariffs::validate_tou_rules(&body.rules).map_err(|e| match e {
+        tm_db::DbError::Config(msg) => (StatusCode::BAD_REQUEST, msg),
+        other => db_err(other),
+    })?;
     let saved = tm_db::tariffs::replace_geofence_tariffs(&state.pool, id, &body.rules)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| match e {
+            tm_db::DbError::Config(msg) => (StatusCode::BAD_REQUEST, msg),
+            other => db_err(other),
+        })?;
     let recalculated = if body.recalculate {
         tm_db::tariffs::recalculate_geofence_tou_costs_in_tz(&state.pool, id, &state.config.tz)
             .await
