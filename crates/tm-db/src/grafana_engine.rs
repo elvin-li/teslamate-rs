@@ -887,6 +887,16 @@ fn sanitize_var_value(key: &str, raw: &str, is_trusted_raw: bool) -> String {
                 .join(",");
             if joined.is_empty() { "''".to_owned() } else { joined }
         }
+        "aux" => {
+            // `battery-health.json` computes hidden JSON object `$aux` interpolated inside `'$aux'::json`.
+            // Validate as a JSON object, re-serialize compactly, and escape single quotes for SQL literals.
+            serde_json::from_str::<serde_json::Value>(t)
+                .ok()
+                .filter(|v| v.is_object())
+                .and_then(|v| serde_json::to_string(&v).ok())
+                .map(|j| j.replace('\'', "''"))
+                .unwrap_or_else(|| "{}".to_owned())
+        }
         _ => crate::grafana_security::sanitize_custom_var_fallback(t),
     }
 }
@@ -3809,5 +3819,29 @@ mod tests {
         assert!(rc_str <= 500);
         assert_eq!(cols_str[0].first().and_then(|v| v.as_str()), Some("r0"));
         assert_eq!(cols_str[0].last().and_then(|v| v.as_str()), Some("r3999"));
+    }
+
+    #[test]
+    fn aux_var_preserves_valid_json_object_and_rejects_invalid_values() {
+        let mut vars = HashMap::new();
+        vars.insert(
+            "aux".to_owned(),
+            r#"{"MaxRangeNew":558.2,"RatedEfficiency":14.0,"Note":"a'b"}"#.to_owned(),
+        );
+        vars.insert("length_unit".to_owned(), "km".to_owned());
+        let compiled = compile_grafana_sql(
+            "SELECT ('$aux'::json ->> 'RatedEfficiency')::float AS efficiency_$length_unit",
+            1_700_000_000_000,
+            1_800_000_000_000,
+            0,
+            &vars,
+            &HashSet::new(),
+        );
+        assert!(compiled.contains(r#"'{"MaxRangeNew":558.2,"Note":"a''b","RatedEfficiency":14.0}'::json"#), "unexpected compiled SQL: {compiled}");
+
+        // Invalid JSON, arrays, primitives, and empty strings safely fall back to `{}`
+        for bad in ["", "not-json", "[1,2,3]", "123", "' OR 1=1 --"] {
+            assert_eq!(sanitize_var_value("aux", bad, false), "{}", "bad input: {bad}");
+        }
     }
 }
