@@ -423,11 +423,7 @@ async fn optional_basic_auth(
 
 async fn compress_api_json(req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    let accepts_gzip = req
-        .headers()
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|enc| enc.split(',').any(|p| p.trim().starts_with("gzip")));
+    let accepts_gzip = crate::assets::header_accepts_encoding(req.headers(), "gzip");
     let eligible = accepts_gzip
         && path.starts_with("/api/")
         && !path.ends_with("/download")
@@ -473,7 +469,16 @@ async fn compress_api_json(req: Request, next: Next) -> Response {
         *res.body_mut() = Body::from(raw);
         return res;
     }
-    if let Ok(gz) = crate::grafana_store::gzip_bytes_fast(&raw)
+    let gz_opt = if raw.len() >= 32 * 1024 {
+        let raw_clone = raw.clone();
+        tokio::task::spawn_blocking(move || crate::grafana_store::gzip_bytes_fast(&raw_clone))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        crate::grafana_store::gzip_bytes_fast(&raw).ok()
+    };
+    if let Some(gz) = gz_opt
         && gz.len() < raw.len()
     {
         let headers = res.headers_mut();
@@ -492,7 +497,11 @@ async fn compress_api_json(req: Request, next: Next) -> Response {
 type ApiRes<T> = Result<Json<T>, (StatusCode, String)>;
 
 fn db_err(e: impl std::fmt::Display) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    tracing::error!(error = %e, "database operation failed");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal database error".to_owned(),
+    )
 }
 
 #[derive(Serialize)]
@@ -1401,9 +1410,12 @@ async fn charges_list(
     Query(q): Query<ChargesQuery>,
 ) -> ApiRes<serde_json::Value> {
     let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
-    let items = list_charges(&state.pool, q.car_id, from, to)
-        .await
-        .map_err(db_err)?;
+    let items = filter_charge_rows(
+        list_charges(&state.pool, q.car_id, from, to)
+            .await
+            .map_err(db_err)?,
+        &q,
+    );
     let summary = summarize_charge_rows(&items);
     Ok(Json(serde_json::json!({ "items": items, "summary": summary })))
 }
@@ -1484,6 +1496,7 @@ struct ReportQuery {
 }
 
 fn resolve_month_bounds(month: Option<&str>, tz_offset_mins: i32) -> (String, NaiveDateTime, NaiveDateTime) {
+    let tz_offset_mins = tz_offset_mins.clamp(-840, 840);
     let local_today = (Utc::now().naive_utc() + chrono::Duration::minutes(i64::from(tz_offset_mins))).date();
     let (year, m) = month
         .and_then(|s| {
@@ -1515,7 +1528,7 @@ async fn monthly_report(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ReportQuery>,
 ) -> ApiRes<tm_db::analytics::MonthlyReport> {
-    let tz_offset = q.tz_offset.unwrap_or(0);
+    let tz_offset = q.tz_offset.unwrap_or(0).clamp(-840, 840);
     let prefs = state.feature_prefs.read().await.clone();
     let (month, _, _) = resolve_month_bounds(q.month.as_deref(), tz_offset);
     let res = get_monthly_report_ext(
@@ -1535,7 +1548,7 @@ async fn monthly_footprint(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ReportQuery>,
 ) -> ApiRes<tm_db::analytics::FootprintResponse> {
-    let tz_offset = q.tz_offset.unwrap_or(0);
+    let tz_offset = q.tz_offset.unwrap_or(0).clamp(-840, 840);
     let (_, from_utc, to_utc) = resolve_month_bounds(q.month.as_deref(), tz_offset);
     let res = get_footprint(&state.analytics_pool, q.car_id, from_utc, to_utc)
         .await
@@ -1633,7 +1646,7 @@ async fn day_timeline(
     if !state.feature_prefs.read().await.home_day_timeline_enabled {
         return Err((StatusCode::NOT_FOUND, "Day timeline is disabled".to_owned()));
     }
-    let tz = q.tz_offset.unwrap_or(0);
+    let tz = q.tz_offset.unwrap_or(0).clamp(-840, 840);
     let local_today = (Utc::now().naive_utc() + chrono::Duration::minutes(i64::from(tz))).date();
     let date = q
         .date
@@ -1687,7 +1700,7 @@ async fn year_review(
         &state.analytics_pool,
         q.car_id,
         q.year,
-        q.tz_offset.unwrap_or(0),
+        q.tz_offset.unwrap_or(0).clamp(-840, 840),
         prefs.repark_params(),
         prefs.places_custom_enabled,
     )
@@ -3120,7 +3133,25 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "ws client lagged; resyncing full vehicle summaries");
+                        let snapshots: Vec<String> = {
+                            let map = state.summaries.read().await;
+                            map.values()
+                                .filter_map(|s| serde_json::to_string(s).ok())
+                                .collect()
+                        };
+                        let mut send_failed = false;
+                        for msg in snapshots {
+                            if socket.send(Message::Text(msg.into())).await.is_err() {
+                                send_failed = true;
+                                break;
+                            }
+                        }
+                        if send_failed {
+                            break;
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -3190,8 +3221,32 @@ async fn grafana_dashboard_get(
         .get_normalized(&state.analytics_pool, &uid)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    let etag = format!("\"gf-dash-{uid}-v{}\"", state.grafana.catalog_version());
-    Ok(json_with_etag(&headers, etag, &norm))
+    let bytes = serde_json::to_vec(&norm).map_err(db_err)?;
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&bytes);
+    let mut short_hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(short_hex, "{b:02x}");
+    }
+    let etag = format!("\"gf-dash-{uid}-v{}-{short_hex}\"", state.grafana.catalog_version());
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+        && inm.split(',').any(|p| p.trim().trim_start_matches("W/") == etag)
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::CACHE_CONTROL, "private, max-age=60, must-revalidate")
+            .header(header::ETAG, etag)
+            .body(Body::empty())
+            .map_err(db_err);
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "private, max-age=60, must-revalidate")
+        .header(header::ETAG, etag)
+        .body(Body::from(bytes))
+        .map_err(db_err)
 }
 
 async fn grafana_dashboard_query(
@@ -3200,10 +3255,7 @@ async fn grafana_dashboard_query(
     Path(uid): Path<String>,
     Json(req): Json<GrafanaQueryRequest>,
 ) -> Result<Response, (StatusCode, String)> {
-    let accepts_gzip = headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|enc| enc.split(',').any(|p| p.trim().starts_with("gzip")));
+    let accepts_gzip = crate::assets::header_accepts_encoding(&headers, "gzip");
     let (body, is_gzip) = state
         .grafana
         .query_encoded(&state.analytics_pool, &uid, &req, accepts_gzip)

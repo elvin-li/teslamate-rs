@@ -44,10 +44,34 @@ const FORBIDDEN_IDENTIFIERS: &[&str] = &[
     "pg_cancel_backend",
     "pg_reload_conf",
     "pg_rotate_logfile",
+    "tm_cloud_backup",
     "set_config",
+    "pg_current_logfile",
+    "pg_export_snapshot",
+    "pg_import_system_collations",
+    "pg_advisory_lock",
+    "pg_advisory_lock_shared",
+    "pg_try_advisory_lock",
+    "pg_try_advisory_lock_shared",
+    "pg_advisory_xact_lock",
+    "pg_advisory_xact_lock_shared",
+    "pg_try_advisory_xact_lock",
+    "pg_try_advisory_xact_lock_shared",
     "query_to_xml",
+    "query_to_xmlschema",
+    "query_to_xml_and_xmlschema",
     "table_to_xml",
+    "table_to_xmlschema",
+    "table_to_xml_and_xmlschema",
+    "schema_to_xml",
+    "schema_to_xmlschema",
+    "schema_to_xml_and_xmlschema",
     "database_to_xml",
+    "database_to_xmlschema",
+    "database_to_xml_and_xmlschema",
+    "cursor_to_xml",
+    "cursor_to_xmlschema",
+    "cursor_to_xml_and_xmlschema",
 ];
 
 const FORBIDDEN_DML_KEYWORDS: &[&str] = &[
@@ -73,6 +97,7 @@ const FORBIDDEN_DML_KEYWORDS: &[&str] = &[
     "listen",
     "notify",
     "unlisten",
+    "uescape",
 ];
 
 fn is_ident_start(b: u8) -> bool {
@@ -210,6 +235,16 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), String> {
                 return Err("unclosed block comment in SQL".to_owned());
             }
             continue;
+        }
+
+        // 2b. Reject PostgreSQL Unicode-escaped literals/identifiers (`U&'...'` / `U&"..."`)
+        // to prevent obfuscated access to `private.tokens` or superuser functions.
+        if (b == b'U' || b == b'u')
+            && bytes.get(i + 1) == Some(&b'&')
+            && matches!(bytes.get(i + 2), Some(b'\'' | b'"'))
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+        {
+            return Err("Unicode-escaped SQL identifiers or literals (U&) are not permitted".to_owned());
         }
 
         // 3. Single-quoted string literal `'...'` (handles `''` and `E'\''`)
@@ -483,6 +518,77 @@ mod tests {
         assert!(validate_read_only_sql("SELECT $$ ; $$ AS ok").is_ok());
         assert!(validate_read_only_sql("SELECT $$unclosed").is_err());
         assert!(validate_read_only_sql("SELECT 1; /* comment */ DROP TABLE cars").is_err());
+
+        // Block PostgreSQL Unicode escape bypasses & XML execution variants
+        assert!(validate_read_only_sql(r#"SELECT * FROM U&"\0070rivate".U&"\0074okens""#).is_err());
+        assert!(validate_read_only_sql(r#"SELECT u&"\0070g_read_file"('/etc/passwd')"#).is_err());
+        assert!(validate_read_only_sql(r#"SELECT U&'\0041' UESCAPE '\'"#).is_err());
+        assert!(validate_read_only_sql("SELECT query_to_xmlschema('SELECT 1', true, true, '')").is_err());
+        assert!(validate_read_only_sql("SELECT query_to_xml_and_xmlschema('SELECT 1', true, true, '')").is_err());
+        assert!(validate_read_only_sql("SELECT pg_advisory_lock(1)").is_err());
+    }
+
+    #[test]
+    fn all_builtin_dashboards_pass_read_only_sql_validator() {
+        fn walk_json_sql(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::String(sql)) = map.get("rawSql")
+                        && !sql.trim().is_empty()
+                    {
+                        out.push(sql.clone());
+                    }
+                    if map.get("type").and_then(|t| t.as_str()) == Some("query") {
+                        for k in ["query", "definition"] {
+                            if let Some(serde_json::Value::String(sql)) = map.get(k)
+                                && !sql.trim().is_empty()
+                            {
+                                out.push(sql.clone());
+                            }
+                        }
+                    }
+                    for child in map.values() {
+                        walk_json_sql(child, out);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for child in arr {
+                        walk_json_sql(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn collect_dashboards(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_dashboards(&p, files);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    files.push(p);
+                }
+            }
+        }
+
+        let dash_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dashboards_builtin");
+        let mut files = Vec::new();
+        collect_dashboards(&dash_root, &mut files);
+        assert!(files.len() >= 25, "expected >= 25 built-in dashboards");
+        for f in files {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+            let mut sqls = Vec::new();
+            walk_json_sql(&parsed, &mut sqls);
+            for raw_sql in sqls {
+                if raw_sql.trim().starts_with("${pg_stat_statements_") {
+                    continue;
+                }
+                if let Err(e) = validate_read_only_sql(&raw_sql) {
+                    panic!("built-in dashboard {} failed SQL validation: {e}\nSQL: {raw_sql}", f.display());
+                }
+            }
+        }
     }
 
     #[test]

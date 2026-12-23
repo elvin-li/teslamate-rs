@@ -465,7 +465,7 @@ async fn call_tool(
         }
         "get_monthly_report" => {
             let car_id = require_car_id()?;
-            let tz = args.get("tz_offset").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let tz = (args.get("tz_offset").and_then(Value::as_i64).unwrap_or(0).clamp(-840, 840)) as i32;
             let now_local = (Utc::now().naive_utc() + chrono::Duration::minutes(i64::from(tz))).date();
             let month = args
                 .get("month")
@@ -487,7 +487,7 @@ async fn call_tool(
         "get_year_in_review" => {
             let car_id = require_car_id()?;
             let year = args.get("year").and_then(Value::as_i64).map(|y| y as i32);
-            let tz = args.get("tz_offset").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let tz = (args.get("tz_offset").and_then(Value::as_i64).unwrap_or(0).clamp(-840, 840)) as i32;
             let rep = get_year_review(
                 &state.pool,
                 car_id,

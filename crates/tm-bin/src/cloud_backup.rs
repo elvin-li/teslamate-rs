@@ -1929,8 +1929,15 @@ impl RemoteStorage {
             let rel = chunk_rel_path_for_ref(&self.cfg.prefix, cref)?;
             let gid = gmap.get(&format!("{cref}.bin")).map(String::as_str);
             let blob = self.get_object(&rel, gid).await?;
-            let raw = decode_chunk_strict(&blob, snap.encrypted, encryption_key)?;
-            let got = sha256_hex(&raw);
+            let is_enc = snap.encrypted;
+            let key_owned = encryption_key.map(str::to_owned);
+            let (raw, got) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
+                let raw = decode_chunk_strict(&blob, is_enc, key_owned.as_deref())?;
+                let got = sha256_hex(&raw);
+                Ok((raw, got))
+            })
+            .await
+            .map_err(|e| format!("chunk verify worker failed: {e}"))??;
             if got != *hash {
                 return Err(format!("chunk {hash} hash mismatch (got {got})"));
             }
@@ -2029,7 +2036,13 @@ async fn upload_snapshot_from_rx(
         if existing.contains(&cref) {
             reused_chunks += 1;
         } else {
-            let encoded = encode_chunk(&raw_chunk, enc_key_opt)?;
+            let key_owned = enc_key_opt.map(str::to_owned);
+            let chunk_for_enc = raw_chunk;
+            let encoded = tokio::task::spawn_blocking(move || {
+                encode_chunk(&chunk_for_enc, key_owned.as_deref())
+            })
+            .await
+            .map_err(|e| format!("chunk encode worker failed: {e}"))??;
             let rel = chunk_rel_path_for_ref(&storage.cfg.prefix, &cref)?;
             storage.put_object(&rel, &encoded).await?;
             uploaded_bytes += encoded.len() as u64;

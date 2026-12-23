@@ -1049,3 +1049,143 @@ fn charging_offline_times_out_after_30_minutes_instead_of_infinite_10s_polling()
     assert_eq!(s2.phase, VehiclePhase::Offline);
     assert!(eff2.contains(&Effect::CompleteCharging { charging_id: 88 }));
 }
+
+
+#[test]
+fn stream_blind_and_silence_prevent_missing_drives_in_suspended_phase_upstream_6106() {
+    use tm_core::StreamBlindReason;
+
+    let settings = CarSettings {
+        suspend_min: 21,
+        use_streaming_api: true,
+        ..Default::default()
+    };
+
+    let mut state = VehicleState::new(0);
+    state.phase = VehiclePhase::Suspended;
+    state.stream_active = true;
+    state.stream_connected = true;
+    state.stream_heard_at_ms = Some(0);
+    assert!(state.is_stream_reliable());
+
+    // 1. Before suspend_min silence (at 10 min): FetchTick notices no silence yet; online summary trusts stream
+    let (s1, eff1) = transition(state, InputEvent::FetchTick, 10 * 60_000, &settings);
+    assert!(s1.is_stream_reliable());
+    assert!(eff1.contains(&Effect::PollVehicleSummary));
+    let (s2, eff2) = transition(
+        s1,
+        InputEvent::VehicleSummary {
+            api_state: "online".to_owned(),
+            display_name: None,
+        },
+        10 * 60_000,
+        &settings,
+    );
+    assert!(!eff2.contains(&Effect::FetchVehicleData));
+
+    // 2. After suspend_min (21 min) without valid frame: FetchTick marks stream Silent -> online summary fetches vehicle_data!
+    let (s3, _) = transition(s2, InputEvent::FetchTick, 21 * 60_000, &settings);
+    assert_eq!(s3.stream_blind, Some(StreamBlindReason::Silent));
+    assert!(!s3.is_stream_reliable());
+    let (s4, eff4) = transition(
+        s3,
+        InputEvent::VehicleSummary {
+            api_state: "online".to_owned(),
+            display_name: None,
+        },
+        21 * 60_000,
+        &settings,
+    );
+    assert!(eff4.contains(&Effect::FetchVehicleData));
+
+    // 3. Reconnecting WS alone does NOT clear Silent/TooManyDisconnects/Garbled/TokensExpired; only a valid StreamFrame does!
+    let (s5, _) = transition(s4, InputEvent::StreamConnected, 21 * 60_000 + 1_000, &settings);
+    assert_eq!(s5.stream_blind, Some(StreamBlindReason::Silent));
+    let (s6, _) = transition(
+        s5,
+        InputEvent::StreamBlind(StreamBlindReason::Connection),
+        21 * 60_000 + 2_000,
+        &settings,
+    );
+    assert_eq!(
+        s6.stream_blind,
+        Some(StreamBlindReason::Silent),
+        "connection failure must not overwrite stronger silence/proof"
+    );
+
+    let (s7, _) = transition(
+        s6,
+        InputEvent::StreamFrame(StreamSnapshot {
+            timestamp_ms: 21 * 60_000 + 3_000,
+            power_kw: Some(0),
+            ..Default::default()
+        }),
+        21 * 60_000 + 3_000,
+        &settings,
+    );
+    assert_eq!(s7.stream_blind, None);
+    assert!(s7.is_stream_reliable());
+}
+
+#[test]
+fn in_service_stops_stream_so_online_return_reconnects_upstream_5742() {
+    let settings = CarSettings::default();
+    let mut state = VehicleState::new(1_000);
+    state.phase = VehiclePhase::Driving;
+    state.active_drive_id = Some(42);
+    state.stream_active = true;
+    state.stream_connected = true;
+    state.stream_heard_at_ms = Some(1_000);
+
+    let (s1, eff1) = transition(
+        state,
+        InputEvent::ApiError {
+            retry_after_sec: None,
+            in_service: true,
+            unauthorized: false,
+        },
+        5_000,
+        &settings,
+    );
+    assert_eq!(s1.phase, VehiclePhase::Start);
+    assert!(!s1.stream_active);
+    assert!(!s1.stream_connected);
+    assert!(s1.stream_heard_at_ms.is_none());
+    assert!(eff1.contains(&Effect::CloseDrive { drive_id: 42 }));
+    assert!(eff1.contains(&Effect::DisconnectStream));
+
+    // When vehicle returns online, Start transitions to probing with a fresh ConnectStream
+    let (s2, eff2) = transition(
+        s1,
+        InputEvent::VehicleSummary {
+            api_state: "online".to_owned(),
+            display_name: None,
+        },
+        65_000,
+        &settings,
+    );
+    assert!(s2.stream_active);
+    assert!(eff2.contains(&Effect::ConnectStream));
+}
+
+#[test]
+fn parked_poll_with_missing_timestamp_closes_drive_instead_of_looping() {
+    let settings = CarSettings::default();
+    let mut state = VehicleState::new(1_000);
+    state.phase = VehiclePhase::Driving;
+    state.active_drive_id = Some(77);
+    state.newest_drive_pos_ts_ms = Some(10_000);
+
+    let parked = VehicleDataSnapshot {
+        timestamp_ms: None,
+        drive: DriveSnapshot {
+            shift_state: Some("P".to_owned()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let (s1, eff1) = transition(state, InputEvent::VehicleData(Box::new(parked)), 12_000, &settings);
+    assert_eq!(s1.phase, VehiclePhase::Online);
+    assert!(eff1.contains(&Effect::CloseDrive { drive_id: 77 }));
+}

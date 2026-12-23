@@ -109,7 +109,7 @@ def read_workspace_license() -> dict[str, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate CycloneDX 1.5 JSON SBOM")
-    parser.add_argument("--version", default="0.9.1", help="Application version string")
+    parser.add_argument("--version", default="0.9.3", help="Application version string")
     parser.add_argument("--output", required=True, help="Output JSON file path")
     args = parser.parse_args()
 

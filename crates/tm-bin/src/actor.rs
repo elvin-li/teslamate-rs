@@ -13,12 +13,12 @@ use tracing::{debug, error, info, warn};
 
 use tm_core::units::miles_to_km;
 use tm_core::{
-    CarSettings, ChargeSnapshot, DriveSnapshot, Effect, InputEvent, StreamSnapshot,
+    CarSettings, ChargeSnapshot, DriveSnapshot, Effect, InputEvent, StreamBlindReason, StreamSnapshot,
     VehicleDataSnapshot, VehiclePhase, VehicleState, VehicleSummary, transition,
 };
 use tm_crypto_api::oauth::stream_url_for_token;
 use tm_crypto_api::owner_api::{ApiVehicle, DriveState as ApiDriveState};
-use tm_crypto_api::streaming::{StreamSessionEnd, run_stream_session};
+use tm_crypto_api::streaming::{StreamBlindKind, StreamSessionEnd, run_stream_session};
 use tm_crypto_api::{ApiError, OwnerApiClient, StreamEvent, TelemetrySource, Vault};
 use tm_db::accounts::{
     get_account, list_accounts, list_car_account_bindings, update_account_sync_status,
@@ -779,6 +779,15 @@ async fn run_vehicle_actor(
                     StreamEvent::Connected => {
                         pending_events.push(InputEvent::StreamConnected);
                     }
+                    StreamEvent::Blind(kind) => {
+                        let reason = match kind {
+                            StreamBlindKind::Connection => StreamBlindReason::Connection,
+                            StreamBlindKind::Garbled => StreamBlindReason::Garbled,
+                            StreamBlindKind::TooManyDisconnects => StreamBlindReason::TooManyDisconnects,
+                            StreamBlindKind::TokensExpired => StreamBlindReason::TokensExpired,
+                        };
+                        pending_events.push(InputEvent::StreamBlind(reason));
+                    }
                     StreamEvent::Frame(f) => {
                         let max_valid_ts = Utc::now().timestamp_millis() + 5 * 60_000;
                         if f.timestamp_ms > max_valid_ts {
@@ -872,6 +881,10 @@ async fn run_vehicle_actor(
                                 stream_tx.clone(),
                                 stop_rx,
                             ));
+                            machine_state.stream_active = true;
+                            if machine_state.stream_heard_at_ms.is_none() {
+                                machine_state.stream_heard_at_ms = Some(now_ms());
+                            }
                             stream_task = Some((stop_tx, jh));
                         }
                     }
@@ -903,8 +916,27 @@ async fn run_vehicle_actor(
             idx += 1;
 
             let prev_phase = machine_state.phase;
+            let prev_blind = machine_state.stream_blind;
+            let was_stream_connected = matches!(&ev, InputEvent::StreamConnected);
+            let was_stream_frame = matches!(&ev, InputEvent::StreamFrame(_));
             let (next_state, effects) = transition(machine_state, ev, now_ms(), &settings);
             machine_state = next_state;
+            match (prev_blind, machine_state.stream_blind) {
+                (None, Some(reason)) => {
+                    info!(
+                        car_id = car.id,
+                        reason = reason.as_str(),
+                        "Stream is blind, not relying on it"
+                    );
+                }
+                (Some(_), None) if was_stream_frame => {
+                    info!(car_id = car.id, "Stream delivers data again");
+                }
+                (Some(StreamBlindReason::Connection), None) if was_stream_connected => {
+                    info!(car_id = car.id, "Stream connected again");
+                }
+                _ => {}
+            }
             summary.healthy = machine_state.healthy;
             if machine_state.phase != VehiclePhase::Start {
                 let phase_changed = prev_phase != machine_state.phase;
@@ -1059,7 +1091,7 @@ async fn run_vehicle_actor(
                                                 summary.geofence =
                                                     match_geofence(&gfs, lat, lon).map(|g| g.name.clone());
                                                 if !settings.use_streaming_api
-                                                    || !machine_state.stream_connected
+                                                    || !machine_state.is_stream_reliable()
                                                     || summary.elevation.is_none()
                                                 {
                                                     summary.elevation = app.srtm.elevation(lat, lon);
@@ -1137,10 +1169,12 @@ async fn run_vehicle_actor(
                         }
                     }
                     Effect::ConnectStream => {
-                        if stream_task.is_none()
-                            && settings.use_streaming_api
-                            && !app.config.disable_tesla_api
-                        {
+                        if !settings.use_streaming_api || app.config.disable_tesla_api {
+                            machine_state.stream_active = false;
+                            machine_state.stream_connected = false;
+                            machine_state.stream_blind = None;
+                            machine_state.stream_heard_at_ms = None;
+                        } else if stream_task.is_none() {
                             if let Some(binding) = app.car_bindings.read().await.get(&car.id).cloned() {
                                 let tag = if app.config.tesla_wss_use_vin {
                                     car.vin.clone()
@@ -1161,7 +1195,10 @@ async fn run_vehicle_actor(
                                 ));
                                 stream_task = Some((stop_tx, jh));
                             } else {
+                                machine_state.stream_active = false;
                                 machine_state.stream_connected = false;
+                                machine_state.stream_blind = None;
+                                machine_state.stream_heard_at_ms = None;
                             }
                         }
                     }
@@ -1643,6 +1680,9 @@ async fn run_stream_supervisor(
                 t
             }
             Err(ApiError::Unauthorized) => {
+                let _ = inner_tx
+                    .send(StreamEvent::Blind(StreamBlindKind::TokensExpired))
+                    .await;
                 consecutive_stream_401s = consecutive_stream_401s.saturating_add(1);
                 if consecutive_stream_401s >= 5 {
                     app.mark_account_auth_failed(
@@ -1665,6 +1705,9 @@ async fn run_stream_supervisor(
                 continue;
             }
             Err(e) => {
+                let _ = inner_tx
+                    .send(StreamEvent::Blind(StreamBlindKind::Connection))
+                    .await;
                 consecutive_failures += 1;
                 let backoff = (1u64 << consecutive_failures.min(5)).min(30);
                 warn!(
@@ -1768,6 +1811,9 @@ async fn run_stream_supervisor(
                 }
             }
             Err(e) => {
+                let _ = inner_tx
+                    .send(StreamEvent::Blind(StreamBlindKind::Connection))
+                    .await;
                 consecutive_timeouts = 0;
                 consecutive_failures += 1;
                 let backoff = (1u64 << consecutive_failures.min(5)).min(30);
@@ -1891,7 +1937,7 @@ fn build_position_at(
 }
 
 fn should_use_srtm(use_streaming_api: bool, state: &VehicleState) -> bool {
-    if !use_streaming_api || !state.stream_connected {
+    if !use_streaming_api || !state.is_stream_reliable() {
         return true;
     }
     let now_ms = Utc::now().timestamp_millis();

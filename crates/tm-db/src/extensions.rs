@@ -1218,8 +1218,8 @@ pub async fn delete_journey(pool: &PgPool, journey_id: i32) -> Result<bool> {
 }
 
 pub async fn get_journey_route(pool: &PgPool, journey_id: i32) -> Result<JourneyRoute> {
-    let dids: Vec<(i32,)> = sqlx::query_as(
-        "SELECT jd.drive_id
+    let drives_meta: Vec<(i32, i16, NaiveDateTime, Option<NaiveDateTime>)> = sqlx::query_as(
+        "SELECT d.id, d.car_id, d.start_date, d.end_date
          FROM public.tm_journey_drives jd
          JOIN public.drives d ON d.id = jd.drive_id
          WHERE jd.journey_id = $1
@@ -1229,16 +1229,24 @@ pub async fn get_journey_route(pool: &PgPool, journey_id: i32) -> Result<Journey
     .fetch_all(pool)
     .await?;
 
-    let mut segments = Vec::with_capacity(dids.len());
+    let mut segments = Vec::with_capacity(drives_meta.len());
     let mut stops = Vec::new();
-    for (did,) in dids {
+    for (did, car_id, start_date, end_date) in drives_meta {
         let pts: Vec<(f64, f64)> = sqlx::query_as(
             "SELECT latitude::float8, longitude::float8
              FROM public.positions
-             WHERE drive_id = $1 AND latitude IS NOT NULL AND longitude IS NOT NULL
+             WHERE car_id = $2
+               AND date >= $3 - INTERVAL '1 day'
+               AND ($4::timestamp IS NULL OR date <= $4 + INTERVAL '1 hour')
+               AND drive_id = $1
+               AND latitude IS NOT NULL
+               AND longitude IS NOT NULL
              ORDER BY date ASC, id ASC",
         )
         .bind(did)
+        .bind(car_id)
+        .bind(start_date)
+        .bind(end_date)
         .fetch_all(pool)
         .await?;
         if pts.is_empty() {
@@ -1804,27 +1812,46 @@ pub async fn upsert_weather_batch(pool: &PgPool, rows: &[WeatherCacheRow]) -> Re
     if rows.is_empty() {
         return Ok(());
     }
+    let mut grid_lats = Vec::with_capacity(rows.len());
+    let mut grid_lons = Vec::with_capacity(rows.len());
+    let mut hours = Vec::with_capacity(rows.len());
+    let mut temps = Vec::with_capacity(rows.len());
+    let mut codes = Vec::with_capacity(rows.len());
+    let mut precips = Vec::with_capacity(rows.len());
+    let mut winds = Vec::with_capacity(rows.len());
     for r in rows {
-        sqlx::query(
-            "INSERT INTO public.tm_weather_cache (grid_lat, grid_lon, hour_utc, temp_c, weather_code, precip_mm, wind_kmh, fetched_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW() AT TIME ZONE 'UTC')
-             ON CONFLICT (grid_lat, grid_lon, hour_utc) DO UPDATE
-             SET temp_c = EXCLUDED.temp_c,
-                 weather_code = EXCLUDED.weather_code,
-                 precip_mm = EXCLUDED.precip_mm,
-                 wind_kmh = EXCLUDED.wind_kmh,
-                 fetched_at = NOW() AT TIME ZONE 'UTC'",
-        )
-        .bind(r.grid_lat)
-        .bind(r.grid_lon)
-        .bind(r.hour_utc)
-        .bind(r.temp_c)
-        .bind(r.weather_code)
-        .bind(r.precip_mm)
-        .bind(r.wind_kmh)
-        .execute(pool)
-        .await?;
+        grid_lats.push(r.grid_lat);
+        grid_lons.push(r.grid_lon);
+        hours.push(r.hour_utc);
+        temps.push(r.temp_c);
+        codes.push(r.weather_code);
+        precips.push(r.precip_mm);
+        winds.push(r.wind_kmh);
     }
+    sqlx::query(
+        "INSERT INTO public.tm_weather_cache (
+            grid_lat, grid_lon, hour_utc, temp_c, weather_code, precip_mm, wind_kmh, fetched_at
+         )
+         SELECT *, NOW() AT TIME ZONE 'UTC'
+         FROM UNNEST(
+            $1::int4[], $2::int4[], $3::timestamp[], $4::float4[], $5::int2[], $6::float4[], $7::float4[]
+         )
+         ON CONFLICT (grid_lat, grid_lon, hour_utc) DO UPDATE
+         SET temp_c = EXCLUDED.temp_c,
+             weather_code = EXCLUDED.weather_code,
+             precip_mm = EXCLUDED.precip_mm,
+             wind_kmh = EXCLUDED.wind_kmh,
+             fetched_at = NOW() AT TIME ZONE 'UTC'",
+    )
+    .bind(&grid_lats)
+    .bind(&grid_lons)
+    .bind(&hours)
+    .bind(&temps)
+    .bind(&codes)
+    .bind(&precips)
+    .bind(&winds)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

@@ -24,6 +24,9 @@ pub fn round_2(val: f64) -> f64 {
 
 /// Spherical haversine surface distance in meters between two WGS-84 coordinates.
 pub fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    if !lat1.is_finite() || !lon1.is_finite() || !lat2.is_finite() || !lon2.is_finite() {
+        return 0.0;
+    }
     let d_lat = (lat2 - lat1).to_radians();
     let d_lon = (lon2 - lon1).to_radians();
     let r_lat1 = lat1.to_radians();

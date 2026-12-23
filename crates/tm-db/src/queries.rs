@@ -1029,6 +1029,7 @@ pub async fn get_latest_position(pool: &PgPool, car_id: i16) -> Result<Option<La
                 ideal_battery_range_km, rated_battery_range_km, date
          FROM public.positions
          WHERE car_id = $1
+           AND ideal_battery_range_km IS NOT NULL
          ORDER BY date DESC
          LIMIT 1",
     )
@@ -1125,8 +1126,10 @@ pub async fn get_latest_vehicle_snapshot(
         return Ok(None);
     };
 
-    let tpms_since = pos.date - chrono::Duration::days(30);
-    let tpms: Option<LatestTpmsRow> = sqlx::query_as(
+    // 1. Check narrow 1-hour tail window `[pos.date, pos.date + 1h]` (at most 1 BRIN range even on
+    // multi-car tables where another car kept logging for months) so newer streaming TPMS frames win.
+    let tpms_tail_end = pos.date + chrono::Duration::hours(1);
+    let mut tpms: Option<LatestTpmsRow> = sqlx::query_as(
         "SELECT
             tpms_pressure_fl::float8 AS tpms_pressure_fl,
             tpms_pressure_fr::float8 AS tpms_pressure_fr,
@@ -1135,17 +1138,66 @@ pub async fn get_latest_vehicle_snapshot(
          FROM public.positions
          WHERE car_id = $1
            AND date >= $2
+           AND date <= $3
            AND (tpms_pressure_fl IS NOT NULL
                 OR tpms_pressure_fr IS NOT NULL
                 OR tpms_pressure_rl IS NOT NULL
                 OR tpms_pressure_rr IS NOT NULL)
-         ORDER BY date DESC
+         ORDER BY date DESC, id DESC
          LIMIT 1",
     )
     .bind(car_id)
-    .bind(tpms_since)
+    .bind(pos.date)
+    .bind(tpms_tail_end)
     .fetch_optional(pool)
     .await?;
+
+    // 2. Fast Index-Only Backward Scan via `positions_car_date_tpms_idx` (`Heap Fetches: 0`) over 30d,
+    // with partial B-Tree fallback if `tpms_pressure_fl` alone happened to be NULL.
+    if tpms.is_none() {
+        let tpms_since = pos.date - chrono::Duration::days(30);
+        tpms = sqlx::query_as(
+            "SELECT
+                tpms_pressure_fl::float8 AS tpms_pressure_fl,
+                tpms_pressure_fr::float8 AS tpms_pressure_fr,
+                tpms_pressure_rl::float8 AS tpms_pressure_rl,
+                tpms_pressure_rr::float8 AS tpms_pressure_rr
+             FROM public.positions
+             WHERE car_id = $1
+               AND date >= $2
+               AND ideal_battery_range_km IS NOT NULL
+               AND tpms_pressure_fl IS NOT NULL
+             ORDER BY date DESC
+             LIMIT 1",
+        )
+        .bind(car_id)
+        .bind(tpms_since)
+        .fetch_optional(pool)
+        .await?;
+
+        if tpms.is_none() {
+            tpms = sqlx::query_as(
+                "SELECT
+                    tpms_pressure_fl::float8 AS tpms_pressure_fl,
+                    tpms_pressure_fr::float8 AS tpms_pressure_fr,
+                    tpms_pressure_rl::float8 AS tpms_pressure_rl,
+                    tpms_pressure_rr::float8 AS tpms_pressure_rr
+                 FROM public.positions
+                 WHERE car_id = $1
+                   AND date >= $2
+                   AND ideal_battery_range_km IS NOT NULL
+                   AND (tpms_pressure_fr IS NOT NULL
+                        OR tpms_pressure_rl IS NOT NULL
+                        OR tpms_pressure_rr IS NOT NULL)
+                 ORDER BY date DESC
+                 LIMIT 1",
+            )
+            .bind(car_id)
+            .bind(tpms_since)
+            .fetch_optional(pool)
+            .await?;
+        }
+    }
 
     let state_row: Option<(String, NaiveDateTime)> = sqlx::query_as(
         "SELECT state::text, start_date
@@ -1763,12 +1815,18 @@ pub async fn list_stale_open_drive_ids(pool: &PgPool, car_id: i16) -> Result<Vec
     let rows: Vec<(i32,)> = sqlx::query_as(
         "SELECT d.id
          FROM public.drives d
+         LEFT JOIN LATERAL (
+             SELECT MAX(p.date) AS last_date
+             FROM public.positions p
+             WHERE p.car_id = d.car_id
+               AND p.date >= d.start_date - INTERVAL '1 day'
+               AND p.drive_id = d.id
+         ) pos ON true
          WHERE d.car_id = $1
            AND d.end_date IS NULL
            AND (
-             NOT EXISTS (SELECT 1 FROM public.positions p WHERE p.drive_id = d.id)
-             OR (SELECT MAX(p.date) FROM public.positions p WHERE p.drive_id = d.id)
-                < (NOW() AT TIME ZONE 'UTC') - INTERVAL '15 minutes'
+             pos.last_date IS NULL
+             OR pos.last_date < (NOW() AT TIME ZONE 'UTC') - INTERVAL '15 minutes'
            )
          ORDER BY d.id ASC",
     )

@@ -65,6 +65,10 @@ pub async fn ensure_tou_tariff_schema(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+pub fn try_fixed_tz_offset_secs(tz: &str) -> Option<i32> {
+    try_parse_fixed_tz_offset(tz)
+}
+
 fn try_parse_fixed_tz_offset(tz: &str) -> Option<i32> {
     let t = tz.trim();
     if t.eq_ignore_ascii_case("UTC") || t.eq_ignore_ascii_case("Etc/UTC") {
@@ -137,12 +141,15 @@ async fn resolve_tz(pool: &PgPool, tz: &str) -> Result<ResolvedTz> {
         .ok_or_else(|| DbError::Config(format!("unknown timezone: {}", tz.trim())))
 }
 
-async fn load_offset_changes(
-    pool: &PgPool,
+async fn load_offset_changes<'e, E>(
+    exec: E,
     tz: &ResolvedTz,
     min_utc: DateTime<Utc>,
     max_utc: DateTime<Utc>,
-) -> Result<Vec<(DateTime<Utc>, i32)>> {
+) -> Result<Vec<(DateTime<Utc>, i32)>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     match tz {
         ResolvedTz::Fixed(secs) => Ok(vec![(min_utc, *secs)]),
         ResolvedTz::Iana(name) => {
@@ -165,7 +172,7 @@ async fn load_offset_changes(
             .bind(min_utc)
             .bind(max_clamped)
             .bind(name)
-            .fetch_all(pool)
+            .fetch_all(exec)
             .await?;
             let mut changes = Vec::new();
             for (ts, off) in rows {
@@ -330,6 +337,13 @@ fn rule_matches(local_dt: DateTime<FixedOffset>, rule: &TariffRule) -> bool {
 }
 
 pub async fn list_geofence_tariffs(pool: &PgPool, geofence_id: i32) -> Result<Vec<TariffRule>> {
+    list_geofence_tariffs_exec(pool, geofence_id).await
+}
+
+async fn list_geofence_tariffs_exec<'e, E>(exec: E, geofence_id: i32) -> Result<Vec<TariffRule>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let rows = sqlx::query(
         "SELECT id, geofence_id, label, start_minute, end_minute,
                 cost_per_kwh::float8 AS cost_per_kwh, days_mask
@@ -338,7 +352,7 @@ pub async fn list_geofence_tariffs(pool: &PgPool, geofence_id: i32) -> Result<Ve
          ORDER BY start_minute ASC, id ASC",
     )
     .bind(geofence_id)
-    .fetch_all(pool)
+    .fetch_all(exec)
     .await?;
 
     let mut out = Vec::with_capacity(rows.len());
@@ -471,7 +485,7 @@ async fn apply_tou_cost_for_charge_with_rules(
     let rules = match preloaded_rules {
         Some(r) => r,
         None => {
-            owned_rules = list_geofence_tariffs(pool, geofence_id).await?;
+            owned_rules = list_geofence_tariffs_exec(&mut *tx, geofence_id).await?;
             &owned_rules
         }
     };
@@ -581,7 +595,7 @@ async fn apply_tou_cost_for_charge_with_rules(
         (Some(a), Some(b)) => (a, b.max(a)),
         _ => return Ok(None),
     };
-    let offset_changes = load_offset_changes(pool, tz, min_utc, max_utc).await?;
+    let offset_changes = load_offset_changes(&mut *tx, tz, min_utc, max_utc).await?;
 
     let fallback = cp.try_get::<Option<f64>, _>("cost_per_unit")?;
     let session_fee = cp.try_get::<Option<f64>, _>("session_fee")?.unwrap_or(0.0);

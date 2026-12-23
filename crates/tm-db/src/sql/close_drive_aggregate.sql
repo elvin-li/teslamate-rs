@@ -1,5 +1,5 @@
 WITH drive_scope AS (
-  SELECT car_id, start_date
+  SELECT car_id, start_date, end_date
   FROM public.drives
   WHERE id = $1
 ),
@@ -9,6 +9,7 @@ scoped_positions AS (
   CROSS JOIN drive_scope ds
   WHERE p.car_id = ds.car_id
     AND p.date >= ds.start_date - INTERVAL '1 day'
+    AND (ds.end_date IS NULL OR p.date <= ds.end_date + INTERVAL '1 hour')
     AND p.drive_id = $1
 )
 SELECT
@@ -60,11 +61,16 @@ FROM (
 ) AS d0
 LEFT JOIN (
   SELECT
-    MIN(p.odometer) AS start_km,
-    MAX(p.odometer) AS end_km,
-    MAX(p.odometer) - MIN(p.odometer) AS distance
+    first_value(p.odometer) OVER w AS start_km,
+    last_value(p.odometer) OVER w AS end_km,
+    last_value(p.odometer) OVER w - first_value(p.odometer) OVER w AS distance
   FROM scoped_positions p
   WHERE p.odometer IS NOT NULL
+  WINDOW w AS (
+    ORDER BY p.date ASC, p.id ASC
+    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+  )
+  LIMIT 1
 ) AS odo ON true
 LEFT JOIN (
   SELECT

@@ -19,3 +19,4 @@ tokio.workspace = true
 chrono.workspace = true
 rust_decimal.workspace = true
 flate2.workspace = true
+webpki-roots = "0.26"

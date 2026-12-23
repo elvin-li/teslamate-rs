@@ -32,6 +32,10 @@ export function patchLiveSummary(carId: string, summary: VehicleSummary) {
   }
 }
 
+export function getLiveSummariesSnapshot(): Record<string, VehicleSummary> {
+  return summariesState;
+}
+
 export function useLiveSummaries(): Record<string, VehicleSummary> {
   const [snap, setSnap] = useState<Record<string, VehicleSummary>>(() => summariesState);
   useEffect(() => {

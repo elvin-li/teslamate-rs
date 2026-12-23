@@ -2349,7 +2349,7 @@ dependencies = [
 
 [[package]]
 name = "teslamate-rs"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -2426,7 +2426,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tm-core"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2435,11 +2435,12 @@ dependencies = [
 
 [[package]]
 name = "tm-crypto-api"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
  "futures-util",
+ "httpdate",
  "rand 0.8.8",
  "reqwest",
  "serde",
@@ -2453,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "tm-db"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "chrono",
  "futures-util",
@@ -2470,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "tm-io"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "chrono",
  "flate2",
@@ -2486,6 +2487,7 @@ dependencies = [
  "tm-db",
  "tokio",
  "tracing",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.3
+
+- **Upstream TeslaMate `v4.6.0` Full Parity (`UPSTREAM_COMMIT` @ `4599ea59`, 109 Ecto Migrations)**:
+  - **Stream Blind, Garbled Frame & Silence Fallback (`#6106` & `#5742`)**: Added `StreamBlindKind` (`Connection`, `Garbled`, `TooManyDisconnects`, `TokensExpired`), `StreamBlindReason` (+ `Silent`), `is_stream_reliable()`, and `notice_silence`; only valid CSV telemetry frames reset the 30s deadline while unparseable `data:update` frames trip `Blind(Garbled)` at 5 frames, `Suspended` falls back to `FetchVehicleData` when `!is_stream_reliable()`, `in_service` stops streaming cleanly so online return reconnects (`#5742`), and `run_stream_supervisor` emits `Blind` on token-refresh backoff.
+  - **Deterministic Same-Timestamp Drive Odometer Bounds (`#6100` & `#5881`)**: Aligned `close_drive_aggregate.sql` `odo` subquery to `first_value(p.odometer) OVER w` / `last_value(p.odometer) OVER w` ordered by `(p.date ASC, p.id ASC)` matching range and elevation windows.
+  - **Built-in Dashboard SQL Sync (`#6126` & `#5928`)**: Synced `battery-health.json` (`ideal_per_rated`, `MaxRangeNew`, `CROSS JOIN LATERAL` + `NULLIF` zero-division guard), `overview.json` (panels 10/11 `CROSS JOIN LATERAL` with `'infinity'` upper bound), and `internal/charge-details.json` (`Duration` single `OFFSET 0` subquery).
+- **11M+-Row PostgreSQL 19 Query Plans & Single-Tx Safety (`tm-db`)**:
+  - Enforced official partial B-Tree predicates (`AND ideal_battery_range_km IS NOT NULL`) on `get_latest_position` (`0.019 ms`), `get_overview_stats` (`0.771 ms`), and a bounded `[pos.date, pos.date + 1h]` tail window + `positions_car_date_tpms_idx` Index-Only Backward Scan (`0.548 ms`, `Heap Fetches: 0`) on `get_latest_vehicle_snapshot`.
+  - Added closed upper/lower `p.date` BRIN bounds across `close_drive_aggregate.sql`, `get_footprint`, `get_drive_telemetry`, `get_drive_speed_bands`, and `get_journey_route`; rewrote `list_stale_open_drive_ids` with `LEFT JOIN LATERAL` (`0.136 ms`/drive); batched `upsert_weather_batch` via single `UNNEST`; and ran `apply_tou_cost_for_charge_with_rules` on a single `&mut *tx` connection to prevent pool starvation.
+  - Hardened `grafana_security.rs` to block PostgreSQL Unicode escape literals/identifiers (`U&'...'`, `U&"..."`, `UESCAPE`), `tm_cloud_backup`, `pg_current_logfile`, `pg_export_snapshot`, `pg_advisory_*`, and `*_to_xmlschema` / `cursor_to_xml*`.
+- **2-Worker Tokio Zero-Blocking Offload, Scale-to-Zero & API Fixes (`tm-io`, `tm-crypto-api`, `tm-bin`)**:
+  - Offloaded 25.9 MB SRTM1 `GzDecoder` streaming decompression + `sync_all()`, Grafana Brotli/JSON normalization + `>= 16 KB` Gzip, FastCDC chunk Gzip + AES-256-GCM + SHA-256 verify, and `>= 32 KB` API JSON Gzip to `tokio::task::spawn_blocking`; switched `CachedNorm` LRU timestamps to lock-free `AtomicU64`.
+  - Switched `tm-io::mqtt` TLS roots to `webpki-roots` (`0.26`) with lazy offline queue allocation (`-74 KB` idle RSS), guarded Unix socket startup with active `UnixStream::connect` liveness checks, and gated monthly report push checks in memory so sleeping cars fire **0 DB queries** (`PgPool` `min_connections = 0`).
+  - Applied `filter_charge_rows` on `/api/charges`, content-hashed `ETag` on `/api/grafana/dashboards/{uid}`, `-840..=840` `tz_offset` clamping, sanitized DB errors, WebSocket `Lagged` full-snapshot resync, `q=0` `Accept-Encoding` + weak `ETag` asset handling, `.json` MIME type, OAuth `400 invalid_grant` `Unauthorized` classification, and HTTP-date `Retry-After` parsing.
+- **Web Cockpit Rendering & Reconnect Polish (`web/`)**:
+  - Switched `XyChartPanel` to lazy hover tooltip formatting + ECharts `large: true` (`largeThreshold: 2000`), quantized/debounced `TimeSeriesPanel` `ResizeObserver` (`32px` / `120ms`), decoupled `GeofencesView` from 500ms live-telemetry re-renders via `getLiveSummariesSnapshot()`, added `reqSeqRef` race guards in `DataManagementView`, and added instant `visibilitychange` foreground WebSocket reconnect.
+
 ## 0.9.2
 
 - **Automotive Cockpit UI Overhaul**: Refined 12px/8px layered design tokens across all 6 palettes (Light & OLED Dark), custom automotive battery SoC gauge with charge-limit tick & cold-lock indicator, sidebar mini SoC progress bar, frosted glass sticky headers/modals, gradient sparklines, and flexbox responsive mobile data cards.

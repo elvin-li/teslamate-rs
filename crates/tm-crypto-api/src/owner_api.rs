@@ -228,9 +228,8 @@ impl OwnerApiClient {
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(300)
-            .clamp(1, 86_400);
+            .and_then(parse_retry_after_header)
+            .unwrap_or(300);
 
         match status.as_u16() {
             200..=299 => {
@@ -262,6 +261,19 @@ impl OwnerApiClient {
             }
         }
     }
+}
+
+fn parse_retry_after_header(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs.clamp(1, 86_400));
+    }
+    let target = httpdate::parse_http_date(trimmed).ok()?;
+    let secs = target
+        .duration_since(std::time::SystemTime::now())
+        .map(|d| d.as_secs())
+        .unwrap_or(1);
+    Some(secs.clamp(1, 86_400))
 }
 
 fn trunc_body(s: &str) -> String {

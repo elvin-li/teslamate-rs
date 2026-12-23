@@ -81,6 +81,31 @@ pub enum PreOnlineCheck {
     ConfirmedReal,
 }
 
+/// Reason why the streaming feed cannot currently be relied upon (upstream `#6106`).
+/// `Connection` clears on the next `StreamConnected` (followed by `notice_silence`);
+/// `Garbled`, `TooManyDisconnects`, `TokensExpired`, and `Silent` clear only when a
+/// valid `StreamFrame` arrives or `stop_stream` stops the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamBlindReason {
+    Connection,
+    Garbled,
+    TooManyDisconnects,
+    TokensExpired,
+    Silent,
+}
+
+impl StreamBlindReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Connection => "connection",
+            Self::Garbled => "garbled",
+            Self::TooManyDisconnects => "too_many_disconnects",
+            Self::TokensExpired => "tokens_expired",
+            Self::Silent => "silent",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VehicleState {
     pub phase: VehiclePhase,
@@ -89,6 +114,12 @@ pub struct VehicleState {
     pub asleep_interval_sec: u64,
     pub pre_online_check: PreOnlineCheck,
     pub stream_connected: bool,
+    #[serde(default)]
+    pub stream_active: bool,
+    #[serde(default)]
+    pub stream_blind: Option<StreamBlindReason>,
+    #[serde(default)]
+    pub stream_heard_at_ms: Option<MonoMs>,
     pub driving_offline_polls: u8,
     pub driving_offline_since_ms: Option<i64>,
     #[serde(default)]
@@ -117,6 +148,9 @@ impl VehicleState {
             asleep_interval_sec: ASLEEP_INTERVAL_SEC,
             pre_online_check: PreOnlineCheck::Idle,
             stream_connected: false,
+            stream_active: false,
+            stream_blind: None,
+            stream_heard_at_ms: None,
             driving_offline_polls: 0,
             driving_offline_since_ms: None,
             activity_offline_since_ms: None,
@@ -134,6 +168,13 @@ impl VehicleState {
             active_update_id: None,
             healthy: true,
         }
+    }
+
+    /// Mirrors upstream `stream_reliable?/1` (`#6106`):
+    /// true when the stream is running and neither a proven failure nor `suspend_min`
+    /// silence has marked it blind.
+    pub fn is_stream_reliable(&self) -> bool {
+        (self.stream_active || self.stream_connected) && self.stream_blind.is_none()
     }
 }
 
@@ -264,6 +305,7 @@ pub enum InputEvent {
     VehicleOffline,
     VehicleOnline(Box<VehicleDataSnapshot>),
     StreamConnected,
+    StreamBlind(StreamBlindReason),
     StreamStopped,
     StreamFrame(StreamSnapshot),
     StreamVehicleOffline,

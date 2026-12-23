@@ -207,10 +207,31 @@ struct CatalogEntry {
     source_ref: DashboardSource,
 }
 
-#[derive(Clone)]
 struct CachedNorm {
-    last_used: Instant,
+    created_epoch: Instant,
+    last_used_offset_ms: AtomicU64,
     norm: Arc<NormalizedDashboard>,
+}
+
+impl CachedNorm {
+    fn new(now: Instant, norm: Arc<NormalizedDashboard>) -> Self {
+        Self {
+            created_epoch: now,
+            last_used_offset_ms: AtomicU64::new(0),
+            norm,
+        }
+    }
+
+    fn touch(&self, now: Instant) {
+        let ms = now.saturating_duration_since(self.created_epoch).as_millis() as u64;
+        self.last_used_offset_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn idle_duration(&self, now: Instant) -> Duration {
+        let used_ms = self.last_used_offset_ms.load(Ordering::Relaxed);
+        let total_ms = now.saturating_duration_since(self.created_epoch).as_millis() as u64;
+        Duration::from_millis(total_ms.saturating_sub(used_ms))
+    }
 }
 
 fn decode_builtin_json(br: &[u8]) -> Option<Value> {
@@ -284,7 +305,7 @@ impl GrafanaStore {
         let evicted_norm = {
             let mut ncache = self.norm_cache.write().await;
             let before = ncache.len();
-            ncache.retain(|_, v| now.duration_since(v.last_used) < NORM_TTL);
+            ncache.retain(|_, v| v.idle_duration(now) < NORM_TTL);
             before.saturating_sub(ncache.len())
         };
         let evicted_resp = self.cache.evict_expired().await;
@@ -304,9 +325,9 @@ impl GrafanaStore {
     async fn load_norm(&self, uid: &str) -> Result<Arc<NormalizedDashboard>, String> {
         let now = Instant::now();
         {
-            let mut ncache = self.norm_cache.write().await;
-            if let Some(hit) = ncache.get_mut(uid) {
-                hit.last_used = now;
+            let ncache = self.norm_cache.read().await;
+            if let Some(hit) = ncache.get(uid) {
+                hit.touch(now);
                 return Ok(Arc::clone(&hit.norm));
             }
         }
@@ -318,25 +339,34 @@ impl GrafanaStore {
                 .ok_or_else(|| format!("dashboard uid '{uid}' not found"))?
         };
 
-        let raw: Value = match &entry.source_ref {
-            DashboardSource::Builtin(br) => decode_builtin_json(br)
-                .ok_or_else(|| format!("failed to decode builtin dashboard '{uid}'"))?,
-            DashboardSource::Disk(path) => {
-                let bytes = fs::read(path)
-                    .map_err(|e| format!("failed to read dashboard {path:?}: {e}"))?;
-                serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("invalid dashboard JSON in {path:?}: {e}"))?
-            }
-        };
-        let norm = Arc::new(normalize_dashboard(&raw, &entry.meta.folder, &entry.meta.source)?);
+        let uid_owned = uid.to_owned();
+        let norm = tokio::task::spawn_blocking(move || -> Result<Arc<NormalizedDashboard>, String> {
+            let raw: Value = match &entry.source_ref {
+                DashboardSource::Builtin(br) => decode_builtin_json(br)
+                    .ok_or_else(|| format!("failed to decode builtin dashboard '{uid_owned}'"))?,
+                DashboardSource::Disk(path) => {
+                    let bytes = fs::read(path)
+                        .map_err(|e| format!("failed to read dashboard {path:?}: {e}"))?;
+                    serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("invalid dashboard JSON in {path:?}: {e}"))?
+                }
+            };
+            Ok(Arc::new(normalize_dashboard(
+                &raw,
+                &entry.meta.folder,
+                &entry.meta.source,
+            )?))
+        })
+        .await
+        .map_err(|e| format!("dashboard decode task failed: {e}"))??;
 
         {
             let mut ncache = self.norm_cache.write().await;
-            ncache.retain(|_, v| now.duration_since(v.last_used) < NORM_TTL);
+            ncache.retain(|_, v| v.idle_duration(now) < NORM_TTL);
             while ncache.len() >= MAX_NORM_ENTRIES {
                 if let Some(oldest_k) = ncache
                     .iter()
-                    .min_by_key(|(_, v)| v.last_used)
+                    .max_by_key(|(_, v)| v.idle_duration(now))
                     .map(|(k, _)| k.clone())
                 {
                     ncache.remove(&oldest_k);
@@ -344,13 +374,7 @@ impl GrafanaStore {
                     break;
                 }
             }
-            ncache.insert(
-                uid.to_owned(),
-                CachedNorm {
-                    last_used: now,
-                    norm: Arc::clone(&norm),
-                },
-            );
+            ncache.insert(uid.to_owned(), CachedNorm::new(now, Arc::clone(&norm)));
         }
 
         Ok(norm)
@@ -391,7 +415,14 @@ impl GrafanaStore {
             if accept_gzip {
                 return Ok((gz_bytes, true));
             }
-            let raw = gunzip_bytes(&gz_bytes).map_err(|e| format!("cache gunzip error: {e}"))?;
+            let raw = if gz_bytes.len() >= 16 * 1024 {
+                tokio::task::spawn_blocking(move || gunzip_bytes(&gz_bytes))
+                    .await
+                    .map_err(|e| format!("cache gunzip join error: {e}"))?
+                    .map_err(|e| format!("cache gunzip error: {e}"))?
+            } else {
+                gunzip_bytes(&gz_bytes).map_err(|e| format!("cache gunzip error: {e}"))?
+            };
             return Ok((raw, false));
         }
 
@@ -402,18 +433,35 @@ impl GrafanaStore {
         drop(resp);
 
         let raw_len = raw_vec.len();
-        if let Some(gz_cached) = mark_cached_true_and_gzip(&raw_vec) {
+        let (gz_cached, out) = if raw_len >= 16 * 1024 {
+            tokio::task::spawn_blocking(move || -> Result<(Option<Bytes>, (Bytes, bool)), String> {
+                let gz_cached = mark_cached_true_and_gzip(&raw_vec);
+                let out = if accept_gzip && raw_len >= 1024 {
+                    let gz = gzip_bytes_fast(&raw_vec).map_err(|e| e.to_string())?;
+                    (gz, true)
+                } else {
+                    (Bytes::from(raw_vec), false)
+                };
+                Ok((gz_cached, out))
+            })
+            .await
+            .map_err(|e| format!("gzip task failed: {e}"))??
+        } else {
+            let gz_cached = mark_cached_true_and_gzip(&raw_vec);
+            let out = if accept_gzip && raw_len >= 1024 {
+                let gz = gzip_bytes_fast(&raw_vec).map_err(|e| e.to_string())?;
+                (gz, true)
+            } else {
+                (Bytes::from(raw_vec), false)
+            };
+            (gz_cached, out)
+        };
+
+        if let Some(gz_cached) = gz_cached {
             let now_ms = chrono::Utc::now().timestamp_millis();
             let is_historical = req.to_ms.is_some_and(|t| t < now_ms - 300_000);
             self.cache.put_gzip(cache_key, gz_cached, is_historical).await;
         }
-
-        let out = if accept_gzip && raw_len >= 1024 {
-            let gz = gzip_bytes_fast(&raw_vec).map_err(|e| e.to_string())?;
-            (gz, true)
-        } else {
-            (Bytes::from(raw_vec), false)
-        };
 
         if raw_len > 64 * 1024 {
             trim_allocator_memory();
@@ -474,11 +522,11 @@ impl GrafanaStore {
         {
             let now = Instant::now();
             let mut ncache = self.norm_cache.write().await;
-            ncache.retain(|_, v| now.duration_since(v.last_used) < NORM_TTL);
+            ncache.retain(|_, v| v.idle_duration(now) < NORM_TTL);
             while ncache.len() >= MAX_NORM_ENTRIES {
                 if let Some(oldest_k) = ncache
                     .iter()
-                    .min_by_key(|(_, v)| v.last_used)
+                    .max_by_key(|(_, v)| v.idle_duration(now))
                     .map(|(k, _)| k.clone())
                 {
                     ncache.remove(&oldest_k);
@@ -486,13 +534,7 @@ impl GrafanaStore {
                     break;
                 }
             }
-            ncache.insert(
-                uid,
-                CachedNorm {
-                    last_used: now,
-                    norm: Arc::new(norm),
-                },
-            );
+            ncache.insert(uid, CachedNorm::new(now, Arc::new(norm)));
         }
         self.cache.clear().await;
         self.version.fetch_add(1, Ordering::Release);

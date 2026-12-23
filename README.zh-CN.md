@@ -39,11 +39,11 @@
 
 ---
 
-## 官方原版 vs. TeslaMate-RS（`v0.9.1`）
+## 官方原版 vs. TeslaMate-RS（`v0.9.3`）
 
-基于真实生产级 PostgreSQL 数据库实测（`positions` 表 **`1,118 万+`** 行，1 年跨度 **`440 万+`** 行）：
+基于真实生产级 PostgreSQL 数据库实测（`positions` 表 **`1,127 万+`** 行，1 年跨度 **`440 万+`** 行）：
 
-| 对比维度 | 官方原版 (Elixir + Grafana) | TeslaMate-RS（`v0.9.1`） |
+| 对比维度 | 官方原版 (Elixir + Grafana) | TeslaMate-RS（`v0.9.3`） |
 | --- | --- | --- |
 | **二进制与技术栈** | Elixir BEAM + Phoenix + 独立 Grafana 容器 | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** 静态 Linux 单文件（纯 `rustls` 零 OpenSSL，2 线程 Tokio 运行时，`512 KiB` 栈） |
 | **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9**（**`420.2 KB`**，ECharts 纯按需异步加载） |
@@ -487,7 +487,7 @@ flowchart TB
 | [`crates/tm-bin`](crates/tm-bin) | 受限 2-Worker Tokio 入口、车辆监督 Actor、Axum REST/WS/GPX/CSV 服务、Basic Auth 与设备分权令牌、只读 MCP、纯 Rust Web Push（`ring 0.17`）、天气缓存、Brotli-11 静态资源路由、本地 `pg_dump` 与 FastCDC 增量云备份 | `main.rs`、`actor.rs`、`web.rs`、`mcp.rs`、`web_push.rs`、`device_auth.rs`、`weather.rs`、`assets.rs`、`grafana_store.rs`、`backup.rs`、`cloud_backup.rs`、`config.rs` |
 
 ### 跟进上游官方演进
-根目录 [UPSTREAM_COMMIT](UPSTREAM_COMMIT) 记录了当前对齐的官方基准版本（`v4.5.0`，并跟进融合了上游 `#6092`、`#5867`、`#5637` 等修复与功能）。可通过 `./scripts/sync_upstream_check.sh` 配合 [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) 比对上游迁移、阈值、MQTT 主题与仪表盘 SQL 变更。
+根目录 [UPSTREAM_COMMIT](UPSTREAM_COMMIT) 记录了当前对齐的官方基准版本（`v4.6.0`，完整涵盖上游 `#6126`、`#6106`、`#6100`、`#5928`、`#5742` 等修复与看板对齐）。可通过 `./scripts/sync_upstream_check.sh` 配合 [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) 比对上游迁移、阈值、MQTT 主题与仪表盘 SQL 变更。
 
 ---
 

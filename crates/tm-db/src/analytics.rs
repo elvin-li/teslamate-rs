@@ -194,6 +194,7 @@ pub async fn get_drive_telemetry(pool: &PgPool, drive_id: i32) -> Result<Columna
          WHERE d.id = $1
            AND p.car_id = d.car_id
            AND p.date >= d.start_date - INTERVAL '1 day'
+           AND (d.end_date IS NULL OR p.date <= d.end_date + INTERVAL '1 hour')
            AND p.drive_id = $1
          ORDER BY p.date ASC, p.id ASC",
     )
@@ -877,8 +878,8 @@ async fn get_battery_health_with_range(
     let sql = format!(
         "SELECT
             (extract(epoch FROM cp.end_date) * 1000)::bigint AS ts_ms,
-            ((cp.{range_col}::float8 / NULLIF(cp.end_battery_level, 0)) * 100.0 * COALESCE(c.efficiency, 0.15)) AS usable_kwh,
-            ((cp.{range_col}::float8 / NULLIF(cp.end_battery_level, 0)) * 100.0) AS max_range_km,
+            ((COALESCE(cp.end_rated_range_km, cp.{range_col})::float8 / NULLIF(cp.end_battery_level, 0)) * 100.0 * COALESCE(c.efficiency, 0.15)) AS usable_kwh,
+            ((COALESCE(cp.{range_col}, cp.end_rated_range_km)::float8 / NULLIF(cp.end_battery_level, 0)) * 100.0) AS max_range_km,
             COALESCE(p.odometer, 0.0) AS odometer_km
          FROM public.charging_processes cp
          JOIN public.cars c ON c.id = cp.car_id
@@ -887,7 +888,7 @@ async fn get_battery_health_with_range(
            AND cp.end_date IS NOT NULL
            AND cp.end_battery_level >= 50
            AND (cp.end_battery_level - COALESCE(cp.start_battery_level, 0)) >= 15
-           AND cp.{range_col} IS NOT NULL
+           AND COALESCE(cp.end_rated_range_km, cp.{range_col}) IS NOT NULL
          ORDER BY cp.end_date ASC"
     );
 
@@ -919,7 +920,10 @@ async fn get_battery_health_with_range(
     .bind(car_id)
     .fetch_optional(pool)
     .await?;
-    let usable_kwh_new_custom = custom_new.and_then(|(v,)| v).map(round2);
+    let usable_kwh_new_custom = custom_new
+        .and_then(|(v,)| v)
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(round2);
 
     let (total_energy_added_raw,): (f64,) = sqlx::query_as(
         "SELECT COALESCE(SUM(charge_energy_added), 0.0)::float8
@@ -1232,7 +1236,13 @@ pub async fn get_overview_stats(pool: &PgPool, car_id: i16) -> Result<OverviewSt
     .await?;
 
     let odo: Option<(Option<f64>,)> = sqlx::query_as(
-        "SELECT odometer FROM public.positions WHERE car_id = $1 ORDER BY date DESC LIMIT 1",
+        "SELECT odometer
+         FROM public.positions
+         WHERE car_id = $1
+           AND ideal_battery_range_km IS NOT NULL
+           AND odometer IS NOT NULL
+         ORDER BY date DESC
+         LIMIT 1",
     )
     .bind(car_id)
     .fetch_optional(pool)
@@ -2154,6 +2164,8 @@ pub async fn get_footprint(
                AND d.start_date < $3
                AND d.end_date IS NOT NULL
                AND p.car_id = $1
+               AND p.date >= $2 - INTERVAL '1 day'
+               AND p.date <= d.end_date + INTERVAL '1 hour'
              ORDER BY d.start_date ASC, d.id ASC, p.date ASC, p.id ASC"
         } else {
             "WITH numbered AS (
@@ -2173,6 +2185,8 @@ pub async fn get_footprint(
                   AND d.start_date < $3
                   AND d.end_date IS NOT NULL
                   AND p.car_id = $1
+                  AND p.date >= $2 - INTERVAL '1 day'
+                  AND p.date <= d.end_date + INTERVAL '1 hour'
             )
             SELECT drive_id, lat, lon
             FROM numbered
@@ -2728,6 +2742,7 @@ pub async fn get_drive_speed_bands(pool: &PgPool, drive_id: i32) -> Result<Speed
          WHERE d.id = $1
            AND p.car_id = d.car_id
            AND p.date >= d.start_date - INTERVAL '1 day'
+           AND (d.end_date IS NULL OR p.date <= d.end_date + INTERVAL '1 hour')
            AND p.drive_id = $1
          ORDER BY p.date ASC, p.id ASC",
     )

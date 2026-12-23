@@ -77,7 +77,7 @@ fn decode_jwt_claims(jwt: &str) -> Option<serde_json::Value> {
 }
 
 pub fn classify_refresh_error(status: u16, body: &str) -> ApiError {
-    if (status == 401 || status == 403)
+    if matches!(status, 400 | 401 | 403)
         && (body.contains("invalid_grant") || body.contains("login_required"))
     {
         ApiError::Unauthorized
@@ -160,7 +160,11 @@ mod tests {
             "wss://streaming.vn.teslamotors.com/streaming/"
         );
         assert!(matches!(
-            classify_refresh_error(401, r#"{"error":"invalid_grant"}"#),
+            classify_refresh_error(400, r#"{"error":"invalid_grant"}"#),
+            ApiError::Unauthorized
+        ));
+        assert!(matches!(
+            classify_refresh_error(401, r#"{"error":"login_required"}"#),
             ApiError::Unauthorized
         ));
         assert!(matches!(

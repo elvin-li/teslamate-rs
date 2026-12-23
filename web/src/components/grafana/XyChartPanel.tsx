@@ -44,15 +44,17 @@ function resolveFrameBySpec(
   );
 }
 
+type LazyMetaFn = () => { label: string; text: string }[];
+
 function buildPointItem(
   xv: number,
   yv: number,
-  metaEntries: { label: string; text: string }[],
+  getMeta: LazyMetaFn,
   ptColor?: string
 ) {
   return {
     value: [xv, yv],
-    meta: metaEntries,
+    getMeta,
     ...(ptColor ? { itemStyle: { color: ptColor } } : {}),
   };
 }
@@ -100,7 +102,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         const colorName = resolveMatcherName(sOpt?.color);
         let yFc: ResolvedFieldConfig;
         let xFc: ResolvedFieldConfig;
-        const rawRows: { xv: number; yv: number; cv?: number; meta: { label: string; text: string }[] }[] = [];
+        const rawRows: { xv: number; yv: number; cv?: number; getMeta: LazyMetaFn }[] = [];
 
         if (frameMatch) {
           const xi = frameMatch.columns.findIndex((c) => c.name === xName);
@@ -131,18 +133,20 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
             if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
             const cvRaw = ci >= 0 ? Number(frameMatch.cols[ci]?.[r]) : undefined;
             const cv = cvRaw != null && Number.isFinite(cvRaw) ? cvRaw : undefined;
-            const meta = frameMatch.columns
-              .map((col, idx) => {
-                if (col.name.endsWith('_id') || col.name.endsWith('_ts')) return null;
-                const cfc = colConfigsInFrame[idx];
-                const u = cfc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
-                return {
-                  label: colLabels[idx],
-                  text: formatGrafanaValue(frameMatch.cols[idx]?.[r], u, cfc.decimals, settings, cfc.mappings, lang),
-                };
-              })
-              .filter((x): x is { label: string; text: string } => x !== null);
-            rawRows.push({ xv, yv, cv, meta });
+            const rowIdx = r;
+            const getMeta: LazyMetaFn = () =>
+              frameMatch.columns
+                .map((col, idx) => {
+                  if (col.name.endsWith('_id') || col.name.endsWith('_ts')) return null;
+                  const cfc = colConfigsInFrame[idx];
+                  const u = cfc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
+                  return {
+                    label: colLabels[idx],
+                    text: formatGrafanaValue(frameMatch.cols[idx]?.[rowIdx], u, cfc.decimals, settings, cfc.mappings, lang),
+                  };
+                })
+                .filter((x): x is { label: string; text: string } => x !== null);
+            rawRows.push({ xv, yv, cv, getMeta });
           }
         } else {
           const xi = table.columns.findIndex((c) => c.name === xName);
@@ -166,18 +170,20 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
             if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
             const cvRaw = ci >= 0 ? Number(r[ci]) : undefined;
             const cv = cvRaw != null && Number.isFinite(cvRaw) ? cvRaw : undefined;
-            const meta = table.columns.map((_, idx) => ({
-              label: colLabels[idx],
-              text: formatGrafanaValue(
-                r[idx],
-                colConfigs[idx].unit,
-                colConfigs[idx].decimals,
-                settings,
-                colConfigs[idx].mappings,
-                lang
-              ),
-            }));
-            rawRows.push({ xv, yv, cv, meta });
+            const rowRef = r;
+            const getMeta: LazyMetaFn = () =>
+              table.columns.map((_, idx) => ({
+                label: colLabels[idx],
+                text: formatGrafanaValue(
+                  rowRef[idx],
+                  colConfigs[idx].unit,
+                  colConfigs[idx].decimals,
+                  settings,
+                  colConfigs[idx].mappings,
+                  lang
+                ),
+              }));
+            rawRows.push({ xv, yv, cv, getMeta });
           }
         }
 
@@ -210,7 +216,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
             const ratio = (rawV - cMin) / (cMax - cMin);
             ptColor = interpolateRdYlGr(isReverseRamp ? ratio : 1 - ratio, theme.isDark);
           }
-          return buildPointItem(row.xv, row.yv, row.meta, ptColor);
+          return buildPointItem(row.xv, row.yv, row.getMeta, ptColor);
         });
 
         const baseColor =
@@ -238,6 +244,8 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           emphasis: isLine ? { scale: 1.5 } : { scale: 1.8 },
           lineStyle: isLine ? { width: yFc.lineWidth ?? 2, color: baseColor } : undefined,
           itemStyle: { color: baseColor, opacity: isLine ? 0.95 : 0.85 },
+          large: !isLine && !yFc.colorMode?.startsWith('continuous') && dataItems.length > 2000,
+          largeThreshold: 2000,
           data: dataItems,
         });
       });
@@ -267,18 +275,20 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           const xv = Number(f.cols[xCol.idx]?.[r]);
           const yv = Number(f.cols[yc.idx]?.[r]);
           if (Number.isFinite(xv) && Number.isFinite(yv)) {
-            const meta = f.columns
-              .map((col, idx) => {
-                if (col.name.endsWith('_id') || col.name.endsWith('_ts')) return null;
-                const cfc = frameConfigs[idx];
-                const u = cfc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
-                return {
-                  label: frameLabels[idx],
-                  text: formatGrafanaValue(f.cols[idx]?.[r], u, cfc.decimals, settings, cfc.mappings, lang),
-                };
-              })
-              .filter((x): x is { label: string; text: string } => x !== null);
-            pts.push(buildPointItem(xv, yv, meta));
+            const rowIdx = r;
+            const getMeta: LazyMetaFn = () =>
+              f.columns
+                .map((col, idx) => {
+                  if (col.name.endsWith('_id') || col.name.endsWith('_ts')) return null;
+                  const cfc = frameConfigs[idx];
+                  const u = cfc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
+                  return {
+                    label: frameLabels[idx],
+                    text: formatGrafanaValue(f.cols[idx]?.[rowIdx], u, cfc.decimals, settings, cfc.mappings, lang),
+                  };
+                })
+                .filter((x): x is { label: string; text: string } => x !== null);
+            pts.push(buildPointItem(xv, yv, getMeta));
           }
         }
         const isLine =
@@ -303,6 +313,8 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           emphasis: isLine ? { scale: 1.5 } : { scale: 1.8 },
           lineStyle: isLine ? { width: yc.fc.lineWidth ?? 2, color: c } : undefined,
           itemStyle: { color: c, opacity: isLine ? 0.95 : 0.85 },
+          large: !isLine && pts.length > 2000,
+          largeThreshold: 2000,
           data: pts,
         });
       });
@@ -321,7 +333,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           lineStyle: { type: 'dashed', color: theme.grid },
         },
         formatter: (p: any) => {
-          const meta: { label: string; text: string }[] | undefined = p?.data?.meta;
+          const meta: { label: string; text: string }[] | undefined = typeof p?.data?.getMeta === "function" ? p.data.getMeta() : p?.data?.meta;
           if (meta && meta.length > 0) {
             return [
               `<div style="font-weight:600;margin-bottom:4px">${escHtml(p.seriesName)}</div>`,

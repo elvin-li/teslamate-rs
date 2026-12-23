@@ -94,17 +94,25 @@ export function TimeSeriesPanel({
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
-    const syncWidth = () => {
-      const w = Math.round(el.clientWidth);
-      if (w > 0) {
-        setContainerW((prev) => (Math.abs(w - prev) >= 8 ? w : prev));
+    let rafTimer: number | undefined;
+    const applyWidth = () => {
+      const rawW = Math.round(el.clientWidth);
+      if (rawW > 0) {
+        const quantized = Math.max(240, Math.round(rawW / 32) * 32);
+        setContainerW((prev) => (Math.abs(quantized - prev) >= 32 ? quantized : prev));
       }
     };
-    syncWidth();
+    applyWidth();
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(syncWidth);
+    const ro = new ResizeObserver(() => {
+      if (rafTimer != null) window.clearTimeout(rafTimer);
+      rafTimer = window.setTimeout(applyWidth, 120);
+    });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (rafTimer != null) window.clearTimeout(rafTimer);
+      ro.disconnect();
+    };
   }, []);
 
   const { option, hasTimeX, effectiveChartHeight } = useMemo(() => {

@@ -41,8 +41,10 @@ fn content_type_for(path: &str) -> &'static str {
         "application/javascript; charset=utf-8"
     } else if path.ends_with(".css") {
         "text/css; charset=utf-8"
-    } else if path.ends_with(".json") || path.ends_with(".webmanifest") {
+    } else if path.ends_with(".webmanifest") {
         "application/manifest+json; charset=utf-8"
+    } else if path.ends_with(".json") {
+        "application/json; charset=utf-8"
     } else if path.ends_with(".svg") {
         "image/svg+xml"
     } else if path.ends_with(".webp") {
@@ -58,8 +60,12 @@ fn content_type_for(path: &str) -> &'static str {
 
 fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let dist_dir = Path::new(&manifest_dir).join("../../web/dist");
+    let web_dir = Path::new(&manifest_dir).join("../../web");
+    let dist_dir = web_dir.join("dist");
     println!("cargo:rerun-if-changed={}", dist_dir.display());
+    println!("cargo:rerun-if-changed={}", web_dir.join("src").display());
+    println!("cargo:rerun-if-changed={}", web_dir.join("public").display());
+    println!("cargo:rerun-if-changed={}", web_dir.join("index.html").display());
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let br_dir = out_dir.join("web_br");

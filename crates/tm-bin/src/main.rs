@@ -233,6 +233,8 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut hk_shut = shutdown_rx.clone();
     let hk_handle = tokio::spawn(async move {
         let mut ticks: u64 = 0;
+        let mut last_monthly_pushed_ym: Option<String> = None;
+        let mut cached_tz_offset_mins: Option<(chrono::NaiveDate, i32)> = None;
         loop {
             tokio::select! {
                 _ = hk_shut.changed() => {
@@ -250,8 +252,41 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
                     let prefs = hk_state.feature_prefs.read().await.clone();
                     if prefs.web_push_enabled && prefs.push_on_monthly_report {
                         use chrono::Datelike;
-                        let now_local = chrono::Utc::now().naive_utc() + chrono::Duration::hours(8);
-                        if now_local.day() == 1 {
+                        let utc_now = chrono::Utc::now().naive_utc();
+                        // Guard PgPool scale-to-zero (`min_connections = 0`): outside the month-turn
+                        // UTC window (days 28..=31 or 1..=2 covers UTC-12..UTC+14), do zero DB queries!
+                        if !matches!(utc_now.day(), 1 | 2 | 28..=31) {
+                            continue;
+                        }
+                        let tz_offset_mins = match cached_tz_offset_mins {
+                            Some((d, off)) if d == utc_now.date() => off,
+                            _ => {
+                                let off = if let Some(fixed_secs) =
+                                    tm_db::tariffs::try_fixed_tz_offset_secs(&hk_state.config.tz)
+                                {
+                                    fixed_secs / 60
+                                } else {
+                                    sqlx::query_scalar(
+                                        "SELECT round(EXTRACT(EPOCH FROM ((NOW() AT TIME ZONE $1) - (NOW() AT TIME ZONE 'UTC'))) / 60.0)::int4",
+                                    )
+                                    .bind(hk_state.config.tz.trim())
+                                    .fetch_optional(&hk_state.pool)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| tm_db::tariffs::parse_tz_offset_secs(&hk_state.config.tz) / 60)
+                                };
+                                cached_tz_offset_mins = Some((utc_now.date(), off));
+                                off
+                            }
+                        };
+                        let now_local = utc_now + chrono::Duration::minutes(i64::from(tz_offset_mins));
+                        let target_ym = if now_local.month() == 1 {
+                            format!("{:04}-12", now_local.year() - 1)
+                        } else {
+                            format!("{:04}-{:02}", now_local.year(), now_local.month() - 1)
+                        };
+                        if now_local.day() == 1 && last_monthly_pushed_ym.as_deref() != Some(target_ym.as_str()) {
                             let (py, pm) = if now_local.month() == 1 {
                                 (now_local.year() - 1, 12)
                             } else {
@@ -273,7 +308,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
                                         &hk_state.pool,
                                         c.car.id,
                                         &prev_ym,
-                                        480,
+                                        tz_offset_mins,
                                         prefs.repark_params(),
                                         prefs.places_custom_enabled,
                                     )
@@ -300,6 +335,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
                                     .await;
                                 }
                             }
+                            last_monthly_pushed_ym = Some(prev_ym);
                         }
                     }
                 }
@@ -331,6 +367,18 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
                         std::io::ErrorKind::AlreadyExists,
                         format!(
                             "HTTP_UNIX_SOCKET path exists and is not a socket: {}",
+                            sock_path.display()
+                        ),
+                    )
+                    .into());
+                }
+                // Refuse to unlink an actively listening socket so a second daemon instance
+                // cannot steal the socket and cause dual-polling vampire drain.
+                if std::os::unix::net::UnixStream::connect(sock_path).is_ok() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!(
+                            "another teslamate-rs instance is already listening on {}",
                             sock_path.display()
                         ),
                     )

@@ -140,9 +140,18 @@ fn parse_opt_i32(s: Option<&str>) -> Option<i32> {
         .and_then(|v| v.parse::<i32>().ok())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamBlindKind {
+    Connection,
+    Garbled,
+    TooManyDisconnects,
+    TokensExpired,
+}
+
 #[derive(Clone, Debug)]
 pub enum StreamEvent {
     Connected,
+    Blind(StreamBlindKind),
     Frame(StreamFrame),
     VehicleOffline,
     Inactive,
@@ -284,27 +293,27 @@ pub async fn run_stream_session(
                         }
                     }
                     "data:update" => {
-                        deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(30));
                         if env.tag.as_deref().is_some_and(|t| t != vehicle_tag) {
                             continue;
                         }
-                        let Some(val) = env.value.as_ref().and_then(|v| v.as_str()) else {
-                            continue;
-                        };
-                        let Some(frame) = parse_stream_csv(val) else {
-                            continue;
-                        };
-                        if !is_valid_frame(&frame) {
+                        let valid_frame = env
+                            .value
+                            .as_ref()
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_stream_csv)
+                            .filter(is_valid_frame);
+                        let Some(frame) = valid_frame else {
                             garbled += 1;
-                            debug!(csv = val, garbled, "ignored garbled tesla stream frame");
+                            debug!(value = ?env.value, garbled, "ignored unparseable or garbled tesla stream frame");
                             if garbled >= 5 {
+                                let _ = tx.send(StreamEvent::Blind(StreamBlindKind::Garbled)).await;
                                 break StreamSessionEnd::Reconnect {
                                     reason: "garbled frames".to_owned(),
                                     had_data,
                                 };
                             }
                             continue;
-                        }
+                        };
                         if !sent_connected {
                             sent_connected = true;
                             if tx.send(StreamEvent::Connected).await.is_err() {
@@ -452,6 +461,26 @@ pub async fn run_stream_session(
             _ => {}
         }
     };
+
+    match &end {
+        StreamSessionEnd::Closed => {}
+        StreamSessionEnd::TooManyDisconnects => {
+            let _ = tx
+                .send(StreamEvent::Blind(StreamBlindKind::TooManyDisconnects))
+                .await;
+        }
+        StreamSessionEnd::TokenExpired => {
+            let _ = tx
+                .send(StreamEvent::Blind(StreamBlindKind::TokensExpired))
+                .await;
+        }
+        StreamSessionEnd::Reconnect { reason, .. } if reason == "garbled frames" => {}
+        StreamSessionEnd::Timeout { .. } | StreamSessionEnd::Reconnect { .. } => {
+            let _ = tx
+                .send(StreamEvent::Blind(StreamBlindKind::Connection))
+                .await;
+        }
+    }
 
     if matches!(end, StreamSessionEnd::Closed) {
         let unsub = serde_json::json!({

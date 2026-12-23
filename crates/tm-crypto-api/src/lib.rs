@@ -7,6 +7,6 @@ pub mod vault;
 pub use error::{ApiError, Result};
 pub use owner_api::{ApiVehicle, OwnerApiClient, TelemetrySource};
 pub use streaming::{
-    StreamEvent, StreamFrame, StreamSessionEnd, is_valid_frame, parse_stream_csv,
+    StreamBlindKind, StreamEvent, StreamFrame, StreamSessionEnd, is_valid_frame, parse_stream_csv,
 };
 pub use vault::Vault;

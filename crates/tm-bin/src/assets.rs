@@ -34,7 +34,7 @@ pub async fn serve_static(uri: Uri, req_headers: HeaderMap) -> Response {
     };
 
     if let Some(inm) = req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
-        && inm == asset.etag
+        && etag_matches(inm, asset.etag)
     {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
@@ -43,10 +43,7 @@ pub async fn serve_static(uri: Uri, req_headers: HeaderMap) -> Response {
             .unwrap();
     }
 
-    let accepts_br = req_headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|enc| enc.split(',').any(|p| p.trim().starts_with("br")));
+    let accepts_br = header_accepts_encoding(&req_headers, "br");
 
     let cache_ctrl = if asset.immutable {
         "public, max-age=31536000, immutable"
@@ -71,12 +68,62 @@ pub async fn serve_static(uri: Uri, req_headers: HeaderMap) -> Response {
     } else {
         let mut raw = Vec::new();
         let mut dec = brotli::Decompressor::new(asset.data, 4096);
-        let _ = dec.read_to_end(&mut raw);
+        if dec.read_to_end(&mut raw).is_err() {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from("Asset decompression error"))
+                .unwrap();
+        }
         builder
             .header(header::VARY, HeaderValue::from_static("Accept-Encoding"))
             .body(Body::from(raw))
             .unwrap()
     }
+}
+
+pub fn header_accepts_encoding(headers: &HeaderMap, target: &str) -> bool {
+    let Some(raw) = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    accept_encoding_allows(raw, target)
+}
+
+fn accept_encoding_allows(raw: &str, target: &str) -> bool {
+    let mut matched_explicit: Option<f32> = None;
+    let mut wildcard_q: Option<f32> = None;
+    for item in raw.split(',') {
+        let mut parts = item.split(';').map(str::trim);
+        let Some(coding) = parts.next() else {
+            continue;
+        };
+        let mut q = 1.0_f32;
+        for param in parts {
+            if let Some(val) = param.strip_prefix("q=").or_else(|| param.strip_prefix("Q="))
+                && let Ok(parsed) = val.trim().parse::<f32>()
+            {
+                q = parsed;
+            }
+        }
+        if coding.eq_ignore_ascii_case(target) {
+            matched_explicit = Some(q);
+        } else if coding == "*" {
+            wildcard_q = Some(q);
+        }
+    }
+    matched_explicit.or(wildcard_q).is_some_and(|q| q > 0.0)
+}
+
+fn etag_matches(inm_header: &str, asset_etag: &str) -> bool {
+    let trimmed = inm_header.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    let norm_asset = asset_etag.strip_prefix("W/").unwrap_or(asset_etag);
+    trimmed.split(',').any(|candidate| {
+        let c = candidate.trim();
+        let norm_c = c.strip_prefix("W/").unwrap_or(c);
+        norm_c == norm_asset
+    })
 }
 
 #[cfg(test)]
@@ -92,5 +139,16 @@ mod tests {
             "Brotli assets exceeded 1 MB safety cap: {total} bytes"
         );
         assert!(ASSETS.iter().any(|a| a.path == "/index.html"));
+    }
+
+    #[test]
+    fn respects_q_zero_in_accept_encoding_and_weak_etags() {
+        assert!(accept_encoding_allows("gzip, deflate, br", "br"));
+        assert!(accept_encoding_allows("br;q=0.8, gzip;q=1.0", "br"));
+        assert!(!accept_encoding_allows("br;q=0, gzip", "br"));
+        assert!(!accept_encoding_allows("br;q=0.000", "br"));
+        assert!(accept_encoding_allows("*;q=0.5", "br"));
+        assert!(!accept_encoding_allows("br;q=0, *;q=0.5", "br"));
+        assert!(etag_matches(r#"W/"abc", "def""#, r#""abc""#));
     }
 }

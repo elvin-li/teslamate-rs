@@ -39,11 +39,11 @@
 
 ---
 
-## Official TeslaMate vs. TeslaMate-RS (`v0.9.1`)
+## Official TeslaMate vs. TeslaMate-RS (`v0.9.3`)
 
-Verified against a production PostgreSQL database (`11.18M+` rows in `positions`, `4.4M+` rows in a 1-year window):
+Verified against a production PostgreSQL database (`11.27M+` rows in `positions`, `4.4M+` rows in a 1-year window):
 
-| Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.9.1`) |
+| Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.9.3`) |
 | --- | --- | --- |
 | **Runtime & Binary** | Elixir BEAM VM + Phoenix + external Grafana container | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** static Linux binary (`rustls`, zero OpenSSL, 2-worker Tokio w/ `512 KiB` stack) |
 | **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9** SPA (**`420.2 KB`**, `430,313 bytes`, strict lazy ECharts) |
@@ -487,7 +487,7 @@ flowchart TB
 | [`crates/tm-bin`](crates/tm-bin) | Bounded 2-worker Tokio entrypoint, vehicle supervisor actors, Axum REST/WS/GPX/CSV server, Basic Auth & scoped device tokens, read-only MCP, pure-Rust Web Push (`ring 0.17`), weather cache, Brotli-11 asset server, local `pg_dump` & FastCDC cloud backup | `main.rs`, `actor.rs`, `web.rs`, `mcp.rs`, `web_push.rs`, `device_auth.rs`, `weather.rs`, `assets.rs`, `grafana_store.rs`, `backup.rs`, `cloud_backup.rs`, `config.rs` |
 
 ### Tracking Upstream TeslaMate
-Baseline upstream commit metadata is tracked in [UPSTREAM_COMMIT](UPSTREAM_COMMIT) (`v4.5.0`, plus upstream PR fixes through `#6092` / `#5867` / `#5637`). Use `./scripts/sync_upstream_check.sh` and [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) to diff upstream migrations, vehicle thresholds, MQTT topics, and dashboard SQL.
+Baseline upstream commit metadata is tracked in [UPSTREAM_COMMIT](UPSTREAM_COMMIT) (`v4.6.0`, including upstream PR fixes `#6126` / `#6106` / `#6100` / `#5928` / `#5742`). Use `./scripts/sync_upstream_check.sh` and [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) to diff upstream migrations, vehicle thresholds, MQTT topics, and dashboard SQL.
 
 ---
 

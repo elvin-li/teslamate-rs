@@ -4,22 +4,59 @@ use tm_db::queries::{CarUpsert, upsert_car};
 use tm_db::{DbConfig, NewPosition, PositionBatcher, create_pool, run_migrations};
 use tokio::sync::watch;
 
-#[tokio::test]
-async fn shutdown_signal_flushes_all_pending_positions_with_zero_loss() {
+fn test_db_config(name: &str) -> DbConfig {
+    let raw_host = std::env::var("PGHOST").unwrap_or_else(|_| "localhost".to_owned());
+    let (host, socket_dir) = if raw_host.starts_with('/') {
+        ("localhost".to_owned(), Some(std::path::PathBuf::from(raw_host)))
+    } else {
+        (raw_host, None)
+    };
+    let port = std::env::var("PGPORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(5432);
     let user = std::env::var("PGUSER")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "postgres".to_owned());
-    let pool = create_pool(&DbConfig {
-        host: "localhost".to_owned(),
-        port: 5432,
+    let pass = std::env::var("PGPASSWORD").unwrap_or_default();
+    DbConfig {
+        host,
+        port,
         user,
-        pass: String::new(),
-        name: "teslamate_rs_test".to_owned(),
+        pass,
+        name: name.to_owned(),
+        socket_dir,
         pool_size: 2,
+        idle_timeout_secs: 5,
         ..Default::default()
-    })
+    }
+}
+
+#[tokio::test]
+async fn shutdown_signal_flushes_all_pending_positions_with_zero_loss() {
+    let db_name = format!("teslamate_rs_shutdown_test_{}", std::process::id());
+    let admin = create_pool(&test_db_config("postgres"))
+        .await
+        .expect("connect postgres admin db");
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(&db_name)
+    .execute(&admin)
     .await
-    .expect("connect scratch test db");
+    .ok();
+    sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name}"))
+        .execute(&admin)
+        .await
+        .expect("drop old scratch test db");
+    sqlx::query(&format!("CREATE DATABASE {db_name}"))
+        .execute(&admin)
+        .await
+        .expect("create scratch test db");
+
+    let pool = create_pool(&test_db_config(&db_name))
+        .await
+        .expect("connect scratch test db");
     run_migrations(&pool).await.unwrap();
 
     let car = upsert_car(
@@ -113,4 +150,10 @@ async fn shutdown_signal_flushes_all_pending_positions_with_zero_loss() {
         .unwrap();
     assert_eq!(count, 7, "all 7 buffered positions must be flushed on shutdown");
     pool.close().await;
+
+    sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name}"))
+        .execute(&admin)
+        .await
+        .ok();
+    admin.close().await;
 }

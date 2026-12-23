@@ -480,7 +480,7 @@ pub fn spawn_mqtt_client(
             );
             opts.set_transport(build_insecure_tls_transport());
         } else {
-            opts.set_transport(Transport::tls_with_default_config());
+            opts.set_transport(build_verified_tls_transport());
         }
     }
 
@@ -491,8 +491,7 @@ pub fn spawn_mqtt_client(
         let mut discovery_dirty = DirtyTracker::default();
         let mut legacy_cleared: FxHashSet<i16> = FxHashSet::default();
         let mut last_summaries: FxHashMap<i16, VehicleSummary> = FxHashMap::default();
-        let mut offline_buf: VecDeque<OutgoingMessage> =
-            VecDeque::with_capacity(OFFLINE_BUFFER_SIZE);
+        let mut offline_buf: VecDeque<OutgoingMessage> = VecDeque::new();
         let mut connected = false;
         let sub_topic = build_command_subscription(cfg.namespace.as_deref());
 
@@ -757,8 +756,26 @@ fn build_insecure_tls_transport() -> Transport {
             .with_no_client_auth();
         Transport::tls_with_config(cfg.into())
     } else {
-        Transport::tls_with_default_config()
+        build_verified_tls_transport()
     }
+}
+
+/// Builds a verified TLS 1.2/1.3 transport backed by Mozilla `webpki-roots` and `ring`
+/// instead of `Transport::tls_with_default_config()`, avoiding panics in headless/sandboxed
+/// macOS environments where `SecTrustSettingsCopyCertificates` has no Keychain (-25291).
+#[allow(deprecated)]
+pub fn build_verified_tls_transport() -> Transport {
+    use rumqttc::tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring};
+
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = std::sync::Arc::new(ring::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports TLS 1.2 and 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Transport::tls_with_config(cfg.into())
 }
 
 #[cfg(test)]
@@ -812,6 +829,7 @@ mod tests {
 
     #[test]
     fn mqtt_tls_default_config_builds_with_ring_provider() {
-        let _ = Transport::tls_with_default_config();
+        let _ = build_verified_tls_transport();
+        let _ = build_insecure_tls_transport();
     }
 }

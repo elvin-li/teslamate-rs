@@ -57,12 +57,15 @@ export function DataManagementView({ carId, cars, settings, prefs, lang = 'en', 
     run: () => Promise<void>;
   } | null>(null);
   const dlgRef = useRef<HTMLDialogElement>(null);
+  const reqSeqRef = useRef(0);
 
   async function refreshAll() {
+    const seq = ++reqSeqRef.current;
     const [b, r] = await Promise.all([
       dataApi.backups().catch(() => null),
       dataApi.maintenanceReport(carId).catch(() => null),
     ]);
+    if (reqSeqRef.current !== seq) return;
     if (b) setBackups(b);
     if (r) {
       setReport(r);

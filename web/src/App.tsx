@@ -494,6 +494,13 @@ export function App() {
           // ignore
         }
       };
+      cur.onerror = () => {
+        try {
+          cur.close();
+        } catch {
+          // ignore
+        }
+      };
       cur.onclose = () => {
         setWsConnected(false);
         if (ws === cur) ws = null;
@@ -505,9 +512,21 @@ export function App() {
         }
       };
     }
+    const onVisibility = () => {
+      if (!closed && document.visibilityState === 'visible' && !ws) {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        retryAttempt = 0;
+        connect();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     connect();
     return () => {
       closed = true;
+      document.removeEventListener('visibilitychange', onVisibility);
       if (timer) clearTimeout(timer);
       if (ws) {
         ws.onopen = null;

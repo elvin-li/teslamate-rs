@@ -328,23 +328,35 @@ async fn stream_gunzip_to_file(
     resp: &mut reqwest::Response,
     tmp_path: &Path,
 ) -> Result<u64, SrtmError> {
-    let file = File::create(tmp_path)?;
-    let capped = CappedBufWriter {
-        inner: BufWriter::new(file),
-        written: 0,
-        limit: SRTM1_BYTES + 1,
-    };
-    let mut decoder = GzDecoder::new(capped);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let tmp_owned = tmp_path.to_path_buf();
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+        let file = File::create(&tmp_owned)?;
+        let capped = CappedBufWriter {
+            inner: BufWriter::new(file),
+            written: 0,
+            limit: SRTM1_BYTES + 1,
+        };
+        let mut decoder = GzDecoder::new(capped);
+        while let Some(chunk) = rx.blocking_recv() {
+            decoder.write_all(&chunk)?;
+        }
+        let mut capped = decoder.finish()?;
+        capped.flush()?;
+        capped.inner.flush()?;
+        capped.inner.get_ref().sync_all()?;
+        Ok(capped.inner.get_ref().metadata()?.len())
+    });
 
     while let Some(chunk) = resp.chunk().await? {
-        decoder.write_all(&chunk)?;
+        if tx.send(chunk.to_vec()).await.is_err() {
+            break;
+        }
     }
-
-    let mut capped = decoder.finish()?;
-    capped.flush()?;
-    capped.inner.flush()?;
-    capped.inner.get_ref().sync_all()?;
-    let len = capped.inner.get_ref().metadata()?.len();
+    drop(tx);
+    let len = writer
+        .await
+        .map_err(|e| SrtmError::Io(std::io::Error::other(e.to_string())))??;
     Ok(len)
 }
 

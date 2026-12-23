@@ -2166,3 +2166,91 @@ async fn v09_extensions_feature_prefs_journeys_places_tokens_and_year_review() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn close_drive_pins_same_timestamp_positions_by_insertion_id_upstream_6100() {
+    let pool = reset_test_db().await;
+    run_migrations(&pool).await.unwrap();
+
+    let car = upsert_car(
+        &pool,
+        &CarUpsert {
+            eid: 6100,
+            vid: 61000,
+            vin: "5YJ3E1EA1KF006100".to_owned(),
+            name: Some("SameDate".to_owned()),
+            model: Some("3".to_owned()),
+            trim_badging: Some("74D".to_owned()),
+            marketing_name: None,
+            exterior_color: None,
+            spoiler_type: None,
+            wheel_type: None,
+        },
+    )
+    .await
+    .unwrap();
+    let cid = car.car.id;
+
+    let t0 = ts(0, 0, 10);
+    let t1 = ts(0, 0, 15);
+    let t2 = ts(0, 0, 20);
+    let t3 = ts(0, 0, 25);
+    let t4 = ts(0, 0, 30);
+
+    let drive_id = start_drive(&pool, cid, t0).await.unwrap();
+    let mut batcher = PositionBatcher::new(pool.clone());
+
+    // Two polls at t0 (00:00:10): first has higher range (402.34) & odo 16000.00, second has 401.53 & odo 16000.02
+    let mut p_start1 = sample_pos(cid, Some(drive_id), t0, 16000.00, 24, 10);
+    p_start1.elevation = None;
+    p_start1.ideal_battery_range_km = Some(Decimal::new(40234, 2));
+    p_start1.rated_battery_range_km = Some(Decimal::new(38624, 2));
+    batcher.enqueue(p_start1).await.unwrap();
+
+    let mut p_start2 = sample_pos(cid, Some(drive_id), t0, 16000.02, 24, 10);
+    p_start2.elevation = None;
+    p_start2.ideal_battery_range_km = Some(Decimal::new(40153, 2));
+    p_start2.rated_battery_range_km = Some(Decimal::new(38544, 2));
+    batcher.enqueue(p_start2).await.unwrap();
+
+    // Streaming frames: 10m@t1 -> (20m@t2, then 10m@t2) -> 20m@t3 => ascent = +10 + 10 = 20m, descent = 10m
+    for (dt, odo, elev) in [(t1, 16000.50, 10), (t2, 16001.00, 20), (t2, 16001.00, 10), (t3, 16001.50, 20)] {
+        let mut sp = sample_pos(cid, Some(drive_id), dt, odo, 30, elev);
+        sp.ideal_battery_range_km = None;
+        sp.rated_battery_range_km = None;
+        sp.est_battery_range_km = None;
+        batcher.enqueue(sp).await.unwrap();
+    }
+
+    // Two polls at t4 (00:00:30): first has 400.73, second (P) has 399.92 & odo 16002.50
+    let mut p_end1 = sample_pos(cid, Some(drive_id), t4, 16002.40, 24, 20);
+    p_end1.elevation = None;
+    p_end1.ideal_battery_range_km = Some(Decimal::new(40073, 2));
+    p_end1.rated_battery_range_km = Some(Decimal::new(38463, 2));
+    batcher.enqueue(p_end1).await.unwrap();
+
+    let mut p_end2 = sample_pos(cid, Some(drive_id), t4, 16002.50, 0, 20);
+    p_end2.elevation = None;
+    p_end2.latitude = Decimal::new(31250416, 6);
+    p_end2.ideal_battery_range_km = Some(Decimal::new(39992, 2));
+    p_end2.rated_battery_range_km = Some(Decimal::new(38383, 2));
+    batcher.enqueue(p_end2).await.unwrap();
+
+    batcher.flush().await.unwrap();
+
+    let outcome = close_drive(&pool, drive_id).await.unwrap();
+    let CloseDriveOutcome::Closed(closed) = outcome else {
+        panic!("expected closed drive");
+    };
+    assert_eq!(closed.start_ideal_range_km, Some(Decimal::new(40234, 2)));
+    assert_eq!(closed.end_ideal_range_km, Some(Decimal::new(39992, 2)));
+    assert_eq!(closed.start_rated_range_km, Some(Decimal::new(38624, 2)));
+    assert_eq!(closed.end_rated_range_km, Some(Decimal::new(38383, 2)));
+    assert!((closed.start_km.unwrap() - 16000.00).abs() < 1e-6);
+    assert!((closed.end_km.unwrap() - 16002.50).abs() < 1e-6);
+    assert!((closed.distance.unwrap() - 2.50).abs() < 1e-6);
+    assert_eq!(closed.ascent, Some(20));
+    assert_eq!(closed.descent, Some(10));
+
+    pool.close().await;
+}

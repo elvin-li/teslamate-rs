@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api, Geofence, TariffRuleInput } from '../lib/api';
-import { useLiveSummaries } from '../lib/liveStore';
+import { getLiveSummariesSnapshot } from '../lib/liveStore';
 import { OsmMap } from '../components/GrafanaWidgets';
 import { Lang, t } from '../lib/i18n';
 
@@ -59,8 +59,7 @@ function normalizeGeofence(g: Geofence): Geofence {
 
 export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, onUpdated }: Props) {
   const normalizedGeofences = useMemo(() => geofences.map(normalizeGeofence), [geofences]);
-  const summaries = useLiveSummaries();
-  const firstSummary = Object.values(summaries)[0];
+  const firstSummary = Object.values(getLiveSummariesSnapshot())[0];
   const [editId, setEditId] = useState<number | null>(null);
   const [form, setForm] = useState<Omit<Geofence, 'id'>>(() => ({
     ...EMPTY_FORM,
