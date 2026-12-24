@@ -1627,7 +1627,15 @@ pub async fn get_year_review(
         })
         .collect();
 
-    let split_sql = if apply_place_overrides {
+    let has_place_overrides = if apply_place_overrides {
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.tm_place_overrides') IS NOT NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let split_sql = if has_place_overrides {
         "SELECT
             CASE
                 WHEN ov.charge_category IS NOT NULL AND ov.charge_category <> 'auto' THEN ov.charge_category

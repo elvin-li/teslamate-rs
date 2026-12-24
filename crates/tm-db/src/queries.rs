@@ -1117,22 +1117,37 @@ pub(crate) async fn complete_charging_process_with_energy_used<'c>(
             && (cpu.is_some() || fee.is_some())
         {
             let unit_cost = match (billing, cpu) {
-                (BillingType::PerKwh, Some(rate)) => effective_kwh.and_then(|e| e.checked_mul(rate)),
-                (BillingType::PerMinute, Some(rate)) => {
-                    dur_min.and_then(|m| Decimal::from(m).checked_mul(rate))
-                }
-                _ => None,
+                (BillingType::PerKwh, Some(rate)) => match effective_kwh {
+                    Some(e) => match e.checked_mul(rate) {
+                        Some(v) => Some(v),
+                        None => {
+                            tracing::warn!(geofence_id = gid, "geofence PerKwh cost overflow; leaving cost unset");
+                            None
+                        }
+                    },
+                    None => Some(Decimal::ZERO),
+                },
+                (BillingType::PerMinute, Some(rate)) => match dur_min {
+                    Some(m) => match Decimal::from(m).checked_mul(rate) {
+                        Some(v) => Some(v),
+                        None => {
+                            tracing::warn!(geofence_id = gid, "geofence PerMinute cost overflow; leaving cost unset");
+                            None
+                        }
+                    },
+                    None => Some(Decimal::ZERO),
+                },
+                _ => Some(Decimal::ZERO),
             };
             let eff_fee = if has_activity {
                 fee.unwrap_or(Decimal::ZERO)
             } else {
                 Decimal::ZERO
             };
-            let total = unit_cost
-                .unwrap_or(Decimal::ZERO)
-                .checked_add(eff_fee)
-                .unwrap_or(Decimal::MAX);
-            cost = Some(total.round_dp(2));
+            if let Some(uc) = unit_cost {
+                let total = uc.checked_add(eff_fee).unwrap_or(Decimal::MAX);
+                cost = Some(total.round_dp(2));
+            }
         }
     } else if cost.is_none() && free_sc && is_supercharger {
         cost = Some(Decimal::ZERO);

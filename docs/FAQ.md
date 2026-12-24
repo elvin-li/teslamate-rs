@@ -20,7 +20,7 @@ Quick jump: [General & Compatibility](#1-general--compatibility) · [Battery, Sl
 <details>
 <summary><strong>Does it modify my official TeslaMate database? Can I roll back safely?</strong></summary>
 
-Yes — rollback is 100% lossless at any time. TeslaMate-RS does **not** alter any official TeslaMate table and does **not** create `_sqlx_migrations`. It only creates three additive helper tables (`tm_accounts`, `tm_car_accounts`, `tm_geofence_tariffs`) that official TeslaMate ignores. Simply stop `teslamate-rs` and start the official `teslamate` + `grafana` containers against the same database and `ENCRYPTION_KEY`.
+Yes — rollback is 100% lossless at any time. TeslaMate-RS does **not** alter any official TeslaMate table and does **not** create `_sqlx_migrations`. It only creates 14 additive `tm_*` helper tables (`7` in `public` + `7` in `private`) that official TeslaMate ignores. Simply stop `teslamate-rs` and start the official `teslamate` + `grafana` containers against the same database and `ENCRYPTION_KEY`.
 
 </details>
 

@@ -241,7 +241,7 @@ pub async fn update_account(
              enabled = COALESCE($6, enabled),
              is_primary = COALESCE($7, is_primary),
              last_error = CASE WHEN $5 IS NOT NULL THEN NULL ELSE last_error END,
-             updated_at = NOW() AT TIME ZONE 'UTC'
+             updated_at = CASE WHEN $4 IS NOT NULL OR $5 IS NOT NULL THEN NOW() AT TIME ZONE 'UTC' ELSE updated_at END
          WHERE id = $1
          RETURNING {ACCOUNT_COLS}"
     );

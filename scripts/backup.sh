@@ -13,6 +13,7 @@ ENV_FILE_EXPLICIT=0
 INCLUDE_ENV=0
 TMP_FILE=""
 TMP_RC_FILE=""
+TMP_PGPASS=""
 
 cleanup() {
   if [ -n "${TMP_FILE:-}" ] && [ -f "${TMP_FILE:-}" ]; then
@@ -20,6 +21,9 @@ cleanup() {
   fi
   if [ -n "${TMP_RC_FILE:-}" ] && [ -f "${TMP_RC_FILE:-}" ]; then
     rm -f "$TMP_RC_FILE"
+  fi
+  if [ -n "${TMP_PGPASS:-}" ] && [ -f "${TMP_PGPASS:-}" ]; then
+    rm -f "$TMP_PGPASS"
   fi
 }
 trap cleanup EXIT
@@ -226,46 +230,53 @@ else
   [ -n "$PG_DUMP_EXE" ] || { echo "Error: pg_dump not found (and no running Docker 'database' container)." >&2; exit 1; }
   echo "Dumping PostgreSQL via ${PG_DUMP_EXE}..."
   if [ -n "$ENV_DATABASE_URL" ]; then
-    # Pass connection URI via stdin/env instead of argv so passwords never leak in `ps`.
-    # Parse simple postgres://user:pass@host:port/db or fall back to PGSERVICE-free URI env.
-    if (
-      export PG_DUMP_URI="$ENV_DATABASE_URL"
-      parsed=$(awk 'BEGIN {
-        u = ENVIRON["PG_DUMP_URI"]
-        sub(/^postgres(ql)?:\/\//, "", u)
-        q = index(u, "?"); if (q > 0) u = substr(u, 1, q - 1)
-        at = index(u, "@")
-        if (at > 0) {
-          creds = substr(u, 1, at - 1); rest = substr(u, at + 1)
-          c = index(creds, ":")
-          if (c > 0) { user = substr(creds, 1, c - 1); pass = substr(creds, c + 1) } else { user = creds }
-        } else { rest = u }
-        sl = index(rest, "/")
-        if (sl > 0) { hp = substr(rest, 1, sl - 1); db = substr(rest, sl + 1) } else { hp = rest }
-        co = index(hp, ":")
-        if (co > 0) { host = substr(hp, 1, co - 1); port = substr(hp, co + 1) } else { host = hp }
-        printf "%s\t%s\t%s\t%s\t%s", user, pass, host, port, db
-      }')
-      IFS="$(printf '\t')" read -r u_user u_pass u_host u_port u_db <<EOF_URI
-$parsed
-EOF_URI
-      case "$u_pass" in
-        *%*) ;;
-        *)
-          [ -n "$u_user" ] && export PGUSER="$u_user"
-          [ -n "$u_pass" ] && export PGPASSWORD="$u_pass"
-          [ -n "$u_host" ] && export PGHOST="$u_host"
-          [ -n "$u_port" ] && export PGPORT="$u_port"
-          [ -n "$u_db" ] && export PGDATABASE="$u_db"
-          exec "$PG_DUMP_EXE"
-          ;;
-      esac
-      exec "$PG_DUMP_EXE" "$PG_DUMP_URI"
-    ); then
-      printf '0\n' > "$TMP_RC_FILE"
+    # Keep credentials out of argv (`ps`) while preserving IPv6 hosts, omitted ports,
+    # percent-encoded passwords, and SSL query parameters via a mode-0600 PGPASSFILE.
+    SAFE_URI="$ENV_DATABASE_URL"
+    if command -v python3 >/dev/null 2>&1; then
+      TMP_PGPASS=$(mktemp)
+      chmod 600 "$TMP_PGPASS"
+      SAFE_URI=$(PG_DUMP_URI="$ENV_DATABASE_URL" PGPASS_OUT="$TMP_PGPASS" python3 - <<'PY'
+import os, urllib.parse
+u = urllib.parse.urlsplit(os.environ["PG_DUMP_URI"])
+if u.password is not None:
+    host = u.hostname or "*"
+    port = str(u.port) if u.port else "*"
+    db = u.path.lstrip("/") or "*"
+    user = urllib.parse.unquote(u.username or "*")
+    pw = urllib.parse.unquote(u.password).replace("\\", "\\\\").replace(":", "\\:")
+    with open(os.environ["PGPASS_OUT"], "w") as f:
+        f.write(f"{host}:{port}:{db}:{user}:{pw}\n")
+    netloc = f"{urllib.parse.quote(user, safe='')}@" if u.username else ""
+    h_fmt = f"[{host}]" if ":" in host else host
+    netloc += h_fmt + (f":{u.port}" if u.port else "")
+    print(urllib.parse.urlunsplit((u.scheme, netloc, u.path, u.query, u.fragment)))
+else:
+    print(os.environ["PG_DUMP_URI"])
+PY
+)
+      if [ -s "$TMP_PGPASS" ]; then
+        if PGPASSFILE="$TMP_PGPASS" "$PG_DUMP_EXE" "$SAFE_URI"; then
+          printf '0\n' > "$TMP_RC_FILE"
+        else
+          printf '%s\n' "$?" > "$TMP_RC_FILE"
+        fi | gzip -9 > "$TMP_FILE"
+      else
+        if "$PG_DUMP_EXE" "$SAFE_URI"; then
+          printf '0\n' > "$TMP_RC_FILE"
+        else
+          printf '%s\n' "$?" > "$TMP_RC_FILE"
+        fi | gzip -9 > "$TMP_FILE"
+      fi
+      rm -f "$TMP_PGPASS"
+      TMP_PGPASS=""
     else
-      printf '%s\n' "$?" > "$TMP_RC_FILE"
-    fi | gzip -9 > "$TMP_FILE"
+      if "$PG_DUMP_EXE" "$ENV_DATABASE_URL"; then
+        printf '0\n' > "$TMP_RC_FILE"
+      else
+        printf '%s\n' "$?" > "$TMP_RC_FILE"
+      fi | gzip -9 > "$TMP_FILE"
+    fi
   else
     if PGPASSWORD="$DB_PASS" "$PG_DUMP_EXE" -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" "$DB_NAME"; then
       printf '0\n' > "$TMP_RC_FILE"

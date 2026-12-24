@@ -799,6 +799,7 @@ async fn run_vehicle_actor(
                     None => std::future::pending::<()>().await,
                 }
             } => {
+                let mut flush_failed_this_tick = false;
                 if batcher.should_flush(Instant::now()) {
                     match batcher.flush().await {
                         Ok(_) => {
@@ -806,6 +807,7 @@ async fn run_vehicle_actor(
                             batch_flush_backoff_until = None;
                         }
                         Err(e) => {
+                            flush_failed_this_tick = true;
                             batch_flush_failures = batch_flush_failures.saturating_add(1);
                             let backoff_secs = (2u64 << batch_flush_failures.saturating_sub(1).min(4)).min(30);
                             batch_flush_backoff_until =
@@ -819,7 +821,9 @@ async fn run_vehicle_actor(
                         }
                     }
                 }
-                while let Some(&did) = pending_close_drives.front() {
+                while !flush_failed_this_tick
+                    && let Some(&did) = pending_close_drives.front()
+                {
                     if let Err(e) = batcher.flush().await {
                         batch_flush_failures = batch_flush_failures.saturating_add(1);
                         let backoff_secs = (2u64 << batch_flush_failures.saturating_sub(1).min(4)).min(30);

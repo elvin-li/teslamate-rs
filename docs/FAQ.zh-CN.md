@@ -20,7 +20,7 @@
 <details>
 <summary><strong>会修改官方原版库结构吗？切过来之后还能安全回滚吗？</strong></summary>
 
-**可以随时 100% 无损回滚**。TeslaMate-RS 绝不修改任何官方表结构，也不会建立 `_sqlx_migrations`。它仅增加 3 张带 `tm_` 前缀的隔离辅助表（`tm_accounts`、`tm_car_accounts`、`tm_geofence_tariffs`），官方容器完全不受影响。停掉 `teslamate-rs` 并重新启动官方 `teslamate` + `grafana`（使用同一个数据库与 `ENCRYPTION_KEY`）即可无缝切回。
+**可以随时 100% 无损回滚**。TeslaMate-RS 绝不修改任何官方表结构，也不会建立 `_sqlx_migrations`。它仅增加 14 张带 `tm_` 前缀的隔离辅助表（`public` 下 7 张 + `private` 下 7 张），官方容器完全不受影响。停掉 `teslamate-rs` 并重新启动官方 `teslamate` + `grafana`（使用同一个数据库与 `ENCRYPTION_KEY`）即可无缝切回。
 
 </details>
 

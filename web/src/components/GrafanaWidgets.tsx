@@ -566,17 +566,42 @@ function loadOsmMap() {
 
 export function OsmMap(props: OsmMapProps) {
   const [Comp, setComp] = useState<ComponentType<OsmMapProps> | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let alive = true;
+    setFailed(false);
     loadOsmMap()
       .then((m) => {
         if (alive) setComp(() => m.default);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (alive) setFailed(true);
+      });
     return () => {
       alive = false;
     };
-  }, []);
+  }, [attempt]);
+  if (failed) {
+    return (
+      <div
+        class="tm-osm-map-wrap is-flex is-align-items-center is-justify-content-center"
+        style={
+          props.fillParent
+            ? { minHeight: `${props.height ?? 175}px`, height: '100%', flex: 1 }
+            : { height: `${props.height ?? 175}px`, flex: 1 }
+        }
+      >
+        <button
+          type="button"
+          class="button is-small is-light"
+          onClick={() => setAttempt((n) => n + 1)}
+        >
+          Retry map
+        </button>
+      </div>
+    );
+  }
   if (!Comp) {
     return (
       <div
