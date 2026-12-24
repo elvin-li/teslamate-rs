@@ -1218,37 +1218,39 @@ pub async fn delete_journey(pool: &PgPool, journey_id: i32) -> Result<bool> {
 }
 
 pub async fn get_journey_route(pool: &PgPool, journey_id: i32) -> Result<JourneyRoute> {
-    let drives_meta: Vec<(i32, i16, NaiveDateTime, Option<NaiveDateTime>)> = sqlx::query_as(
-        "SELECT d.id, d.car_id, d.start_date, d.end_date
+    let rows: Vec<(i32, f64, f64)> = sqlx::query_as(
+        "SELECT d.id, p.latitude::float8, p.longitude::float8
          FROM public.tm_journey_drives jd
          JOIN public.drives d ON d.id = jd.drive_id
+         JOIN public.positions p
+           ON p.drive_id = d.id
+          AND p.car_id = d.car_id
+          AND p.date >= d.start_date - INTERVAL '1 day'
+          AND (d.end_date IS NULL OR p.date <= d.end_date + INTERVAL '1 hour')
          WHERE jd.journey_id = $1
-         ORDER BY d.start_date ASC, d.id ASC",
+           AND p.latitude IS NOT NULL
+           AND p.longitude IS NOT NULL
+         ORDER BY d.start_date ASC, d.id ASC, p.date ASC, p.id ASC",
     )
     .bind(journey_id)
     .fetch_all(pool)
     .await?;
 
-    let mut segments = Vec::with_capacity(drives_meta.len());
+    let mut grouped: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut cur_did: Option<i32> = None;
+    for (did, lat, lon) in rows {
+        if cur_did != Some(did) {
+            cur_did = Some(did);
+            grouped.push(Vec::new());
+        }
+        if let Some(pts) = grouped.last_mut() {
+            pts.push((lat, lon));
+        }
+    }
+
+    let mut segments = Vec::with_capacity(grouped.len());
     let mut stops = Vec::new();
-    for (did, car_id, start_date, end_date) in drives_meta {
-        let pts: Vec<(f64, f64)> = sqlx::query_as(
-            "SELECT latitude::float8, longitude::float8
-             FROM public.positions
-             WHERE car_id = $2
-               AND date >= $3 - INTERVAL '1 day'
-               AND ($4::timestamp IS NULL OR date <= $4 + INTERVAL '1 hour')
-               AND drive_id = $1
-               AND latitude IS NOT NULL
-               AND longitude IS NOT NULL
-             ORDER BY date ASC, id ASC",
-        )
-        .bind(did)
-        .bind(car_id)
-        .bind(start_date)
-        .bind(end_date)
-        .fetch_all(pool)
-        .await?;
+    for pts in grouped {
         if pts.is_empty() {
             continue;
         }

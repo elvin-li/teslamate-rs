@@ -75,8 +75,8 @@ function withThemeTooltip(
       ...(tip?.axisPointer || {}),
     },
     extraCssText: isDark
-      ? 'box-shadow: 0 12px 28px rgba(0,0,0,0.52); border-radius: 10px; max-width: 360px; font-variant-numeric: tabular-nums; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);'
-      : 'box-shadow: 0 12px 28px rgba(15,23,42,0.14); border-radius: 10px; max-width: 360px; font-variant-numeric: tabular-nums; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);',
+      ? 'box-shadow: 0 12px 28px rgba(0,0,0,0.52); border-radius: 10px; max-width: 360px; font-variant-numeric: tabular-nums;'
+      : 'box-shadow: 0 12px 28px rgba(15,23,42,0.14); border-radius: 10px; max-width: 360px; font-variant-numeric: tabular-nums;',
     textStyle: {
       color: text,
       fontSize: 12,

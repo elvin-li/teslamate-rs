@@ -395,6 +395,7 @@ pub async fn list_geofences(pool: &PgPool) -> Result<Vec<GeofenceRow>> {
 /// (never scanning `public.positions` directly), clears non-manual stale costs on charges
 /// whose geofence changed, and backfills flat-rate `cost` on completed unpriced charges.
 pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
+    crate::tariffs::ensure_manual_charge_costs_table(pool).await?;
     let has_geofences: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.geofences WHERE radius > 0)")
             .fetch_one(pool)

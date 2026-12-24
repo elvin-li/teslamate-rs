@@ -195,10 +195,11 @@ pub fn create_backup_blocking(
         .spawn()
         .map_err(|e| format!("failed to spawn pg_dump: {e}"))?;
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "pg_dump stdout unavailable".to_owned())?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("pg_dump stdout unavailable".to_owned());
+    };
     let stderr_thread = child.stderr.take().map(|se| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -243,6 +244,9 @@ pub fn create_backup_blocking(
         Ok(())
     })();
 
+    if write_res.is_err() {
+        let _ = child.kill();
+    }
     let status = child
         .wait()
         .map_err(|e| format!("failed waiting on pg_dump: {e}"))?;

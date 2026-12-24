@@ -1454,7 +1454,8 @@ export interface GrafanaQueryResponse {
 
 export const grafanaApi = {
   list: () => req<GrafanaDashboardListItem[]>('/api/grafana/dashboards'),
-  get: (uid: string) => req<NormalizedDashboard>(`/api/grafana/dashboards/${encodeURIComponent(uid)}`),
+  get: (uid: string, signal?: AbortSignal) =>
+    req<NormalizedDashboard>(`/api/grafana/dashboards/${encodeURIComponent(uid)}`, { signal }),
   query: (
     uid: string,
     body: {

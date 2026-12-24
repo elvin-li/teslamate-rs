@@ -78,6 +78,7 @@ pub struct AppState {
     pub summaries: Arc<RwLock<HashMap<i16, VehicleSummary>>>,
     pub ws_tx: broadcast::Sender<String>,
     pub mqtt_tx: Option<mpsc::Sender<VehicleSummary>>,
+    pub mqtt_units_tx: watch::Sender<(String, String, String)>,
     pub mqtt_status: Arc<tm_io::MqttStatus>,
     pub car_cmds: Arc<RwLock<HashMap<i16, mpsc::Sender<CarActorCmd>>>>,
     pub account_locks: Arc<tokio::sync::Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>>,
@@ -97,7 +98,7 @@ pub struct AppState {
     pub feature_prefs: Arc<RwLock<tm_db::extensions::FeaturePrefs>>,
     pub pair_limiter: Arc<tokio::sync::Mutex<crate::device_auth::PairingRateLimiter>>,
     pub verified_tokens: crate::device_auth::VerifiedTokenCache,
-    pub weather_inflight: tokio::sync::Mutex<HashSet<(i32, i32, NaiveDateTime)>>,
+    pub weather_inflight: std::sync::Mutex<HashSet<(i32, i32, NaiveDateTime)>>,
 }
 
 impl AppState {
@@ -149,7 +150,9 @@ impl AppState {
                 }
                 *self.geofences.write().await = list;
                 for sum in changed_summaries {
-                    if let Ok(json) = serde_json::to_string(&sum) {
+                    if self.ws_tx.receiver_count() > 0
+                        && let Ok(json) = serde_json::to_string(&sum)
+                    {
                         let _ = self.ws_tx.send(json);
                     }
                     if let Some(ref tx) = self.mqtt_tx {
@@ -1264,13 +1267,17 @@ async fn run_vehicle_actor(
                                 );
                                 machine_state.active_drive_id = Some(did);
                                 if let Some(frame) = initial_frame {
-                                    if let Some(pos) = build_stream_position(car.id, Some(did), &frame) {
-                                        let _ = batcher.enqueue(pos).await;
+                                    if let Some(pos) = build_stream_position(car.id, Some(did), &frame)
+                                        && let Err(e) = batcher.enqueue(pos).await
+                                    {
+                                        warn!(car_id = car.id, drive_id = did, error = %e, "failed to enqueue initial stream drive position");
                                     }
                                 } else if let Some(pos) =
                                     build_position(car.id, Some(did), &last_data, &app.srtm, use_srtm)
                                 {
-                                    let _ = batcher.enqueue(pos).await;
+                                    if let Err(e) = batcher.enqueue(pos).await {
+                                        warn!(car_id = car.id, drive_id = did, error = %e, "failed to enqueue initial drive position");
+                                    }
                                 } else if last_data.is_some() {
                                     warn!(car_id = car.id, drive_id = did, "skipping initial drive position: vehicle_data has no coordinates");
                                 }
@@ -1289,18 +1296,24 @@ async fn run_vehicle_actor(
                         if let Some(pos) =
                             build_position(car.id, drive_id, &last_data, &app.srtm, use_srtm)
                         {
-                            let _ = batcher.enqueue(pos).await;
+                            if let Err(e) = batcher.enqueue(pos).await {
+                                warn!(car_id = car.id, ?drive_id, error = %e, "failed to enqueue position");
+                            }
                         } else if last_data.is_some() {
                             warn!(car_id = car.id, ?drive_id, "skipping position record: vehicle_data has no coordinates");
                         }
                     }
                     Effect::RecordStreamPosition { drive_id, frame } => {
-                        if let Some(pos) = build_stream_position(car.id, drive_id, &frame) {
-                            let _ = batcher.enqueue(pos).await;
+                        if let Some(pos) = build_stream_position(car.id, drive_id, &frame)
+                            && let Err(e) = batcher.enqueue(pos).await
+                        {
+                            warn!(car_id = car.id, ?drive_id, error = %e, "failed to enqueue stream position");
                         }
                     }
                     Effect::FlushPositions => {
-                        let _ = batcher.flush().await;
+                        if let Err(e) = batcher.flush().await {
+                            warn!(car_id = car.id, error = %e, "position batch flush failed");
+                        }
                     }
                     Effect::CloseDrive { drive_id } => {
                         if let Err(e) = batcher.flush().await {
@@ -1562,7 +1575,9 @@ async fn run_vehicle_actor(
                             .write()
                             .await
                             .insert(car.id, summary.clone());
-                        if let Ok(json) = serde_json::to_string(&summary) {
+                        if app.ws_tx.receiver_count() > 0
+                            && let Ok(json) = serde_json::to_string(&summary)
+                        {
                             let _ = app.ws_tx.send(json);
                         }
                         if let Some(ref tx) = app.mqtt_tx {
@@ -2110,7 +2125,7 @@ fn gcj02_to_wgs84(lat: f64, lon: f64) -> (f64, f64) {
     }
     let mut wlat = lat;
     let mut wlon = lon;
-    for _ in 0..3 {
+    for _ in 0..4 {
         let (glat, glon) = wgs84_to_gcj02(wlat, wlon);
         wlat += lat - glat;
         wlon += lon - glon;
@@ -2344,6 +2359,7 @@ mod tests {
         let srtm = tm_io::SrtmReader::new(None);
         let (shutdown_tx, _) = watch::channel(false);
         let (ws_tx, _) = tokio::sync::broadcast::channel(8);
+        let (mqtt_units_tx, _) = watch::channel(("km".to_owned(), "C".to_owned(), "bar".to_owned()));
         let app = Arc::new(AppState {
             config: cfg,
             pool: pool.clone(),
@@ -2358,6 +2374,7 @@ mod tests {
             summaries: Arc::new(RwLock::new(HashMap::new())),
             ws_tx,
             mqtt_tx: None,
+            mqtt_units_tx,
             mqtt_status: Arc::new(tm_io::MqttStatus::disabled("localhost".to_owned(), 1883, false)),
             car_cmds: Arc::new(RwLock::new(HashMap::new())),
             account_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -2385,7 +2402,7 @@ mod tests {
                 crate::device_auth::PairingRateLimiter::default(),
             )),
             verified_tokens: crate::device_auth::VerifiedTokenCache::default(),
-            weather_inflight: tokio::sync::Mutex::new(HashSet::new()),
+            weather_inflight: std::sync::Mutex::new(HashSet::new()),
         });
 
         let (tx, mut rx) = mpsc::channel(4);

@@ -111,9 +111,9 @@ pub struct DriveGpxPoint {
 pub async fn get_drive_gpx_meta(
     pool: &PgPool,
     drive_id: i32,
-) -> Result<Option<(i16, NaiveDateTime)>> {
-    let row: Option<(i16, NaiveDateTime)> =
-        sqlx::query_as("SELECT car_id, start_date FROM public.drives WHERE id = $1")
+) -> Result<Option<(i16, NaiveDateTime, Option<NaiveDateTime>)>> {
+    let row: Option<(i16, NaiveDateTime, Option<NaiveDateTime>)> =
+        sqlx::query_as("SELECT car_id, start_date, end_date FROM public.drives WHERE id = $1")
             .bind(drive_id)
             .fetch_optional(pool)
             .await?;
@@ -125,6 +125,7 @@ pub async fn fetch_drive_gpx_page(
     drive_id: i32,
     car_id: i16,
     start_date: NaiveDateTime,
+    end_date: Option<NaiveDateTime>,
     after: Option<(NaiveDateTime, i32)>,
     limit: i64,
 ) -> Result<Vec<DriveGpxPoint>> {
@@ -146,6 +147,7 @@ pub async fn fetch_drive_gpx_page(
          FROM public.positions p
          WHERE p.car_id = $1
            AND p.date >= $2 - INTERVAL '1 day'
+           AND ($7::timestamp IS NULL OR p.date <= $7 + INTERVAL '1 hour')
            AND p.drive_id = $3
            AND ($4::timestamp IS NULL OR (p.date, p.id) > ($4, $5))
          ORDER BY p.date ASC, p.id ASC
@@ -157,6 +159,7 @@ pub async fn fetch_drive_gpx_page(
     .bind(after_date)
     .bind(after_id)
     .bind(limit)
+    .bind(end_date)
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -766,6 +769,7 @@ pub async fn update_charge_cost_opt(
     cost_per_kwh: Option<Decimal>,
     clear: bool,
 ) -> Result<Option<Decimal>> {
+    crate::tariffs::ensure_manual_charge_costs_table(pool).await?;
     let existing: Option<(Option<Decimal>, Option<Decimal>)> = sqlx::query_as(
         "SELECT charge_energy_used, charge_energy_added FROM public.charging_processes WHERE id = $1",
     )

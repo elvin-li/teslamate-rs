@@ -228,13 +228,31 @@ export function renderShareCardCanvas(data: ShareCardData): HTMLCanvasElement {
 }
 
 function wrapText(ctx: CanvasRenderingContext2D, text: string, maxW: number): string[] {
-  const words = text.split(/\s+/);
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [text];
   const lines: string[] = [];
   let cur = '';
+  const pushOversizedToken = (token: string) => {
+    for (const ch of Array.from(token)) {
+      const next = cur + ch;
+      if (cur && ctx.measureText(next).width > maxW) {
+        lines.push(cur);
+        cur = ch;
+      } else {
+        cur = next;
+      }
+    }
+  };
   for (const w of words) {
     const cand = cur ? `${cur} ${w}` : w;
     if (ctx.measureText(cand).width <= maxW) {
       cur = cand;
+    } else if (ctx.measureText(w).width > maxW) {
+      if (cur) {
+        lines.push(cur);
+        cur = '';
+      }
+      pushOversizedToken(w);
     } else {
       if (cur) lines.push(cur);
       cur = w;

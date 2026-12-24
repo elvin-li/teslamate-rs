@@ -928,7 +928,7 @@ export function HomeView({
                     : homeErr
                     ? t(lang, 'common.load_failed')
                     : hasSummary
-                    ? t(lang, 'home.kpi_charge_sub', { cost: lang === 'zh' ? `¥ ${totalCost.toFixed(2)}` : totalCost.toFixed(2) })
+                    ? t(lang, 'home.kpi_charge_sub', { cost: totalCost.toFixed(2) })
                     : '—'}
                 </div>
               </div>
@@ -1267,9 +1267,7 @@ export function HomeView({
                             <strong>+{added.toFixed(1)} kWh</strong>
                             <span>
                               {!Number.isNaN(cost) && c.cost != null
-                                ? lang === 'zh'
-                                  ? `¥ ${cost.toFixed(2)}`
-                                  : cost.toFixed(2)
+                                ? cost.toFixed(2)
                                 : c.charger_type}
                             </span>
                           </div>

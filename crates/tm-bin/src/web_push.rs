@@ -316,6 +316,10 @@ pub async fn send_push_to_all(
     let Ok(json_bytes) = serde_json::to_vec(payload) else {
         return Vec::new();
     };
+    let pkcs8_arc = std::sync::Arc::new(pkcs8_der);
+    let pub_b64_arc = std::sync::Arc::new(pub_b64);
+    let subject_arc = std::sync::Arc::new(subject);
+    let json_arc = std::sync::Arc::new(json_bytes);
     let now_unix = Utc::now().timestamp();
     let mut results = Vec::new();
 
@@ -386,10 +390,25 @@ pub async fn send_push_to_all(
             }
         };
 
-        let body = match encrypt_aes128gcm(&ua_pub, &auth, &json_bytes) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = mark_push_sub_result(&state.pool, sub.id, false, Some(&e), false).await;
+        let pkcs8_c = std::sync::Arc::clone(&pkcs8_arc);
+        let pub_b64_c = std::sync::Arc::clone(&pub_b64_arc);
+        let subject_c = std::sync::Arc::clone(&subject_arc);
+        let json_c = std::sync::Arc::clone(&json_arc);
+        let url_c = url.clone();
+        let crypto_res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), (bool, String)> {
+            let body = encrypt_aes128gcm(&ua_pub, &auth, &json_c).map_err(|e| (true, e))?;
+            let auth_hdr = build_vapid_auth_header(&pkcs8_c, &pub_b64_c, &url_c, &subject_c, now_unix)
+                .map_err(|e| (false, e))?;
+            Ok((body, auth_hdr))
+        })
+        .await;
+
+        let (body, auth_hdr) = match crypto_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err((mark_sub, e))) => {
+                if mark_sub {
+                    let _ = mark_push_sub_result(&state.pool, sub.id, false, Some(&e), false).await;
+                }
                 results.push(PushDeliveryResult {
                     sub_id: sub.id,
                     ok: false,
@@ -398,15 +417,12 @@ pub async fn send_push_to_all(
                 });
                 continue;
             }
-        };
-        let auth_hdr = match build_vapid_auth_header(&pkcs8_der, &pub_b64, &url, &subject, now_unix) {
-            Ok(h) => h,
             Err(e) => {
                 results.push(PushDeliveryResult {
                     sub_id: sub.id,
                     ok: false,
                     status: None,
-                    error: Some(e),
+                    error: Some(format!("push crypto task failed: {e}")),
                 });
                 continue;
             }

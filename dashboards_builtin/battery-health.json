@@ -658,7 +658,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT GREATEST(0, 100.0 - (('$aux'::json ->> 'CurrentCapacity')::float * 100.0 / ('$aux'::json ->> 'UsableNew')::float))\nWHERE ('$aux'::json ->> 'UsableNew') IS NOT NULL\n\n",
+          "rawSql": "SELECT GREATEST(0, 100.0 - (('$aux'::json ->> 'CurrentCapacity')::float * 100.0 / NULLIF(('$aux'::json ->> 'UsableNew')::float, 0)))\nWHERE ('$aux'::json ->> 'UsableNew') IS NOT NULL\n\n",
           "refId": "A",
           "sql": {
             "columns": [
@@ -760,7 +760,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT  \n  LEAST(100, (100 - GREATEST(0, 100.0 - (('$aux'::json ->> 'CurrentCapacity')::float * 100.0 / ('$aux'::json ->> 'UsableNew')::float)))) as \"Battery Health (%)\"\nWHERE ('$aux'::json ->> 'UsableNew') IS NOT NULL\n  \n",
+          "rawSql": "SELECT  \n  LEAST(100, (100 - GREATEST(0, 100.0 - (('$aux'::json ->> 'CurrentCapacity')::float * 100.0 / NULLIF(('$aux'::json ->> 'UsableNew')::float, 0))))) as \"Battery Health (%)\"\nWHERE ('$aux'::json ->> 'UsableNew') IS NOT NULL\n  \n",
           "refId": "A",
           "sql": {
             "columns": [
@@ -917,7 +917,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n\tfloor(sum(charge_energy_added) / ('$aux'::json ->> 'UsableNew')::float) AS \"# of Charging cycles\"\nFROM charging_processes WHERE car_id = $car_id AND charge_energy_added > 0.01",
+          "rawSql": "SELECT\n\tfloor(sum(charge_energy_added) / NULLIF(('$aux'::json ->> 'UsableNew')::float, 0)) AS \"# of Charging cycles\"\nFROM charging_processes WHERE car_id = $car_id AND charge_energy_added > 0.01",
           "refId": "# of Charging cycles",
           "sql": {
             "columns": [
@@ -1001,7 +1001,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\r\n\tSUM(charge_energy_added) / SUM(greatest(charge_energy_added, charge_energy_used)) AS \"Charging Efficiency\"\r\nFROM\r\n\tcharging_processes\r\nWHERE\r\n\tcar_id = $car_id AND charge_energy_added > 0.01\r\n",
+          "rawSql": "SELECT\r\n\tSUM(charge_energy_added) / NULLIF(SUM(greatest(charge_energy_added, charge_energy_used)), 0) AS \"Charging Efficiency\"\r\nFROM\r\n\tcharging_processes\r\nWHERE\r\n\tcar_id = $car_id AND charge_energy_added > 0.01\r\n",
           "refId": "Charging Efficiency",
           "sql": {
             "columns": [
@@ -1594,7 +1594,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT convert_km(AVG(p.odometer)::numeric,'$length_unit') AS \"Odometer\",\n\tAVG(c.rated_battery_range_km * ('$aux'::json ->> 'RatedEfficiency')::float / c.usable_battery_level) AS \"kWh\",\n\tAVG(c.rated_battery_range_km * ('$aux'::json ->> 'RatedEfficiency')::float / c.usable_battery_level) * 100 / NULLIF(('$aux'::json ->> 'UsableNew')::float, 0) AS \"% of Usable (new)\",\n\tto_char(timezone('$__timezone', timezone('UTC', cp.end_date)), 'YYYY-MM-dd') AS \"Date\"\n\tFROM charging_processes cp\n\t\tCROSS JOIN LATERAL (\n\t\t\tSELECT rated_battery_range_km, usable_battery_level\n\t\t\tFROM charges\n\t\t\tWHERE charging_process_id = cp.id\n\t\t\t\tAND usable_battery_level > 0\n\t\t\t\tAND date <= cp.end_date\n\t\t\tORDER BY date DESC\n\t\t\tLIMIT 1\n\t\t) AS c\n\t\tINNER JOIN positions p ON p.id = cp.position_id\n\tWHERE cp.car_id = $car_id\n\t\tAND cp.end_date IS NOT NULL\n\t\tAND cp.charge_energy_added >= ('$aux'::json ->> 'RatedEfficiency')::float\n\tGROUP BY 4",
+          "rawSql": "SELECT convert_km(AVG(p.odometer)::numeric,'$length_unit') AS \"Odometer\",\n\tAVG(c.rated_battery_range_km * ('$aux'::json ->> 'RatedEfficiency')::float / NULLIF(c.usable_battery_level, 0)) AS \"kWh\",\n\tAVG(c.rated_battery_range_km * ('$aux'::json ->> 'RatedEfficiency')::float / NULLIF(c.usable_battery_level, 0)) * 100 / NULLIF(('$aux'::json ->> 'UsableNew')::float, 0) AS \"% of Usable (new)\",\n\tto_char(timezone('$__timezone', timezone('UTC', cp.end_date)), 'YYYY-MM-dd') AS \"Date\"\n\tFROM charging_processes cp\n\t\tCROSS JOIN LATERAL (\n\t\t\tSELECT rated_battery_range_km, usable_battery_level\n\t\t\tFROM charges\n\t\t\tWHERE charging_process_id = cp.id\n\t\t\t\tAND usable_battery_level > 0\n\t\t\t\tAND date <= cp.end_date\n\t\t\tORDER BY date DESC\n\t\t\tLIMIT 1\n\t\t) AS c\n\t\tINNER JOIN positions p ON p.id = cp.position_id\n\tWHERE cp.car_id = $car_id\n\t\tAND cp.end_date IS NOT NULL\n\t\tAND cp.charge_energy_added >= ('$aux'::json ->> 'RatedEfficiency')::float\n\tGROUP BY 4",
           "refId": "Projected Range",
           "sql": {
             "columns": [
@@ -1622,7 +1622,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  ROUND(MIN(convert_km(p.odometer::numeric,'$length_unit')),0) AS \"Odometer\",\n\tROUND(PERCENTILE_CONT(0.5) WITHIN GROUP(ORDER BY c.rated_battery_range_km * ('$aux'::json ->> 'RatedEfficiency')::float / c.usable_battery_level)::numeric,1) AS \"kWh\",\n\tto_char(timezone('$__timezone', timezone('UTC', cp.end_date)), 'YYYYMM') || CASE WHEN to_char(timezone('$__timezone', timezone('UTC', cp.end_date)), 'DD')::int <= 15 THEN '1' ELSE '2' END AS Title\n\tFROM charging_processes cp\n\t\tCROSS JOIN LATERAL (\n\t\t\tSELECT rated_battery_range_km, usable_battery_level\n\t\t\tFROM charges\n\t\t\tWHERE charging_process_id = cp.id\n\t\t\t\tAND usable_battery_level > 0\n\t\t\t\tAND date <= cp.end_date\n\t\t\tORDER BY date DESC\n\t\t\tLIMIT 1\n\t\t) AS c\n\t\tINNER JOIN positions p ON p.id = cp.position_id\n\tWHERE cp.car_id = $car_id\n\t\tAND cp.end_date IS NOT NULL\n\t\tAND cp.charge_energy_added >= ('$aux'::json ->> 'RatedEfficiency')::float\n\tGROUP BY 3",
+          "rawSql": "SELECT\n  ROUND(MIN(convert_km(p.odometer::numeric,'$length_unit')),0) AS \"Odometer\",\n\tROUND(PERCENTILE_CONT(0.5) WITHIN GROUP(ORDER BY c.rated_battery_range_km * ('$aux'::json ->> 'RatedEfficiency')::float / NULLIF(c.usable_battery_level, 0))::numeric,1) AS \"kWh\",\n\tto_char(timezone('$__timezone', timezone('UTC', cp.end_date)), 'YYYYMM') || CASE WHEN to_char(timezone('$__timezone', timezone('UTC', cp.end_date)), 'DD')::int <= 15 THEN '1' ELSE '2' END AS Title\n\tFROM charging_processes cp\n\t\tCROSS JOIN LATERAL (\n\t\t\tSELECT rated_battery_range_km, usable_battery_level\n\t\t\tFROM charges\n\t\t\tWHERE charging_process_id = cp.id\n\t\t\t\tAND usable_battery_level > 0\n\t\t\t\tAND date <= cp.end_date\n\t\t\tORDER BY date DESC\n\t\t\tLIMIT 1\n\t\t) AS c\n\t\tINNER JOIN positions p ON p.id = cp.position_id\n\tWHERE cp.car_id = $car_id\n\t\tAND cp.end_date IS NOT NULL\n\t\tAND cp.charge_energy_added >= ('$aux'::json ->> 'RatedEfficiency')::float\n\tGROUP BY 3",
           "refId": "Median",
           "sql": {
             "columns": [

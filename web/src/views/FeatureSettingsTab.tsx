@@ -41,6 +41,41 @@ const CARD_LABEL: Record<string, { zh: string; en: string }> = {
   activity: { zh: '近期行程与充电记录', en: 'Recent Drives & Charges' },
 };
 
+function Toggle({
+  label,
+  desc,
+  checked,
+  disabled = false,
+  onChange,
+}: {
+  label: string;
+  desc?: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (v: boolean) => void;
+}) {
+  const swId = useId();
+  return (
+    <div class="tm-feature-row">
+      <div>
+        <div class="has-text-weight-medium is-size-7">{label}</div>
+        {desc && <div class="is-size-7 has-text-grey">{desc}</div>}
+      </div>
+      <div class="field mb-0" style={{ flexShrink: 0 }}>
+        <input
+          id={swId}
+          type="checkbox"
+          class="switch is-rounded is-success"
+          disabled={disabled}
+          checked={checked}
+          onChange={(e) => onChange((e.target as HTMLInputElement).checked)}
+        />
+        <label for={swId} aria-label={label} />
+      </div>
+    </div>
+  );
+}
+
 export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox }: Props) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -136,39 +171,6 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
     }
   }
 
-  const Toggle = ({
-    label,
-    desc,
-    checked,
-    onChange,
-  }: {
-    label: string;
-    desc?: string;
-    checked: boolean;
-    onChange: (v: boolean) => void;
-  }) => {
-    const swId = useId();
-    return (
-      <div class="tm-feature-row">
-        <div>
-          <div class="has-text-weight-medium is-size-7">{label}</div>
-          {desc && <div class="is-size-7 has-text-grey">{desc}</div>}
-        </div>
-        <div class="field mb-0" style={{ flexShrink: 0 }}>
-          <input
-            id={swId}
-            type="checkbox"
-            class="switch is-rounded is-success"
-            disabled={busy}
-            checked={checked}
-            onChange={(e) => onChange((e.target as HTMLInputElement).checked)}
-          />
-          <label for={swId} aria-label={label} />
-        </div>
-      </div>
-    );
-  };
-
   const mcpOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:4000';
   const mcpSnippet = JSON.stringify(
     {
@@ -189,7 +191,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
       <p class="is-size-7 has-text-grey mb-0">{t(lang, 'feat.sub')}</p>
 
       <CollapsibleBox id="feat-repark" title={t(lang, 'feat.repark')} defaultOpen>
-        <Toggle
+        <Toggle disabled={busy}
           label={t(lang, 'feat.repark')}
           desc={t(lang, 'feat.repark_desc')}
           checked={prefs.repark_collapse_enabled}
@@ -225,17 +227,17 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
       </CollapsibleBox>
 
       <CollapsibleBox id="feat-home" title={t(lang, 'feat.home_widgets')} defaultOpen>
-        <Toggle
+        <Toggle disabled={busy}
           label={lang === 'zh' ? '24 小时时间轴弹窗' : '24h Day Timeline Drawer'}
           checked={prefs.home_day_timeline_enabled}
           onChange={(v) => patch({ home_day_timeline_enabled: v })}
         />
-        <Toggle
+        <Toggle disabled={busy}
           label={lang === 'zh' ? '首页温度与能耗分布卡' : 'Home Temperature & Efficiency Card'}
           checked={prefs.home_temp_card_enabled}
           onChange={(v) => patch({ home_temp_card_enabled: v })}
         />
-        <Toggle
+        <Toggle disabled={busy}
           label={lang === 'zh' ? '首页胎压偏低告警角标 + 快捷趋势入口' : 'TPMS Low-Pressure Alert & Shortcuts'}
           checked={prefs.home_tpms_alert_enabled}
           onChange={(v) => patch({ home_tpms_alert_enabled: v })}
@@ -284,28 +286,28 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
       </CollapsibleBox>
 
       <CollapsibleBox id="feat-modules" title={lang === 'zh' ? '分析与分享模块' : 'Analytics & Sharing Modules'} defaultOpen>
-        <Toggle
+        <Toggle disabled={busy}
           label={t(lang, 'feat.journeys')}
           desc={lang === 'zh' ? '位于「设置 → 高级 · 数据与云备份」数据维护子项目中。' : 'Available under Settings → Advanced · Data Maintenance.'}
           checked={prefs.journeys_enabled}
           onChange={(v) => patch({ journeys_enabled: v })}
         />
-        <Toggle
+        <Toggle disabled={busy}
           label={t(lang, 'feat.year_review')}
           checked={prefs.year_review_enabled}
           onChange={(v) => patch({ year_review_enabled: v })}
         />
-        <Toggle
+        <Toggle disabled={busy}
           label={t(lang, 'feat.places_custom')}
           checked={prefs.places_custom_enabled}
           onChange={(v) => patch({ places_custom_enabled: v })}
         />
-        <Toggle
+        <Toggle disabled={busy}
           label={t(lang, 'feat.weather')}
           checked={prefs.weather_enabled}
           onChange={(v) => patch({ weather_enabled: v })}
         />
-        <Toggle
+        <Toggle disabled={busy}
           label={t(lang, 'feat.share_cards')}
           checked={prefs.share_cards_enabled}
           onChange={(v) => patch({ share_cards_enabled: v })}
@@ -313,7 +315,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
       </CollapsibleBox>
 
       <CollapsibleBox id="feat-mcp" title={t(lang, 'feat.mcp')} defaultOpen={prefs.mcp_enabled}>
-        <Toggle
+        <Toggle disabled={busy}
           label={t(lang, 'feat.mcp')}
           desc={t(lang, 'feat.mcp_desc')}
           checked={prefs.mcp_enabled}
@@ -321,7 +323,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
         />
         {prefs.mcp_enabled && (
           <>
-            <Toggle
+            <Toggle disabled={busy}
               label={lang === 'zh' ? '强制要求 Bearer 只读令牌' : 'Require Bearer Read-Only Token'}
               checked={prefs.mcp_require_token}
               onChange={(v) => patch({ mcp_require_token: v })}
@@ -334,7 +336,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
       </CollapsibleBox>
 
       <CollapsibleBox id="feat-push" title={t(lang, 'feat.push')} defaultOpen={prefs.web_push_enabled}>
-        <Toggle
+        <Toggle disabled={busy}
           label={t(lang, 'feat.push')}
           desc={t(lang, 'feat.push_desc')}
           checked={prefs.web_push_enabled}
@@ -342,17 +344,17 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
         />
         {prefs.web_push_enabled && (
           <div class="mt-2">
-            <Toggle
+            <Toggle disabled={busy}
               label={lang === 'zh' ? '行程结束推送摘要' : 'Notify on Drive Completion'}
               checked={prefs.push_on_drive_end}
               onChange={(v) => patch({ push_on_drive_end: v })}
             />
-            <Toggle
+            <Toggle disabled={busy}
               label={lang === 'zh' ? '每月 1 日推送上月报告' : 'Notify on 1st with Monthly Report'}
               checked={prefs.push_on_monthly_report}
               onChange={(v) => patch({ push_on_monthly_report: v })}
             />
-            <Toggle
+            <Toggle disabled={busy}
               label={lang === 'zh' ? '停车异常掉电告警' : 'Parking Drain Alert'}
               checked={prefs.push_on_parking_drain}
               onChange={(v) => patch({ push_on_parking_drain: v })}
@@ -392,14 +394,22 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                   disabled={busy || pushSubs.length === 0}
                   class="button is-small is-light"
                   onClick={async () => {
-                    const res = await pushApi.sendTest();
-                    const okCount = res.results.filter((r) => r.ok).length;
-                    setMsg(
-                      lang === 'zh'
-                        ? `测试推送已发送：${okCount}/${res.results.length} 成功`
-                        : `Test push sent: ${okCount}/${res.results.length} succeeded`
-                    );
-                    await refreshSecurityLists();
+                    setBusy(true);
+                    setMsg(null);
+                    try {
+                      const res = await pushApi.sendTest();
+                      const okCount = res.results.filter((r) => r.ok).length;
+                      setMsg(
+                        lang === 'zh'
+                          ? `测试推送已发送：${okCount}/${res.results.length} 成功`
+                          : `Test push sent: ${okCount}/${res.results.length} succeeded`
+                      );
+                      await refreshSecurityLists();
+                    } catch (e: any) {
+                      setMsg(e?.message || String(e));
+                    } finally {
+                      setBusy(false);
+                    }
                   }}
                 >
                   {lang === 'zh' ? '发送测试' : 'Send Test'}
@@ -417,10 +427,19 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                     </span>
                     <button
                       type="button"
+                      disabled={busy}
                       class="button is-small is-danger is-light"
                       onClick={async () => {
-                        await pushApi.deleteSub(s.id);
-                        await refreshSecurityLists();
+                        setBusy(true);
+                        setMsg(null);
+                        try {
+                          await pushApi.deleteSub(s.id);
+                          await refreshSecurityLists();
+                        } catch (e: any) {
+                          setMsg(e?.message || String(e));
+                        } finally {
+                          setBusy(false);
+                        }
                       }}
                     >
                       {t(lang, 'common.delete')}
@@ -434,7 +453,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
       </CollapsibleBox>
 
       <CollapsibleBox id="feat-tokens" title={t(lang, 'feat.tokens')} defaultOpen={false}>
-        <Toggle
+        <Toggle disabled={busy}
           label={t(lang, 'feat.tokens')}
           desc={t(lang, 'feat.tokens_desc')}
           checked={prefs.device_tokens_enabled}
@@ -471,14 +490,22 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                 disabled={busy}
                 class="button is-small is-link"
                 onClick={async () => {
-                  const res = await deviceTokensApi.createToken({
-                    label: tokLabel.trim() || 'Device',
-                    scope: tokScope,
-                    expires_days: Number(tokDays) > 0 ? Number(tokDays) : null,
-                  });
-                  setNewPlainToken(res.token);
-                  setTokLabel('');
-                  await refreshSecurityLists();
+                  setBusy(true);
+                  setMsg(null);
+                  try {
+                    const res = await deviceTokensApi.createToken({
+                      label: tokLabel.trim() || 'Device',
+                      scope: tokScope,
+                      expires_days: Number(tokDays) > 0 ? Number(tokDays) : null,
+                    });
+                    setNewPlainToken(res.token);
+                    setTokLabel('');
+                    await refreshSecurityLists();
+                  } catch (e: any) {
+                    setMsg(e?.message || String(e));
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
               >
                 {lang === 'zh' ? '生成令牌' : 'Create Token'}
@@ -502,10 +529,19 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                   {!tk.revoked_at && (
                     <button
                       type="button"
+                      disabled={busy}
                       class="button is-small is-danger is-light"
                       onClick={async () => {
-                        await deviceTokensApi.revokeToken(tk.id);
-                        await refreshSecurityLists();
+                        setBusy(true);
+                        setMsg(null);
+                        try {
+                          await deviceTokensApi.revokeToken(tk.id);
+                          await refreshSecurityLists();
+                        } catch (e: any) {
+                          setMsg(e?.message || String(e));
+                        } finally {
+                          setBusy(false);
+                        }
                       }}
                     >
                       {lang === 'zh' ? '吊销' : 'Revoke'}
@@ -545,14 +581,22 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                   disabled={busy}
                   class="button is-small is-link is-light"
                   onClick={async () => {
-                    const res = await deviceTokensApi.createPairingCode({
-                      label: pairLabel.trim() || 'Paired Device',
-                      scope: pairScope,
-                      ttl_minutes: pairTtl,
-                    });
-                    setNewPairCode(res.code);
-                    setPairLabel('');
-                    await refreshSecurityLists();
+                    setBusy(true);
+                    setMsg(null);
+                    try {
+                      const res = await deviceTokensApi.createPairingCode({
+                        label: pairLabel.trim() || 'Paired Device',
+                        scope: pairScope,
+                        ttl_minutes: pairTtl,
+                      });
+                      setNewPairCode(res.code);
+                      setPairLabel('');
+                      await refreshSecurityLists();
+                    } catch (e: any) {
+                      setMsg(e?.message || String(e));
+                    } finally {
+                      setBusy(false);
+                    }
                   }}
                 >
                   {lang === 'zh' ? '生成配对码' : 'Create Pairing Code'}
@@ -571,10 +615,19 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                   </span>
                   <button
                     type="button"
+                    disabled={busy}
                     class="button is-small is-light"
                     onClick={async () => {
-                      await deviceTokensApi.deletePairingCode(pc.id);
-                      await refreshSecurityLists();
+                      setBusy(true);
+                      setMsg(null);
+                      try {
+                        await deviceTokensApi.deletePairingCode(pc.id);
+                        await refreshSecurityLists();
+                      } catch (e: any) {
+                        setMsg(e?.message || String(e));
+                      } finally {
+                        setBusy(false);
+                      }
                     }}
                   >
                     {t(lang, 'common.delete')}

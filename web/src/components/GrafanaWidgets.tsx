@@ -590,10 +590,15 @@ export function OsmMap({
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const centerCircleRef = useRef<L.Circle | null>(null);
+  const centerHeadingMarkerRef = useRef<L.Marker | null>(null);
+  const centerDotMarkerRef = useRef<L.CircleMarker | null>(null);
   const cursorMarkerRef = useRef<L.CircleMarker | null>(null);
   const canvasRendererRef = useRef<L.Canvas | null>(null);
   const lastZoomPropRef = useRef(zoom);
   const hasPositionedRef = useRef(false);
+  const userMovedRef = useRef(false);
+  const prevCenterRef = useRef<[number, number] | null>(null);
   const [gcj02, setGcj02] = useState(
     () =>
       initialGcj02 ||
@@ -614,6 +619,8 @@ export function OsmMap({
 
   const gcjRef = useRef(gcj02);
   gcjRef.current = gcj02;
+  const clickableRef = useRef(clickable);
+  clickableRef.current = clickable;
   const clickRef = useRef(onClickCoord);
   clickRef.current = onClickCoord;
 
@@ -639,15 +646,17 @@ export function OsmMap({
     layerGroupRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
 
-    if (clickable) {
-      map.on('click', (ev: L.LeafletMouseEvent) => {
-        if (!clickRef.current) return;
-        const [lat, lon] = gcjRef.current
-          ? gcj02ToWgs84(ev.latlng.lat, ev.latlng.lng)
-          : [ev.latlng.lat, ev.latlng.lng];
-        clickRef.current(lat, lon);
-      });
-    }
+    map.on('dragstart', () => {
+      userMovedRef.current = true;
+    });
+
+    map.on('click', (ev: L.LeafletMouseEvent) => {
+      if (!clickableRef.current || !clickRef.current) return;
+      const [lat, lon] = gcjRef.current
+        ? gcj02ToWgs84(ev.latlng.lat, ev.latlng.lng)
+        : [ev.latlng.lat, ev.latlng.lng];
+      clickRef.current(lat, lon);
+    });
 
     let alive = true;
     const kickSize = () => {
@@ -669,12 +678,18 @@ export function OsmMap({
       window.clearTimeout(mountTimer);
       ro.disconnect();
       const lg = layerGroupRef.current;
+      const cc = centerCircleRef.current;
+      const chm = centerHeadingMarkerRef.current;
+      const cdm = centerDotMarkerRef.current;
       const cm = cursorMarkerRef.current;
       const tl = tileRef.current;
       const cr = canvasRendererRef.current as any;
       mapRef.current = null;
       tileRef.current = null;
       layerGroupRef.current = null;
+      centerCircleRef.current = null;
+      centerHeadingMarkerRef.current = null;
+      centerDotMarkerRef.current = null;
       cursorMarkerRef.current = null;
       canvasRendererRef.current = null;
       try {
@@ -683,6 +698,9 @@ export function OsmMap({
           cr._redrawRequest = null;
         }
         if (cr) cr._redrawBounds = null;
+        cc?.remove();
+        chm?.remove();
+        cdm?.remove();
         cm?.remove();
         lg?.clearLayers();
         tl?.remove();
@@ -752,77 +770,116 @@ export function OsmMap({
       }
     }
 
-    if (center) {
-      const pt = toMapCoord(center[0], center[1]);
-      if (circleMeters && circleMeters > 0) {
-        L.circle(pt, {
-          radius: circleMeters,
-          color: accent,
-          fillColor: accent,
-          fillOpacity: 0.16,
-          weight: 1.5,
-        }).addTo(lg);
-      }
-      if (heading != null && !Number.isNaN(heading)) {
-        const icon = L.divIcon({
-          className: '',
-          iconSize: [22, 22],
-          iconAnchor: [11, 11],
-          html: `<div style="transform:rotate(${heading}deg);width:22px;height:22px;display:flex;align-items:center;justify-content:center;"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 2L19 21L12 17L5 21Z" fill="${accent}" stroke="#ffffff" stroke-width="1.5"/></svg></div>`,
-        });
-        L.marker(pt, { icon }).addTo(lg);
-      } else if (!polyline?.length && !polylines?.length && !pins?.length) {
-        L.circleMarker(pt, {
-          radius: 7,
-          color: '#ffffff',
-          fillColor: accent,
-          fillOpacity: 1,
-          weight: 2,
-        }).addTo(lg);
-      }
-      const targetZoom =
-        hasPositionedRef.current && lastZoomPropRef.current === zoom ? map.getZoom() : zoom;
-      if (boundsPts.length === 0) {
-        map.setView(pt, targetZoom, { animate: false });
-        hasPositionedRef.current = true;
-        lastZoomPropRef.current = zoom;
-      }
-    }
-
     if (boundsPts.length >= 2) {
+      map.invalidateSize({ animate: false });
       map.fitBounds(L.latLngBounds(boundsPts), { padding: [20, 20], maxZoom: 15, animate: false });
       hasPositionedRef.current = true;
+      userMovedRef.current = false;
       lastZoomPropRef.current = zoom;
     } else if (boundsPts.length === 1) {
       const targetZoom =
         hasPositionedRef.current && lastZoomPropRef.current === zoom ? map.getZoom() : zoom;
       map.setView(boundsPts[0], targetZoom, { animate: false });
       hasPositionedRef.current = true;
+      userMovedRef.current = false;
       lastZoomPropRef.current = zoom;
     }
+  }, [polyline, polylines, pins, gcj02, accent]);
 
-    const t = window.setTimeout(() => {
-      if (mapRef.current === map) {
-        try {
-          map.invalidateSize({ animate: false });
-          const deferredZoom =
-            hasPositionedRef.current && lastZoomPropRef.current === zoom ? map.getZoom() : zoom;
-          if (boundsPts.length >= 2) {
-            map.fitBounds(L.latLngBounds(boundsPts), { padding: [20, 20], maxZoom: 15, animate: false });
-          } else if (boundsPts.length === 1) {
-            map.setView(boundsPts[0], deferredZoom, { animate: false });
-          } else if (center) {
-            map.setView(toMapCoord(center[0], center[1]), deferredZoom, { animate: false });
-          }
-          hasPositionedRef.current = true;
-          lastZoomPropRef.current = zoom;
-        } catch {
-          // ignore
-        }
+  const hasOverlays = Boolean(polyline?.length || polylines?.length || pins?.length);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (!center) {
+      centerCircleRef.current?.remove();
+      centerCircleRef.current = null;
+      centerHeadingMarkerRef.current?.remove();
+      centerHeadingMarkerRef.current = null;
+      centerDotMarkerRef.current?.remove();
+      centerDotMarkerRef.current = null;
+      prevCenterRef.current = null;
+      return;
+    }
+
+    const pt = toMapCoord(center[0], center[1]);
+    if (circleMeters && circleMeters > 0) {
+      if (!centerCircleRef.current) {
+        centerCircleRef.current = L.circle(pt, {
+          radius: circleMeters,
+          color: accent,
+          fillColor: accent,
+          fillOpacity: 0.16,
+          weight: 1.5,
+        }).addTo(map);
+      } else {
+        centerCircleRef.current.setLatLng(pt);
+        centerCircleRef.current.setRadius(circleMeters);
+        centerCircleRef.current.setStyle({ color: accent, fillColor: accent });
       }
-    }, 100);
-    return () => window.clearTimeout(t);
-  }, [center?.[0], center?.[1], heading, circleMeters, polyline, polylines, pins, gcj02, zoom, expanded, accent]);
+    } else if (centerCircleRef.current) {
+      centerCircleRef.current.remove();
+      centerCircleRef.current = null;
+    }
+
+    if (heading != null && !Number.isNaN(heading)) {
+      centerDotMarkerRef.current?.remove();
+      centerDotMarkerRef.current = null;
+      const icon = L.divIcon({
+        className: '',
+        iconSize: [22, 22],
+        iconAnchor: [11, 11],
+        html: `<div style="transform:rotate(${heading}deg);width:22px;height:22px;display:flex;align-items:center;justify-content:center;"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 2L19 21L12 17L5 21Z" fill="${accent}" stroke="#ffffff" stroke-width="1.5"/></svg></div>`,
+      });
+      if (!centerHeadingMarkerRef.current) {
+        centerHeadingMarkerRef.current = L.marker(pt, { icon }).addTo(map);
+      } else {
+        centerHeadingMarkerRef.current.setLatLng(pt);
+        centerHeadingMarkerRef.current.setIcon(icon);
+      }
+    } else {
+      centerHeadingMarkerRef.current?.remove();
+      centerHeadingMarkerRef.current = null;
+      if (!hasOverlays) {
+        if (!centerDotMarkerRef.current) {
+          centerDotMarkerRef.current = L.circleMarker(pt, {
+            radius: 7,
+            color: '#ffffff',
+            fillColor: accent,
+            fillOpacity: 1,
+            weight: 2,
+          }).addTo(map);
+        } else {
+          centerDotMarkerRef.current.setLatLng(pt);
+          centerDotMarkerRef.current.setStyle({ fillColor: accent });
+        }
+      } else if (centerDotMarkerRef.current) {
+        centerDotMarkerRef.current.remove();
+        centerDotMarkerRef.current = null;
+      }
+    }
+
+    if (!hasOverlays) {
+      const prev = prevCenterRef.current;
+      const jumped =
+        prev != null &&
+        (Math.abs(prev[0] - center[0]) > 0.05 || Math.abs(prev[1] - center[1]) > 0.05);
+      prevCenterRef.current = [center[0], center[1]];
+
+      if (!hasPositionedRef.current || lastZoomPropRef.current !== zoom) {
+        map.setView(pt, zoom, { animate: false });
+        hasPositionedRef.current = true;
+        lastZoomPropRef.current = zoom;
+        userMovedRef.current = false;
+      } else if (jumped) {
+        userMovedRef.current = false;
+        map.setView(pt, map.getZoom(), { animate: false });
+      } else if (!userMovedRef.current && !map.getBounds().pad(-0.15).contains(pt)) {
+        map.panTo(pt, { animate: false });
+      }
+    }
+  }, [center?.[0], center?.[1], heading, circleMeters, gcj02, zoom, accent, hasOverlays]);
 
   useEffect(() => {
     const map = mapRef.current;

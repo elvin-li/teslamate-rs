@@ -1895,12 +1895,12 @@ async fn system_review_regressions_hold() {
         "sampled telemetry must preserve tail peak speed 142"
     );
 
-    let (g_cid, g_start) = get_drive_gpx_meta(&pool, long_drv).await.unwrap().unwrap();
-    assert_eq!((g_cid, g_start), (cid, long_start));
+    let (g_cid, g_start, g_end) = get_drive_gpx_meta(&pool, long_drv).await.unwrap().unwrap();
+    assert_eq!((g_cid, g_start, g_end), (cid, long_start, None));
     let mut gpx_pts = Vec::new();
     let mut cursor = None;
     loop {
-        let page = fetch_drive_gpx_page(&pool, long_drv, g_cid, g_start, cursor, 2000)
+        let page = fetch_drive_gpx_page(&pool, long_drv, g_cid, g_start, g_end, cursor, 2000)
             .await
             .unwrap();
         if page.is_empty() {

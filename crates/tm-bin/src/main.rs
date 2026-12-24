@@ -29,7 +29,7 @@ use tm_db::queries::{
 use tm_db::types::{LengthUnit, PressureUnit, TemperatureUnit};
 use tm_db::accounts::ensure_multi_account_schema;
 use tm_db::{create_isolated_pools, run_migrations};
-use tm_io::{OsmGeocoder, SrtmError, SrtmReader, spawn_mqtt_client};
+use tm_io::{OsmGeocoder, SrtmError, SrtmReader, spawn_mqtt_client_with_units};
 
 use crate::actor::{AppState, start_vehicle_supervisor};
 use crate::cloud_backup::CloudBackupProgress;
@@ -120,6 +120,11 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         })
         .unwrap_or(("km", "C", "bar"));
 
+    let (mqtt_units_tx, mqtt_units_rx) = watch::channel((
+        len_u.to_owned(),
+        temp_u.to_owned(),
+        press_u.to_owned(),
+    ));
     let (mqtt_cmd_tx, mqtt_cmd_rx) = mpsc::channel(32);
     let mqtt_status = Arc::new(if cfg.disable_mqtt {
         tm_io::MqttStatus::disabled(
@@ -144,13 +149,14 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
             .into_iter()
             .map(|c| c.car.id)
             .collect();
-        let h = spawn_mqtt_client(
+        let h = spawn_mqtt_client_with_units(
             cfg.to_mqtt_config_with_units(len_u, temp_u, press_u),
             car_ids,
             rx,
             mqtt_cmd_tx,
             shutdown_rx.clone(),
             Arc::clone(&mqtt_status),
+            Some(mqtt_units_rx),
         );
         (Some(tx), Some(h))
     };
@@ -174,6 +180,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         summaries: Arc::new(RwLock::new(HashMap::new())),
         ws_tx,
         mqtt_tx,
+        mqtt_units_tx,
         mqtt_status,
         car_cmds: Arc::new(RwLock::new(HashMap::new())),
         account_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -195,7 +202,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
             device_auth::PairingRateLimiter::default(),
         )),
         verified_tokens: device_auth::VerifiedTokenCache::default(),
-        weather_inflight: tokio::sync::Mutex::new(HashSet::new()),
+        weather_inflight: std::sync::Mutex::new(HashSet::new()),
     });
 
     let terrain_handle = if !cfg.disable_terrain && cfg.srtm_cache_dir.is_some() {

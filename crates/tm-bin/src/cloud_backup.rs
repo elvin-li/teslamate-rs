@@ -776,9 +776,7 @@ async fn exchange_gcs_token(http: &Client, sa_json: &str) -> Result<String, Stri
     if sa.token_uri != "https://oauth2.googleapis.com/token" {
         return Err("GCS service account token_uri must be https://oauth2.googleapis.com/token".to_owned());
     }
-    let der = pem_to_der(&sa.private_key)?;
-    let key_pair = RsaKeyPair::from_pkcs8(&der)
-        .map_err(|e| format!("failed to load PKCS8 RSA private key: {e}"))?;
+    let priv_pem = sa.private_key;
 
     let now = Utc::now().timestamp();
     let header = B64_URL.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
@@ -792,12 +790,19 @@ async fn exchange_gcs_token(http: &Client, sa_json: &str) -> Result<String, Stri
     let claims_b64 = B64_URL.encode(claims.to_string().as_bytes());
     let signing_input = format!("{header}.{claims_b64}");
 
-    let rng = ring::rand::SystemRandom::new();
-    let mut sig = vec![0u8; key_pair.public().modulus_len()];
-    key_pair
-        .sign(&RSA_PKCS1_SHA256, &rng, signing_input.as_bytes(), &mut sig)
-        .map_err(|_| "JWT RS256 signing failed".to_owned())?;
-    let jwt = format!("{signing_input}.{}", B64_URL.encode(&sig));
+    let jwt = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let der = pem_to_der(&priv_pem)?;
+        let key_pair = RsaKeyPair::from_pkcs8(&der)
+            .map_err(|e| format!("failed to load PKCS8 RSA private key: {e}"))?;
+        let rng = ring::rand::SystemRandom::new();
+        let mut sig = vec![0u8; key_pair.public().modulus_len()];
+        key_pair
+            .sign(&RSA_PKCS1_SHA256, &rng, signing_input.as_bytes(), &mut sig)
+            .map_err(|_| "JWT RS256 signing failed".to_owned())?;
+        Ok(format!("{signing_input}.{}", B64_URL.encode(&sig)))
+    })
+    .await
+    .map_err(|e| format!("JWT signing worker failed: {e}"))??;
 
     let resp = http
         .post(&sa.token_uri)
@@ -1021,6 +1026,62 @@ fn build_no_redirect_client(fallback: &Client) -> Client {
         .unwrap_or_else(|_| fallback.clone())
 }
 
+async fn build_pinned_remote_client(raw_url: &str, label: &str) -> Result<Client, String> {
+    validate_safe_remote_url(raw_url, label)?;
+    let parsed = url::Url::parse(raw_url).map_err(|e| format!("invalid {label} URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("{label} missing host"))?;
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(35));
+
+    if clean_host.parse::<std::net::IpAddr>().is_err() {
+        let resolved = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((clean_host, port)),
+        )
+        .await
+        .map_err(|_| format!("{label} DNS lookup timed out"))?
+        .map_err(|e| format!("{label} DNS lookup failed: {e}"))?;
+
+        let mut addrs = Vec::new();
+        for sa in resolved {
+            if is_forbidden_metadata_ip(sa.ip()) {
+                return Err(format!("{label} resolved to disallowed metadata IP"));
+            }
+            addrs.push(sa);
+        }
+        if addrs.is_empty() {
+            return Err(format!("{label} DNS lookup returned no addresses"));
+        }
+        builder = builder.resolve_to_addrs(clean_host, &addrs);
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("failed to build {label} HTTP client: {e}"))
+}
+
+trait CheckedJsonExt {
+    async fn into_checked_json(self, label: &str) -> Result<serde_json::Value, String>;
+}
+
+impl CheckedJsonExt for reqwest::Response {
+    async fn into_checked_json(self, label: &str) -> Result<serde_json::Value, String> {
+        let status = self.status();
+        let text = self.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("{label} error {status}: {}", trunc_err_body(&text)));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("{label} parse failed: {e}"))
+    }
+}
+
 fn unescape_xml_entities(s: &str) -> String {
     s.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -1140,21 +1201,23 @@ impl RemoteStorage {
             CloudProvider::S3 => {
                 validate_cloud_token(&st.cfg.s3_region, "S3 region", false)?;
                 validate_cloud_token(&st.cfg.s3_bucket, "S3 bucket", false)?;
-                if !st.cfg.s3_endpoint.is_empty() {
-                    validate_safe_remote_url(&st.cfg.s3_endpoint, "S3 endpoint")?;
-                }
                 if st.cfg.s3_bucket.is_empty()
                     || st.cfg.s3_access_key_id.is_empty()
                     || st.cfg.s3_secret_access_key.is_empty()
                 {
                     return Err("S3 bucket, access_key_id, and secret_access_key are required".to_owned());
                 }
+                if !st.cfg.s3_endpoint.is_empty() {
+                    validate_safe_remote_url(&st.cfg.s3_endpoint, "S3 endpoint")?;
+                    let (_, _, probe_url) = s3_url_parts(&st.cfg, "", "")?;
+                    st.http = build_pinned_remote_client(&probe_url, "S3 endpoint").await?;
+                }
             }
             CloudProvider::Webdav => {
                 if st.cfg.webdav_url.is_empty() {
                     return Err("WebDAV URL is required".to_owned());
                 }
-                validate_safe_remote_url(&st.cfg.webdav_url, "WebDAV URL")?;
+                st.http = build_pinned_remote_client(&st.cfg.webdav_url, "WebDAV URL").await?;
             }
         }
         Ok(st)
@@ -1167,7 +1230,8 @@ impl RemoteStorage {
             name.replace('\'', "\\'")
         );
         let url = format!(
-            "https://www.googleapis.com/drive/v3/files?q={}&fields=files(id,name)&pageSize=1",
+            "{}://www.googleapis.com/drive/v3/files?q={}&fields=files(id,name)&pageSize=1",
+            "https",
             percent_encode_component(&q)
         );
         let r: serde_json::Value = self
@@ -1177,9 +1241,8 @@ impl RemoteStorage {
             .send()
             .await
             .map_err(|e| format!("Drive folder lookup failed: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("Drive folder parse failed: {e}"))?;
+            .into_checked_json("Drive folder lookup")
+            .await?;
         if let Some(id) = r
             .get("files")
             .and_then(|f| f.as_array())
@@ -1202,9 +1265,8 @@ impl RemoteStorage {
             .send()
             .await
             .map_err(|e| format!("Drive create folder failed: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("Drive create folder parse failed: {e}"))?;
+            .into_checked_json("Drive create folder")
+            .await?;
         created
             .get("id")
             .and_then(|v| v.as_str())
@@ -1251,9 +1313,8 @@ impl RemoteStorage {
                 .send()
                 .await
                 .map_err(|e| format!("Drive list failed: {e}"))?
-                .json()
-                .await
-                .map_err(|e| format!("Drive list parse failed: {e}"))?;
+                .into_checked_json("Drive list")
+                .await?;
             if let Some(arr) = r.get("files").and_then(|v| v.as_array()) {
                 for item in arr {
                     if let (Some(id), Some(name)) = (
@@ -1390,7 +1451,7 @@ impl RemoteStorage {
                         "GET",
                         &host,
                         &path,
-                        "",
+                        &query,
                         b"",
                         &self.cfg.s3_region,
                         &self.cfg.s3_access_key_id,
@@ -2168,10 +2229,11 @@ pub async fn run_incremental_cloud_backup(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start pg_dump: {e}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture pg_dump stdout".to_owned())?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("failed to capture pg_dump stdout".to_owned());
+    };
     let stderr_thread = child.stderr.take().map(|se| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();

@@ -214,7 +214,8 @@ type MobileTier = 'full' | 'half' | 'third-eligible';
 function classifyMobilePanel(
   panel: NormalizedPanel,
   allResults: Record<string, PanelQueryResult> | undefined,
-  vars: Record<string, string>
+  vars: Record<string, string>,
+  varTexts: Record<string, string>
 ): { tier: MobileTier; hasSpark: boolean } {
   const w = panel.grid_pos?.w ?? 12;
   const h = panel.grid_pos?.h ?? 6;
@@ -226,7 +227,7 @@ function classifyMobilePanel(
     const res = allResults?.[String(panel.id)];
     const frames = resolvePanelFrames(res, allResults);
     if (frames.length > 0) {
-      const { table } = applyGrafanaTransformations(frames, panel.transformations, vars);
+      const { table } = applyGrafanaTransformations(frames, panel.transformations, vars, varTexts);
       const hasLabelRows = table.columns.some((c) => c.kind === 'string') && table.rows.length > 1;
       const numCols = table.columns.filter((c) => c.kind === 'number').length;
       return { tier: !hasLabelRows && numCols <= 1 && h <= 3 ? 'half' : 'full', hasSpark: false };
@@ -250,8 +251,8 @@ function classifyMobilePanel(
   const frames = resolvePanelFrames(res, allResults);
 
   if (frames.length > 0) {
-    const { table, dynamicConfig } = applyGrafanaTransformations(frames, panel.transformations, vars);
-    const colConfigs = table.columns.map((c) => resolveFieldConfig(panel, c, vars, dynamicConfig));
+    const { table, dynamicConfig } = applyGrafanaTransformations(frames, panel.transformations, vars, varTexts);
+    const colConfigs = table.columns.map((c) => resolveFieldConfig(panel, c, vars, dynamicConfig, varTexts));
     const colIndices = selectTargetColumns(table.columns, colConfigs, panel.options?.reduceOptions?.fields).filter(
       (idx) => {
         const col = table.columns[idx];
@@ -319,12 +320,13 @@ function classifyMobilePanel(
 function packMobileSpans(
   panels: NormalizedPanel[],
   allResults: Record<string, PanelQueryResult> | undefined,
-  vars: Record<string, string>
+  vars: Record<string, string>,
+  varTexts: Record<string, string>
 ): Map<number, MobileSpan> {
   const out = new Map<number, MobileSpan>();
   const cls = panels.map((p) => ({
     p,
-    ...classifyMobilePanel(p, allResults, vars),
+    ...classifyMobilePanel(p, allResults, vars, varTexts),
   }));
 
   let i = 0;
@@ -403,7 +405,7 @@ export function GrafanaDashboardView({
   }, [isDriveDetail, vars.drive_id]);
 
   useEffect(() => {
-    let alive = true;
+    const ac = new AbortController();
     setLoading(true);
     setErr(null);
     setQState(null);
@@ -412,9 +414,9 @@ export function GrafanaDashboardView({
     setDetailErr(null);
     setLoadedDetailKey('');
     grafanaApi
-      .get(uid)
+      .get(uid, ac.signal)
       .then((d) => {
-        if (!alive) return;
+        if (ac.signal.aborted) return;
         setDash(d);
         const effDefaultFrom = isDetailDash ? 'now-30d' : d.time_from;
         onDashLoaded?.(effDefaultFrom);
@@ -438,18 +440,28 @@ export function GrafanaDashboardView({
         setCollapsedRows(initCollapsed);
         setVars(initVars);
       })
-      .catch((e) => alive && setErr(String(e)))
-      .finally(() => alive && setLoading(false));
+      .catch((e) => {
+        if (ac.signal.aborted || isAbortError(e)) return;
+        setErr(String(e));
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setLoading(false);
+      });
     return () => {
-      alive = false;
+      ac.abort();
     };
   }, [uid]);
 
+  const initialVarsKey = useMemo(() => stableVarsKey(stripCarId(initialVars)), [initialVars]);
+  const prevInitialVarsKeyRef = useRef(initialVarsKey);
+
   useEffect(() => {
+    if (prevInitialVarsKeyRef.current === initialVarsKey) return;
+    prevInitialVarsKeyRef.current = initialVarsKey;
     if (!initialVars) return;
     const cleaned = stripCarId(initialVars);
     setVars((prev) => ({ ...prev, ...cleaned }));
-  }, [JSON.stringify(stripCarId(initialVars))]);
+  }, [initialVarsKey]);
 
   useEffect(() => {
     if (!isDetailDash) {
@@ -675,17 +687,19 @@ export function GrafanaDashboardView({
   const mobSpanById = useMemo(() => {
     const m = new Map<number, MobileSpan>();
     const activeVars = activeQres?.resolved_vars || mergedVars;
+    const activeVarTexts = activeQres?.resolved_var_texts || EMPTY_VAR_TEXTS;
     for (const sec of sections) {
       if (sec.collapsed || !sec.panels.length) continue;
       const packed = packMobileSpans(
         sec.panels.map((x) => x.panel),
         activeQres?.panels,
-        activeVars
+        activeVars,
+        activeVarTexts
       );
       packed.forEach((v, k) => m.set(k, v));
     }
     return m;
-  }, [sections, activeQres?.panels, activeQres?.resolved_vars, mergedVars]);
+  }, [sections, activeQres?.panels, activeQres?.resolved_vars, activeQres?.resolved_var_texts, mergedVars]);
 
   const isCsvDash = uid === 'Y8upc6ZRk' || uid === 'TSmNYvRRk';
   const { csvHref, csvRangeLabel } = useMemo(() => {

@@ -389,9 +389,9 @@ jobs:
         include:
           - artifact: darwin-arm64
             target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-26-intel
             ext: ""
-            cross: false
+            cross: true
           - artifact: darwin-amd64
             target: x86_64-apple-darwin
             runner: macos-26-intel
@@ -450,6 +450,11 @@ jobs:
           cp "target/${{ matrix.target }}/release/teslamate-rs${{ matrix.ext }}" "dist/${OUT}"
           if [[ -z "${{ matrix.ext }}" ]]; then
             chmod +x "dist/${OUT}"
+          fi
+          if [[ "${{ matrix.artifact }}" == "darwin-arm64" ]]; then
+            file "dist/${OUT}" | grep -q "Mach-O 64-bit executable arm64"
+          elif [[ "${{ matrix.artifact }}" == "darwin-amd64" ]]; then
+            file "dist/${OUT}" | grep -q "Mach-O 64-bit executable x86_64"
           fi
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum "${OUT}" > "${OUT}.sha256")

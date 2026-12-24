@@ -328,7 +328,8 @@ function resolveBinaryOperand(
 export function applyGrafanaTransformations(
   frames: ColumnarDataFrame[],
   transformations: any[],
-  vars: Record<string, string> = {}
+  vars: Record<string, string> = {},
+  varTexts: Record<string, string> = {}
 ): { table: TableRowFrame; dynamicConfig: DynamicPanelConfig; dataFrames: ColumnarDataFrame[] } {
   const { dataFrames, dynamicConfig } = extractDynamicConfig(frames, transformations);
   let table = mergeRowTables(dataFrames);
@@ -375,12 +376,10 @@ export function applyGrafanaTransformations(
         if (excludeRe && excludeRe.test(c.name)) return;
         keepIdx.push(idx);
       });
-      if (keepIdx.length) {
-        table = {
-          columns: keepIdx.map((i) => table.columns[i]),
-          rows: table.rows.map((r) => keepIdx.map((i) => r[i])),
-        };
-      }
+      table = {
+        columns: keepIdx.map((i) => table.columns[i]),
+        rows: keepIdx.length > 0 ? table.rows.map((r) => keepIdx.map((i) => r[i])) : [],
+      };
     } else if (id === 'organize') {
       const excludeByName: Record<string, boolean> = opt.excludeByName || {};
       const indexByName: Record<string, number> = opt.indexByName || {};
@@ -412,7 +411,7 @@ export function applyGrafanaTransformations(
         const rightRef = resolveBinaryOperand(bin.right, table.columns);
         const op = bin.operator || '+';
         const rawAlias = opt.alias || `${typeof bin.left === 'string' ? bin.left : bin.left?.matcher?.options || ''} ${op} ${typeof bin.right === 'string' ? bin.right : bin.right?.fixed ?? bin.right?.matcher?.options ?? ''}`;
-        const alias = interpolateVarString(rawAlias, vars);
+        const alias = interpolateVarString(rawAlias, vars, varTexts);
         if (leftRef && rightRef) {
           const newCol: TableColumn = { name: alias, kind: 'number' };
           const computedCol = table.rows.map((r) => {
@@ -444,7 +443,7 @@ export function applyGrafanaTransformations(
       } else if (opt.mode === 'reduceRow') {
         const reducer = opt.reduce?.reducer || 'sum';
         const includeFields: string[] | undefined = opt.reduce?.include;
-        const alias = interpolateVarString(opt.alias || reducer, vars);
+        const alias = interpolateVarString(opt.alias || reducer, vars, varTexts);
         const targetIdxs = table.columns
           .map((c, idx) => ({ c, idx }))
           .filter(({ c }) =>
@@ -582,6 +581,9 @@ function overrideMatchesColumn(matcher: any, col: TableColumn, currentDisplayNam
   }
   if (matcher.id === 'byFrameRefID') {
     return Boolean(col.refId && col.refId === matcher.options);
+  }
+  if (matcher.id === 'byType') {
+    return matcher.options === col.kind;
   }
   return false;
 }
@@ -763,25 +765,60 @@ function interpolateVarString(s: string, vars: Record<string, string>, varTexts?
 
 export function applyValueMappings(val: any, mappings?: any[]): { text: string; color?: string } | null {
   if (!mappings || !mappings.length) return null;
+  const resolveResult = (res: any, fallbackText: string): { text: string; color?: string } => {
+    const isTransparent = res?.color === 'transparent';
+    const rawText = res?.text;
+    return {
+      text: isTransparent && rawText === '.' ? '' : (rawText ?? fallbackText),
+      color: isTransparent ? 'transparent' : (res?.color ? mapGrafanaColorName(res.color) : undefined),
+    };
+  };
   for (const m of mappings) {
     if (m.type === 'special' && m.options) {
-      if (m.options.match === 'null' && (val == null || val === '')) {
-        return {
-          text: m.options.result?.text ?? '—',
-          color: m.options.result?.color === 'transparent' ? 'transparent' : mapGrafanaColorName(m.options.result?.color),
-        };
+      const match = m.options.match;
+      const isNull = val == null;
+      const isNan = typeof val === 'number' && Number.isNaN(val);
+      if (match === 'null' && (isNull || val === '')) {
+        return resolveResult(m.options.result, '—');
       }
-      if (m.options.match === 'nan' && typeof val === 'number' && Number.isNaN(val)) {
-        return { text: m.options.result?.text ?? 'NaN' };
+      if (match === 'nan' && isNan) {
+        return resolveResult(m.options.result, 'NaN');
+      }
+      if (match === 'null+nan' && (isNull || isNan || val === '')) {
+        return resolveResult(m.options.result, '—');
+      }
+      if (match === 'empty' && val === '') {
+        return resolveResult(m.options.result, '');
+      }
+      if (match === 'true' && (val === true || val === 'true')) {
+        return resolveResult(m.options.result, 'true');
+      }
+      if (match === 'false' && (val === false || val === 'false')) {
+        return resolveResult(m.options.result, 'false');
       }
     } else if (m.type === 'value' && m.options && val != null) {
       const hit = m.options[String(val)];
       if (hit) {
-        const isTransparent = hit.color === 'transparent';
-        return {
-          text: isTransparent && hit.text === '.' ? '' : (hit.text ?? String(val)),
-          color: isTransparent ? 'transparent' : (hit.color ? mapGrafanaColorName(hit.color) : undefined),
-        };
+        return resolveResult(hit, String(val));
+      }
+    } else if (m.type === 'range' && m.options && val != null && val !== '') {
+      const num = typeof val === 'number' ? val : Number(val);
+      if (!Number.isNaN(num)) {
+        const from = m.options.from != null ? Number(m.options.from) : -Infinity;
+        const to = m.options.to != null ? Number(m.options.to) : Infinity;
+        if (num >= from && num <= to) {
+          return resolveResult(m.options.result, String(val));
+        }
+      }
+    } else if (m.type === 'regex' && m.options?.pattern && val != null) {
+      const re = compileGrafanaPattern(String(m.options.pattern));
+      if (re) {
+        const str = String(val);
+        if (re.test(str)) {
+          const rawText = m.options.result?.text;
+          const replaced = typeof rawText === 'string' ? str.replace(re, rawText) : str;
+          return resolveResult({ ...m.options.result, text: replaced }, str);
+        }
       }
     }
   }

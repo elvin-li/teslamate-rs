@@ -72,12 +72,15 @@ const FORBIDDEN_IDENTIFIERS: &[&str] = &[
     "cursor_to_xml",
     "cursor_to_xmlschema",
     "cursor_to_xml_and_xmlschema",
+    "pg_stat_activity",
+    "current_setting",
 ];
 
 const FORBIDDEN_DML_KEYWORDS: &[&str] = &[
     "insert",
     "update",
     "delete",
+    "create",
     "drop",
     "alter",
     "truncate",
@@ -89,6 +92,9 @@ const FORBIDDEN_DML_KEYWORDS: &[&str] = &[
     "execute",
     "prepare",
     "deallocate",
+    "discard",
+    "reassign",
+    "security",
     "vacuum",
     "analyze",
     "cluster",
@@ -247,12 +253,14 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), String> {
             return Err("Unicode-escaped SQL identifiers or literals (U&) are not permitted".to_owned());
         }
 
-        // 3. Single-quoted string literal `'...'` (handles `''` and `E'\''`)
+        // 3. Single-quoted string literal `'...'` (handles `''` and standalone `E'\''`)
         if b == b'\'' {
             if saw_semicolon {
                 return Err("multi-statement SQL is not allowed".to_owned());
             }
-            let escaped_c_style = i > 0 && (bytes[i - 1] == b'E' || bytes[i - 1] == b'e');
+            let escaped_c_style = i > 0
+                && (bytes[i - 1] == b'E' || bytes[i - 1] == b'e')
+                && (i == 1 || !is_ident_continue(bytes[i - 2]));
             i += 1;
             let mut closed = false;
             while i < bytes.len() {
@@ -359,8 +367,18 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), String> {
                         "access to restricted table or function '{tok}' is not permitted"
                     ));
                 }
+                if tok == "merge" {
+                    let after_merge = strip_leading_sql_comments(&trimmed[i..]);
+                    let next_len = after_merge
+                        .bytes()
+                        .take_while(|c| is_ident_continue(*c))
+                        .count();
+                    if next_len == 4 && after_merge[..4].eq_ignore_ascii_case("into") {
+                        return Err("disallowed SQL keyword 'merge into' in read-only query".to_owned());
+                    }
+                }
                 if FORBIDDEN_DML_KEYWORDS.contains(&tok.as_str()) {
-                    // Allow harmless column aliases like `AS update` only after `AS`? No, check if preceded by `.`
+                    // Allow harmless column references preceded by `.`
                     let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
                     if !preceded_by_dot {
                         return Err(format!("disallowed SQL keyword '{tok}' in read-only query"));
@@ -526,6 +544,14 @@ mod tests {
         assert!(validate_read_only_sql("SELECT query_to_xmlschema('SELECT 1', true, true, '')").is_err());
         assert!(validate_read_only_sql("SELECT query_to_xml_and_xmlschema('SELECT 1', true, true, '')").is_err());
         assert!(validate_read_only_sql("SELECT pg_advisory_lock(1)").is_err());
+        assert!(validate_read_only_sql("SELECT * FROM pg_stat_activity").is_err());
+        assert!(validate_read_only_sql("SELECT current_setting('data_directory')").is_err());
+        // Prevent `ELSE'...'` from being misparsed as a C-style `E'...'` escape string
+        assert!(validate_read_only_sql(r#"SELECT CASE WHEN true THEN 'a' ELSE'b\' END; DROP TABLE cars --'"#).is_err());
+        assert!(validate_read_only_sql(r#"SELECT E'a\'b' AS ok"#).is_ok());
+        // Block DML `MERGE INTO` (including comment-smuggled) while allowing upstream `WITH merge AS (...)` CTEs
+        assert!(validate_read_only_sql("WITH x AS (MERGE /* c */ INTO cars USING drives ON true WHEN MATCHED THEN DO NOTHING) SELECT 1").is_err());
+        assert!(validate_read_only_sql("WITH merge AS (SELECT 1 AS id) SELECT * FROM merge t").is_ok());
     }
 
     #[test]

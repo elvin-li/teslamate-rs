@@ -72,6 +72,10 @@ pub fn trim_allocator_memory() {
     }
 }
 
+async fn trim_allocator_memory_async() {
+    let _ = tokio::task::spawn_blocking(trim_allocator_memory).await;
+}
+
 pub fn gzip_bytes_fast(raw: &[u8]) -> std::io::Result<Bytes> {
     let mut enc = GzEncoder::new(Vec::with_capacity((raw.len() / 5).max(128)), Compression::fast());
     enc.write_all(raw)?;
@@ -122,7 +126,7 @@ impl DashCache {
 
     pub async fn clear(&self) {
         self.entries.write().await.clear();
-        trim_allocator_memory();
+        trim_allocator_memory_async().await;
     }
 
     pub async fn evict_expired(&self) -> usize {
@@ -190,7 +194,7 @@ impl DashCache {
             );
         }
         if evicted_any {
-            trim_allocator_memory();
+            trim_allocator_memory_async().await;
         }
     }
 }
@@ -310,7 +314,7 @@ impl GrafanaStore {
         };
         let evicted_resp = self.cache.evict_expired().await;
         if evicted_norm + evicted_resp > 0 {
-            trim_allocator_memory();
+            trim_allocator_memory_async().await;
         }
         evicted_norm + evicted_resp
     }
@@ -464,7 +468,7 @@ impl GrafanaStore {
         }
 
         if raw_len > 64 * 1024 {
-            trim_allocator_memory();
+            trim_allocator_memory_async().await;
         }
         Ok(out)
     }

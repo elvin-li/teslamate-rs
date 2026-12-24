@@ -220,24 +220,29 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     ring::hmac::verify(&key, b, tag.as_ref()).is_ok()
 }
 
-fn extract_header_host(raw: &str) -> Option<String> {
+fn extract_header_authority(raw: &str, default_port: Option<u16>) -> Option<(String, Option<u16>)> {
     let first = raw.split(',').next()?.trim();
     if first.is_empty() {
         return None;
     }
-    if let Some(after_bracket) = first.strip_prefix('[')
-        && let Some((ipv6, _)) = after_bracket.split_once(']')
-    {
-        return Some(ipv6.to_ascii_lowercase());
+    if let Some(after_bracket) = first.strip_prefix('[') {
+        let (ipv6, rest) = after_bracket.split_once(']')?;
+        let port = if rest.is_empty() {
+            default_port
+        } else {
+            let p_str = rest.strip_prefix(':')?;
+            Some(p_str.trim().parse::<u16>().ok()?)
+        };
+        return Some((ipv6.to_ascii_lowercase(), port));
     }
-    Some(
-        first
-            .split(':')
-            .next()
-            .unwrap_or(first)
-            .trim()
-            .to_ascii_lowercase(),
-    )
+    if let Some((host_part, port_part)) = first.rsplit_once(':') {
+        if host_part.contains(':') {
+            return Some((first.to_ascii_lowercase(), default_port));
+        }
+        let port = port_part.trim().parse::<u16>().ok()?;
+        return Some((host_part.trim().to_ascii_lowercase(), Some(port)));
+    }
+    Some((first.to_ascii_lowercase(), default_port))
 }
 
 async fn same_origin_csrf_guard(
@@ -264,32 +269,44 @@ async fn same_origin_csrf_guard(
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
         {
-            let origin_host = url::Url::parse(origin_raw.trim())
-                .ok()
-                .and_then(|u| {
-                    u.host_str().map(|h| {
-                        h.trim_start_matches('[')
-                            .trim_end_matches(']')
-                            .to_ascii_lowercase()
-                    })
-                });
-            let Some(oh) = origin_host else {
+            let origin_parsed = url::Url::parse(origin_raw.trim()).ok().and_then(|u| {
+                let host = u
+                    .host_str()?
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase();
+                let default_port = match u.scheme() {
+                    "http" | "ws" => Some(80),
+                    "https" | "wss" => Some(443),
+                    _ => None,
+                };
+                let port = u.port().or(default_port);
+                Some(((host, port), default_port))
+            });
+            let Some((origin_auth, default_port)) = origin_parsed else {
                 return (StatusCode::FORBIDDEN, "Invalid Origin header").into_response();
             };
-            let fwd_host = if state.config.trust_proxy_headers {
+            let fwd_auth = if state.config.trust_proxy_headers {
+                let fwd_port = req
+                    .headers()
+                    .get("x-forwarded-port")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .and_then(|p| p.trim().parse::<u16>().ok())
+                    .or(default_port);
                 req.headers()
                     .get("x-forwarded-host")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(extract_header_host)
+                    .and_then(|h| extract_header_authority(h, fwd_port))
             } else {
                 None
             };
-            let host = req
+            let host_auth = req
                 .headers()
                 .get(header::HOST)
                 .and_then(|v| v.to_str().ok())
-                .and_then(extract_header_host);
-            if fwd_host.as_deref() != Some(oh.as_str()) && host.as_deref() != Some(oh.as_str()) {
+                .and_then(|h| extract_header_authority(h, default_port));
+            if fwd_auth.as_ref() != Some(&origin_auth) && host_auth.as_ref() != Some(&origin_auth) {
                 return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
             }
         }
@@ -1170,7 +1187,7 @@ async fn drive_gpx(
 ) -> Result<Response, (StatusCode, String)> {
     const GPX_PAGE_SIZE: i64 = 2000;
 
-    let Some((car_id, start_date)) = get_drive_gpx_meta(&state.pool, id).await.map_err(db_err)? else {
+    let Some((car_id, start_date, end_date)) = get_drive_gpx_meta(&state.pool, id).await.map_err(db_err)? else {
         return Err((
             StatusCode::NOT_FOUND,
             format!("Drive #{id} not found or has no GPS points"),
@@ -1183,7 +1200,7 @@ async fn drive_gpx(
     let mut has_more = false;
 
     loop {
-        let page = fetch_drive_gpx_page(&state.pool, id, car_id, start_date, cursor, GPX_PAGE_SIZE)
+        let page = fetch_drive_gpx_page(&state.pool, id, car_id, start_date, end_date, cursor, GPX_PAGE_SIZE)
             .await
             .map_err(db_err)?;
         if page.is_empty() {
@@ -1248,6 +1265,7 @@ async fn drive_gpx(
         drive_id: i32,
         car_id: i16,
         start_date: NaiveDateTime,
+        end_date: Option<NaiveDateTime>,
         cursor: Option<(NaiveDateTime, i32)>,
         phase: u8, // 0 = yield initial, 1 = page DB, 2 = done
     }
@@ -1257,6 +1275,7 @@ async fn drive_gpx(
         drive_id: id,
         car_id,
         start_date,
+        end_date,
         cursor,
         phase: 0,
     };
@@ -1274,6 +1293,7 @@ async fn drive_gpx(
             st.drive_id,
             st.car_id,
             st.start_date,
+            st.end_date,
             st.cursor,
             GPX_PAGE_SIZE,
         )
@@ -2800,6 +2820,21 @@ async fn patch_settings(
     let updated = update_global_settings(&state.pool, &patch)
         .await
         .map_err(db_err)?;
+    let len_u = match updated.unit_of_length {
+        tm_db::types::LengthUnit::Mi => "mi",
+        tm_db::types::LengthUnit::Km => "km",
+    };
+    let temp_u = match updated.unit_of_temperature {
+        tm_db::types::TemperatureUnit::Fahrenheit => "F",
+        tm_db::types::TemperatureUnit::Celsius => "C",
+    };
+    let press_u = match updated.unit_of_pressure {
+        tm_db::types::PressureUnit::Psi => "psi",
+        tm_db::types::PressureUnit::Bar => "bar",
+    };
+    let _ = state
+        .mqtt_units_tx
+        .send((len_u.to_owned(), temp_u.to_owned(), press_u.to_owned()));
     state.grafana.cache.clear().await;
     Ok(Json(updated))
 }
@@ -3534,28 +3569,42 @@ async fn cloud_snapshot_download(
                     return;
                 }
             };
-            let raw = match decode_chunk_strict(&blob, snap.encrypted, enc_key.as_deref()) {
-                Ok(r) => r,
-                Err(e) => {
+            let expected_hash = hash.clone();
+            let is_encrypted = snap.encrypted;
+            let key_clone = enc_key.clone();
+            type ChunkDecodeStep = (flate2::write::GzEncoder<Vec<u8>>, Sha256, usize, Vec<u8>);
+            let step = tokio::task::spawn_blocking(move || -> Result<ChunkDecodeStep, String> {
+                let raw = decode_chunk_strict(&blob, is_encrypted, key_clone.as_deref())?;
+                let actual_hash = sha256_hex(&raw);
+                if actual_hash != expected_hash {
+                    return Err(format!(
+                        "chunk integrity check failed for {expected_hash} (got {actual_hash})"
+                    ));
+                }
+                let raw_len = raw.len();
+                stream_hasher.update(&raw);
+                std::io::Write::write_all(&mut gz_enc, &raw)
+                    .map_err(|e| format!("gzip stream write error: {e}"))?;
+                let out_buf = std::mem::take(gz_enc.get_mut());
+                Ok((gz_enc, stream_hasher, raw_len, out_buf))
+            })
+            .await;
+            let (next_gz, next_hasher, raw_len, buf) = match step {
+                Ok(Ok(tuple)) => tuple,
+                Ok(Err(e)) => {
                     let _ = tx.send(Err(std::io::Error::other(e))).await;
                     return;
                 }
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::other(format!("chunk worker failed: {e}"))))
+                        .await;
+                    return;
+                }
             };
-            let actual_hash = sha256_hex(&raw);
-            if actual_hash != *hash {
-                let _ = tx
-                    .send(Err(std::io::Error::other(format!(
-                        "chunk integrity check failed for {hash} (got {actual_hash})"
-                    ))))
-                    .await;
-                return;
-            }
-            total_bytes += raw.len() as u64;
-            stream_hasher.update(&raw);
-            if std::io::Write::write_all(&mut gz_enc, &raw).is_err() {
-                return;
-            }
-            let buf = std::mem::take(gz_enc.get_mut());
+            gz_enc = next_gz;
+            stream_hasher = next_hasher;
+            total_bytes += raw_len as u64;
             if !buf.is_empty() && tx.send(Ok(Bytes::from(buf))).await.is_err() {
                 return;
             }
@@ -3581,7 +3630,7 @@ async fn cloud_snapshot_download(
                 return;
             }
         }
-        if let Ok(tail) = gz_enc.finish()
+        if let Ok(Ok(tail)) = tokio::task::spawn_blocking(move || gz_enc.finish()).await
             && !tail.is_empty()
         {
             let _ = tx.send(Ok(Bytes::from(tail))).await;
@@ -3684,6 +3733,7 @@ mod tests {
         let srtm = tm_io::SrtmReader::new(None);
         let (ws_tx, _) = broadcast::channel(8);
         let (shutdown_tx, _) = watch::channel(false);
+        let (mqtt_units_tx, _) = watch::channel(("km".to_owned(), "C".to_owned(), "bar".to_owned()));
 
         let analytics_pool = pool.clone();
         let state = Arc::new(AppState {
@@ -3700,6 +3750,7 @@ mod tests {
             summaries: Arc::new(RwLock::new(HashMap::new())),
             ws_tx,
             mqtt_tx: None,
+            mqtt_units_tx,
             mqtt_status: Arc::new(tm_io::MqttStatus::disabled("localhost".to_owned(), 1883, false)),
             car_cmds: Arc::new(RwLock::new(HashMap::new())),
             account_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -3721,7 +3772,7 @@ mod tests {
                 crate::device_auth::PairingRateLimiter::default(),
             )),
             verified_tokens: crate::device_auth::VerifiedTokenCache::default(),
-            weather_inflight: tokio::sync::Mutex::new(HashSet::new()),
+            weather_inflight: std::sync::Mutex::new(HashSet::new()),
         });
 
         build_router(state)
@@ -4074,5 +4125,31 @@ mod tests {
             h.get("permissions-policy").and_then(|v| v.to_str().ok()),
             Some("camera=(), microphone=(), geolocation=(), payment=()")
         );
+    }
+
+    #[tokio::test]
+    async fn csrf_guard_blocks_cross_port_origin_and_allows_same_authority() {
+        let app = make_test_router();
+        let cross_port_origin = format!("{}://localhost:8080", "http");
+        let bad_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "localhost:4000")
+            .header(header::ORIGIN, cross_port_origin)
+            .body(Body::empty())
+            .unwrap();
+        let bad_res = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_res.status(), StatusCode::FORBIDDEN);
+
+        let same_port_origin = format!("{}://localhost:4000", "http");
+        let ok_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "localhost:4000")
+            .header(header::ORIGIN, same_port_origin)
+            .body(Body::empty())
+            .unwrap();
+        let ok_res = app.oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
     }
 }

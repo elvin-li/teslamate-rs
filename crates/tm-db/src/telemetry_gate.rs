@@ -24,9 +24,13 @@ struct ParkedBaseline {
     usable_battery_level: Option<i16>,
     outside_temp: Option<Decimal>,
     inside_temp: Option<Decimal>,
+    driver_temp_setting: Option<Decimal>,
+    passenger_temp_setting: Option<Decimal>,
+    fan_status: Option<i32>,
     is_climate_on: Option<bool>,
     is_rear_defroster_on: Option<bool>,
     is_front_defroster_on: Option<bool>,
+    battery_heater: Option<bool>,
     battery_heater_on: Option<bool>,
     tpms_pressure_fl: Option<Decimal>,
     tpms_pressure_fr: Option<Decimal>,
@@ -47,9 +51,13 @@ impl ParkedBaseline {
             usable_battery_level: p.usable_battery_level,
             outside_temp: p.outside_temp,
             inside_temp: p.inside_temp,
+            driver_temp_setting: p.driver_temp_setting,
+            passenger_temp_setting: p.passenger_temp_setting,
+            fan_status: p.fan_status,
             is_climate_on: p.is_climate_on,
             is_rear_defroster_on: p.is_rear_defroster_on,
             is_front_defroster_on: p.is_front_defroster_on,
+            battery_heater: p.battery_heater,
             battery_heater_on: p.battery_heater_on,
             tpms_pressure_fl: p.tpms_pressure_fl,
             tpms_pressure_fr: p.tpms_pressure_fr,
@@ -141,9 +149,13 @@ impl ParkedPositionGate {
                 && dec_within(pos.rated_battery_range_km, prev.rated_battery_range_km, range_tol)
                 && dec_within(pos.outside_temp, prev.outside_temp, temp_tol)
                 && dec_within(pos.inside_temp, prev.inside_temp, temp_tol)
+                && dec_within(pos.driver_temp_setting, prev.driver_temp_setting, temp_tol)
+                && dec_within(pos.passenger_temp_setting, prev.passenger_temp_setting, temp_tol)
+                && pos.fan_status == prev.fan_status
                 && pos.is_climate_on == prev.is_climate_on
                 && pos.is_rear_defroster_on == prev.is_rear_defroster_on
                 && pos.is_front_defroster_on == prev.is_front_defroster_on
+                && pos.battery_heater == prev.battery_heater
                 && pos.battery_heater_on == prev.battery_heater_on
                 && dec_within(pos.tpms_pressure_fl, prev.tpms_pressure_fl, tpms_tol)
                 && dec_within(pos.tpms_pressure_fr, prev.tpms_pressure_fr, tpms_tol)
@@ -216,13 +228,27 @@ mod tests {
         assert!(gate.should_record(&sample_parked(135, 80, true)));
         // Duplicate at 150s -> suppressed
         assert!(!gate.should_record(&sample_parked(150, 80, true)));
-        // 300s after 135s (435s) -> periodic heartbeat recorded
-        assert!(gate.should_record(&sample_parked(435, 80, true)));
+        // Fan speed or temp setting or battery_heater change -> recorded immediately
+        let mut fan_chg = sample_parked(165, 80, true);
+        fan_chg.fan_status = Some(4);
+        assert!(gate.should_record(&fan_chg));
+        let mut temp_chg = fan_chg.clone();
+        temp_chg.date += chrono::Duration::seconds(10);
+        temp_chg.driver_temp_setting = Some(Decimal::new(230, 1));
+        assert!(gate.should_record(&temp_chg));
+        let mut heater_chg = temp_chg.clone();
+        heater_chg.date += chrono::Duration::seconds(10);
+        heater_chg.battery_heater = Some(true);
+        assert!(gate.should_record(&heater_chg));
+        // 300s after 185s (485s) -> periodic heartbeat recorded
+        let mut hb = heater_chg.clone();
+        hb.date += chrono::Duration::seconds(300);
+        assert!(gate.should_record(&hb));
 
         // Active drive position always recorded & clears parked baseline
-        let mut driving = sample_parked(440, 80, true);
+        let mut driving = sample_parked(500, 80, true);
         driving.drive_id = Some(99);
         assert!(gate.should_record(&driving));
-        assert!(gate.should_record(&sample_parked(445, 80, true)));
+        assert!(gate.should_record(&sample_parked(505, 80, true)));
     }
 }

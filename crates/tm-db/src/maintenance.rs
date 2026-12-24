@@ -750,6 +750,26 @@ pub async fn merge_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<MergeCha
             .await?;
     }
 
+    // Preserve manual charge cost lock if any merged session had a manually edited cost
+    let has_manual_costs: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_manual_charge_costs') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if has_manual_costs {
+        sqlx::query(
+            "INSERT INTO public.tm_manual_charge_costs (charging_process_id, updated_at)
+             SELECT $1, NOW() AT TIME ZONE 'UTC'
+             WHERE EXISTS (
+                 SELECT 1 FROM public.tm_manual_charge_costs WHERE charging_process_id = ANY($2)
+             )
+             ON CONFLICT (charging_process_id) DO NOTHING",
+        )
+        .bind(primary_id)
+        .bind(&secondary_ids)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     sqlx::query("DELETE FROM public.charging_processes WHERE id = ANY($1)")
         .bind(&secondary_ids)
         .execute(&mut *tx)
@@ -874,14 +894,54 @@ pub async fn repair_orphan_drives_excluding(
     active_drive_ids: &[i32],
 ) -> Result<(usize, usize, usize)> {
     let ids = dedup_ids(drive_ids);
+    if ids.is_empty() {
+        return Ok((0, 0, 0));
+    }
     let mut closed = 0usize;
     let mut deleted = 0usize;
     let mut skipped = 0usize;
+    let mut candidate_ids = Vec::with_capacity(ids.len());
     for id in ids {
         if active_drive_ids.contains(&id) {
             skipped += 1;
-            continue;
+        } else {
+            candidate_ids.push(id);
         }
+    }
+    if candidate_ids.is_empty() {
+        return Ok((0, 0, skipped));
+    }
+
+    // Batch pre-filter in a single read query so already-closed or fresh (<30m) rows
+    // never open unnecessary `FOR UPDATE` write transactions.
+    let precheck: Vec<(i32, bool)> = sqlx::query_as(
+        "SELECT
+            d.id,
+            COALESCE(
+                (SELECT max(p.date) FROM public.positions p
+                 WHERE p.car_id = d.car_id
+                   AND p.date >= d.start_date - INTERVAL '1 day'
+                   AND p.drive_id = d.id),
+                d.start_date
+            ) < (NOW() AT TIME ZONE 'UTC' - INTERVAL '30 minutes') AS is_stale
+         FROM public.drives d
+         WHERE d.id = ANY($1) AND d.end_date IS NULL
+         ORDER BY d.id ASC",
+    )
+    .bind(&candidate_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let mut stale_ids = Vec::with_capacity(precheck.len());
+    for (id, is_stale) in precheck {
+        if is_stale {
+            stale_ids.push(id);
+        } else {
+            skipped += 1;
+        }
+    }
+
+    for id in stale_ids {
         let mut tx = pool.begin().await?;
         let row: Option<(Option<NaiveDateTime>, bool)> = sqlx::query_as(
             "SELECT
@@ -938,15 +998,50 @@ pub async fn repair_orphan_charges_excluding(
     active_charge_ids: &[i32],
 ) -> Result<(usize, usize, usize)> {
     let ids = dedup_ids(charge_ids);
+    if ids.is_empty() {
+        return Ok((0, 0, 0));
+    }
     let mut completed = 0usize;
     let mut deleted = 0usize;
     let mut skipped = 0usize;
-    let mut touched_cars = HashSet::new();
+    let mut candidate_ids = Vec::with_capacity(ids.len());
     for id in ids {
         if active_charge_ids.contains(&id) {
             skipped += 1;
-            continue;
+        } else {
+            candidate_ids.push(id);
         }
+    }
+    if candidate_ids.is_empty() {
+        return Ok((0, 0, skipped));
+    }
+
+    let precheck: Vec<(i32, bool)> = sqlx::query_as(
+        "SELECT
+            cp.id,
+            COALESCE(
+                (SELECT max(c.date) FROM public.charges c WHERE c.charging_process_id = cp.id),
+                cp.start_date
+            ) < (NOW() AT TIME ZONE 'UTC' - INTERVAL '30 minutes') AS is_stale
+         FROM public.charging_processes cp
+         WHERE cp.id = ANY($1) AND cp.end_date IS NULL
+         ORDER BY cp.id ASC",
+    )
+    .bind(&candidate_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let mut stale_ids = Vec::with_capacity(precheck.len());
+    for (id, is_stale) in precheck {
+        if is_stale {
+            stale_ids.push(id);
+        } else {
+            skipped += 1;
+        }
+    }
+
+    let mut touched_cars = HashSet::new();
+    for id in stale_ids {
         let mut tx = pool.begin().await?;
         let info: Option<(i16, Option<NaiveDateTime>, i64, bool)> = sqlx::query_as(
             "SELECT cp.car_id,
@@ -995,8 +1090,8 @@ pub async fn repair_orphan_charges_excluding(
     Ok((completed, deleted, skipped))
 }
 
-/// Reassigns all historical drives, charging processes, positions, states, and updates
-/// from `source_car_id` to `target_car_id` (e.g., consolidating duplicate VIN/re-created car rows).
+/// Reassigns all historical drives, charging processes, positions, states, updates, journeys,
+/// web push subscriptions, and account bindings from `source_car_id` to `target_car_id`.
 pub async fn merge_cars(
     pool: &PgPool,
     source_car_id: i16,
@@ -1069,6 +1164,56 @@ pub async fn merge_cars(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+
+    // Migrate additive extension & multi-account tables referencing `public.cars(id)`
+    // before deleting `source_car_id` (`tm_journeys` and `tm_car_accounts` have ON DELETE CASCADE).
+    let has_journeys: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_journeys') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if has_journeys {
+        sqlx::query("UPDATE public.tm_journeys SET car_id = $2 WHERE car_id = $1")
+            .bind(source_car_id)
+            .bind(target_car_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let has_push_subs: bool =
+        sqlx::query_scalar("SELECT to_regclass('private.tm_web_push_subs') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if has_push_subs {
+        sqlx::query("UPDATE private.tm_web_push_subs SET car_id = $2 WHERE car_id = $1")
+            .bind(source_car_id)
+            .bind(target_car_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let has_car_accounts: bool =
+        sqlx::query_scalar("SELECT to_regclass('private.tm_car_accounts') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if has_car_accounts {
+        sqlx::query(
+            "INSERT INTO private.tm_car_accounts (car_id, account_id, remote_eid, manual_override, last_seen_at)
+             SELECT $2, account_id, remote_eid, manual_override, last_seen_at
+             FROM private.tm_car_accounts
+             WHERE car_id = $1
+             ON CONFLICT (car_id, account_id) DO NOTHING",
+        )
+        .bind(source_car_id)
+        .bind(target_car_id)
+        .execute(&mut *tx)
+        .await?;
+        if !delete_source {
+            sqlx::query("DELETE FROM private.tm_car_accounts WHERE car_id = $1")
+                .bind(source_car_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
 
     let deleted_source = if delete_source {
         sqlx::query("DELETE FROM public.cars WHERE id = $1")

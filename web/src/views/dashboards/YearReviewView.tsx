@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   FeaturePrefs,
   fmtLen,
@@ -35,17 +35,26 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
   const c = useThemeColors();
   const uLen = settings.unit_of_length;
   const uTemp = settings.unit_of_temperature;
+  const prevCarIdRef = useRef(carId);
 
   useEffect(() => {
+    const carChanged = prevCarIdRef.current !== carId;
+    const effectiveYear = carChanged ? undefined : year;
+    if (carChanged) {
+      prevCarIdRef.current = carId;
+      setYear(undefined);
+      setRep(null);
+      setShareOpen(false);
+    }
     const ac = new AbortController();
     setLoading(true);
     setErr(null);
     yearReviewApi
-      .get(carId, year, localTzOffsetMins(), ac.signal)
+      .get(carId, effectiveYear, localTzOffsetMins(), ac.signal)
       .then((res) => {
         if (!ac.signal.aborted) {
           setRep(res);
-          if (year == null) setYear(res.year);
+          if (effectiveYear == null) setYear(res.year);
         }
       })
       .catch((e: any) => {

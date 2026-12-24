@@ -105,14 +105,14 @@ export function GrafanaPanelRenderer({
     const uniqueParts = Array.from(new Set(parts));
     const errText = uniqueParts.length > 0 ? uniqueParts.join('; ') : null;
     const refs = failedFrames.map((f) => f.ref_id).filter(Boolean);
-    const transformed = applyGrafanaTransformations(okFrames, panel.transformations, vars);
+    const transformed = applyGrafanaTransformations(okFrames, panel.transformations, vars, varTexts);
     return {
       ...transformed,
       combinedError: errText,
       partialError: errText,
       partialRefs: refs,
     };
-  }, [result, allPanelResults, panel.transformations, vars]);
+  }, [result, allPanelResults, panel.transformations, vars, varTexts]);
 
   const colConfigs = useMemo(
     () => table.columns.map((c) => resolveFieldConfig(panel, c, vars, dynamicConfig, varTexts)),

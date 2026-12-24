@@ -571,9 +571,14 @@ pub fn auto_interval_for_span(from_ms: i64, to_ms: i64) -> String {
 
 pub fn format_tz_offset(tz_mins: i32) -> String {
     let clamped = tz_mins.clamp(-720, 840);
-    let sign = if clamped >= 0 { '+' } else { '-' };
+    if clamped == 0 {
+        return "UTC".to_owned();
+    }
+    // PostgreSQL `timezone(zone, ts)` and `date_trunc(..., zone)` require POSIX timezone strings
+    // where negative offsets are east of Greenwich (`UTC-08:00` == ISO `+08:00`).
+    let posix_sign = if clamped > 0 { '-' } else { '+' };
     let abs = clamped.abs();
-    format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
+    format!("UTC{posix_sign}{:02}:{:02}", abs / 60, abs % 60)
 }
 
 /// Compile Grafana macros and template variables into pure PostgreSQL SQL.
@@ -1136,7 +1141,10 @@ pub async fn resolve_dashboard_vars_full(
         && let Ok(init_tx) = begin_readonly_tx(pool).await
     {
         let mut tx_opt = Some(init_tx);
-        for pass in 0..2 {
+        let mut last_errs: HashMap<String, String> = HashMap::new();
+        for pass in 0..4 {
+            let mut resolved_in_pass = 0usize;
+            let mut pending_unresolved = 0usize;
             for pv in &mut parsed_items {
                 let Some(ref mut tx) = tx_opt else {
                     break;
@@ -1158,18 +1166,21 @@ pub async fn resolve_dashboard_vars_full(
                     continue;
                 }
                 if pv.name == "exclude_formatted_string" && dash.source == "builtin" {
-                    let safe_arr = build_exclude_formatted_string(
-                        vars.get("exclude").map(String::as_str).unwrap_or(""),
-                    );
-                    pv.options = vec![GrafanaVariableOption {
-                        value: safe_arr.clone(),
-                        text: safe_arr.clone(),
-                    }];
-                    vars.insert(pv.name.clone(), safe_arr);
-                    trusted_raw.insert(pv.name.clone());
+                    if pass == 0 {
+                        let safe_arr = build_exclude_formatted_string(
+                            vars.get("exclude").map(String::as_str).unwrap_or(""),
+                        );
+                        pv.options = vec![GrafanaVariableOption {
+                            value: safe_arr.clone(),
+                            text: safe_arr.clone(),
+                        }];
+                        vars.insert(pv.name.clone(), safe_arr);
+                        trusted_raw.insert(pv.name.clone());
+                        resolved_in_pass += 1;
+                    }
                     continue;
                 }
-                if pass == 1 && !pv.options.is_empty() {
+                if pass > 0 && !pv.options.is_empty() {
                     continue;
                 }
                 if validate_read_only_sql(&pv.q_sql).is_err() {
@@ -1211,12 +1222,15 @@ pub async fn resolve_dashboard_vars_full(
                             }
                             if !fetched.is_empty() {
                                 pv.options = fetched;
+                                last_errs.remove(&pv.name);
+                                resolved_in_pass += 1;
+                            } else {
+                                pending_unresolved += 1;
                             }
                         }
                         Err(e) => {
-                            if pass == 1 && pv.hide == 2 && pv.options.is_empty() {
-                                hidden_var_err = Some(format!("var '${}' query failed: {e}", pv.name));
-                            }
+                            pending_unresolved += 1;
+                            last_errs.insert(pv.name.clone(), format!("var '${}' query failed: {e}", pv.name));
                             if let Some(prev_tx) = tx_opt.take() {
                                 let _ = prev_tx.rollback().await;
                             }
@@ -1241,9 +1255,30 @@ pub async fn resolve_dashboard_vars_full(
                     } else {
                         vars.insert(pv.name.clone(), first.value.clone());
                     }
+                } else if pv.hide != 2 && !vars.contains_key(&pv.name) {
+                    let def = pv
+                        .cur_val
+                        .as_deref()
+                        .filter(|v| !v.is_empty() && *v != "$__all")
+                        .map(str::to_owned)
+                        .or_else(|| pv.all_value.clone())
+                        .or_else(|| pv.options.first().map(|o| o.value.clone()));
+                    if let Some(d) = def {
+                        vars.insert(pv.name.clone(), d);
+                    }
                 }
             }
-            if tx_opt.is_none() {
+            if tx_opt.is_none() || pending_unresolved == 0 || (pass > 0 && resolved_in_pass == 0) {
+                break;
+            }
+        }
+        for pv in &parsed_items {
+            if pv.hide == 2
+                && pv.kind == "query"
+                && pv.options.is_empty()
+                && let Some(err_msg) = last_errs.get(&pv.name)
+            {
+                hidden_var_err = Some(err_msg.clone());
                 break;
             }
         }
@@ -3843,5 +3878,8 @@ mod tests {
         for bad in ["", "not-json", "[1,2,3]", "123", "' OR 1=1 --"] {
             assert_eq!(sanitize_var_value("aux", bad, false), "{}", "bad input: {bad}");
         }
+        assert_eq!(format_tz_offset(0), "UTC");
+        assert_eq!(format_tz_offset(480), "UTC-08:00");
+        assert_eq!(format_tz_offset(-480), "UTC+08:00");
     }
 }

@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   api,
   DrivePickerRow,
   FeaturePrefs,
   fmtLen,
+  fmtTemp,
   GlobalSettings,
   isAbortError,
   JourneyRoute,
@@ -54,6 +55,8 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
   const [busy, setBusy] = useState(false);
 
   const uLen = settings.unit_of_length;
+  const uTemp = settings.unit_of_temperature;
+  const prevCarIdRef = useRef(carId);
 
   async function loadAll(signal?: AbortSignal) {
     setLoading(true);
@@ -77,6 +80,15 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
   }
 
   useEffect(() => {
+    if (prevCarIdRef.current !== carId) {
+      prevCarIdRef.current = carId;
+      setExpandedId(null);
+      setRoutes({});
+      setWeatherMap({});
+      setEditing(null);
+      setCreateOpen(false);
+      setShareState(null);
+    }
     const ac = new AbortController();
     loadAll(ac.signal);
     return () => ac.abort();
@@ -123,7 +135,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
       eyebrow: lang === 'zh' ? '多段旅程战报' : 'Journey Recap',
       title: j.title,
       subtitle: `${j.start_address || '—'} → ${j.end_address || '—'}`,
-      badge: w?.temp_c != null ? `${Math.round(w.temp_c)}°C` : `${j.drive_count} ${lang === 'zh' ? '段' : 'legs'}`,
+      badge: w?.temp_c != null ? fmtTemp(w.temp_c, uTemp) : `${j.drive_count} ${lang === 'zh' ? '段' : 'legs'}`,
       routeSegments: route?.segments,
       stats: [
         { label: lang === 'zh' ? '总里程' : 'Distance', value: `${j.distance.toFixed(1)} ${uLen}`, accent: true },
@@ -249,7 +261,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                           </span>
                           {weather?.temp_c != null && (
                             <span class="tm-weather-pill is-tabular">
-                              {Math.round(weather.temp_c)}°C · {weather.condition}
+                              {fmtTemp(weather.temp_c, uTemp)} · {weather.condition}
                             </span>
                           )}
                         </div>
@@ -272,6 +284,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                         )}
                         <button
                           type="button"
+                          disabled={busy}
                           class="button is-small is-light"
                           onClick={() => setEditing({ id: j.id, title: j.title, notes: j.notes })}
                         >
@@ -279,10 +292,24 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                         </button>
                         <button
                           type="button"
+                          disabled={busy}
                           class="button is-small is-danger is-light"
                           onClick={async () => {
-                            await journeysApi.remove(j.id);
-                            await loadAll();
+                            const confirmMsg =
+                              lang === 'zh'
+                                ? `确定删除旅程「${j.title}」吗？（不会删除原始行程记录）`
+                                : `Delete journey "${j.title}"? (Underlying drives will not be deleted.)`;
+                            if (typeof window !== 'undefined' && !window.confirm(confirmMsg)) return;
+                            setBusy(true);
+                            try {
+                              await journeysApi.remove(j.id);
+                              if (expandedId === j.id) setExpandedId(null);
+                              await loadAll();
+                            } catch (e: any) {
+                              setErr(e?.message || String(e));
+                            } finally {
+                              setBusy(false);
+                            }
                           }}
                         >
                           {t(lang, 'common.delete')}
@@ -407,11 +434,22 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
               </button>
               <button
                 type="button"
+                disabled={busy || !editing.title.trim()}
                 class="button is-small is-link"
                 onClick={async () => {
-                  await journeysApi.update(editing.id, { title: editing.title, notes: editing.notes });
-                  setEditing(null);
-                  await loadAll();
+                  setBusy(true);
+                  try {
+                    await journeysApi.update(editing.id, {
+                      title: editing.title.trim(),
+                      notes: editing.notes,
+                    });
+                    setEditing(null);
+                    await loadAll();
+                  } catch (e: any) {
+                    setErr(e?.message || String(e));
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
               >
                 {t(lang, 'common.save')}

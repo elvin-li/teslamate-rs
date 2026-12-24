@@ -454,10 +454,22 @@ pub fn summary_to_messages(
 pub fn spawn_mqtt_client(
     cfg: MqttConfig,
     car_ids: Vec<i16>,
+    summary_rx: mpsc::Receiver<VehicleSummary>,
+    cmd_tx: mpsc::Sender<MqttCommand>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    status: Arc<MqttStatus>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_mqtt_client_with_units(cfg, car_ids, summary_rx, cmd_tx, shutdown_rx, status, None)
+}
+
+pub fn spawn_mqtt_client_with_units(
+    mut cfg: MqttConfig,
+    car_ids: Vec<i16>,
     mut summary_rx: mpsc::Receiver<VehicleSummary>,
     cmd_tx: mpsc::Sender<MqttCommand>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     status: Arc<MqttStatus>,
+    mut units_rx: Option<tokio::sync::watch::Receiver<(String, String, String)>>,
 ) -> tokio::task::JoinHandle<()> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -512,6 +524,44 @@ pub fn spawn_mqtt_client(
                         }
                         info!("MQTT client disconnected gracefully");
                         break;
+                    }
+                }
+                Ok(()) = async {
+                    match units_rx.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(ref rx) = units_rx {
+                        let (len_u, temp_u, press_u) = rx.borrow().clone();
+                        if cfg.unit_of_length != len_u
+                            || cfg.unit_of_temperature != temp_u
+                            || cfg.unit_of_pressure != press_u
+                        {
+                            cfg.unit_of_length = len_u;
+                            cfg.unit_of_temperature = temp_u;
+                            cfg.unit_of_pressure = press_u;
+                            discovery_dirty.clear();
+                            if cfg.discovery_enabled {
+                                for summary in last_summaries.values() {
+                                    let (topic, payload) = build_device_discovery_message(&cfg, summary);
+                                    if discovery_dirty.should_publish(&topic, &payload, false) {
+                                        let msg = OutgoingMessage {
+                                            topic,
+                                            payload,
+                                            retain: true,
+                                            qos: 1,
+                                        };
+                                        if publish_or_queue(&client, &mut offline_buf, connected, msg) {
+                                            status.mark_published();
+                                        }
+                                    }
+                                }
+                                if connected && !offline_buf.is_empty() {
+                                    drain_offline(&client, &mut offline_buf, &status, 16);
+                                }
+                            }
+                        }
                     }
                 }
                 ev = event_loop.poll() => {

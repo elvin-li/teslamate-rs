@@ -32,10 +32,26 @@ import { TpmsChassisWidget } from '../../components/TeslaIcons';
 import { Lang, t } from '../../lib/i18n';
 
 const toLen = (km: number | null | undefined, u: 'km' | 'mi') =>
-  km == null ? null : Number((u === 'mi' ? km / 1.60934 : km).toFixed(2));
+  km == null ? null : Number((u === 'mi' ? km / 1.609344 : km).toFixed(2));
 
 const toTemp = (c: number | null | undefined, u: 'C' | 'F') =>
   c == null ? null : Number((u === 'F' ? (c * 9) / 5 + 32 : c).toFixed(1));
+
+function formatSpeedBandLabel(band: string, uLen: 'km' | 'mi'): string {
+  if (uLen !== 'mi') return band;
+  const rangeMatch = /^(\d+)\s*[-–]\s*(\d+)/.exec(band.trim());
+  if (rangeMatch) {
+    const lo = Math.round(Number(rangeMatch[1]) / 1.609344);
+    const hi = Math.round(Number(rangeMatch[2]) / 1.609344);
+    return `${lo}-${hi} mph`;
+  }
+  const plusMatch = /^(?:>=?)?\s*(\d+)\s*\+?/.exec(band.trim());
+  if (plusMatch && (band.includes('+') || band.includes('>') || band.includes('≥'))) {
+    const lo = Math.round(Number(plusMatch[1]) / 1.609344);
+    return `${lo}+ mph`;
+  }
+  return band.replace(/km\/h/gi, 'mph');
+}
 
 
 export function DriveDetailPanel({
@@ -367,7 +383,11 @@ export function DriveDetailPanel({
           {weather?.temp_c != null && (
             <span class="tm-weather-pill is-tabular">
               {fmtTemp(weather.temp_c, uTemp)} · {weather.condition}
-              {weather.wind_kmh != null ? ` · ${Math.round(weather.wind_kmh)} km/h` : ''}
+              {weather.wind_kmh != null
+                ? uLen === 'mi'
+                  ? ` · ${Math.round(weather.wind_kmh / 1.609344)} mph`
+                  : ` · ${Math.round(weather.wind_kmh)} km/h`
+                : ''}
             </span>
           )}
           {prefs.share_cards_enabled && (
@@ -468,15 +488,19 @@ export function DriveDetailPanel({
                   <tr>
                     <th>{lang === 'zh' ? '速度区间' : 'Band'}</th>
                     <th>{lang === 'zh' ? '里程' : 'Dist'}</th>
-                    <th>Wh/km</th>
+                    <th>{`Wh/${uLen}`}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {bands.bands.map((b) => (
                     <tr key={b.band}>
-                      <td>{b.band}</td>
+                      <td>{formatSpeedBandLabel(b.band, uLen)}</td>
                       <td class="is-tabular">{fmtLen(b.distance_km, uLen, 1)} ({b.distance_pct.toFixed(0)}%)</td>
-                      <td class="is-tabular">{b.wh_per_km != null ? b.wh_per_km.toFixed(0) : '—'}</td>
+                      <td class="is-tabular">
+                        {b.wh_per_km != null
+                          ? (uLen === 'mi' ? b.wh_per_km * 1.609344 : b.wh_per_km).toFixed(0)
+                          : '—'}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -1267,14 +1291,18 @@ export function MonthlyReportDashboardView({
                             type="button"
                             class="button is-small is-light mr-1"
                             onClick={async () => {
-                              await placesApi.saveOverride({
-                                loc_key: p.loc_key!,
-                                custom_name: p.custom_name ?? null,
-                                pinned_home: !p.pinned_home,
-                                hidden: Boolean(p.hidden),
-                                charge_category: (p.charge_category as any) || 'auto',
-                              });
-                              setRetryNonce((n) => n + 1);
+                              try {
+                                await placesApi.saveOverride({
+                                  loc_key: p.loc_key!,
+                                  custom_name: p.custom_name ?? null,
+                                  pinned_home: !p.pinned_home,
+                                  hidden: Boolean(p.hidden),
+                                  charge_category: (p.charge_category as any) || 'auto',
+                                });
+                                setRetryNonce((n) => n + 1);
+                              } catch (e: any) {
+                                setErrs((prev) => ({ ...prev, places: e?.message || String(e) }));
+                              }
                             }}
                           >
                             {p.pinned_home ? t(lang, 'place.unpin_home') : t(lang, 'place.pin_home')}
@@ -1294,14 +1322,18 @@ export function MonthlyReportDashboardView({
                             type="button"
                             class="button is-small is-light"
                             onClick={async () => {
-                              await placesApi.saveOverride({
-                                loc_key: p.loc_key!,
-                                custom_name: p.custom_name ?? null,
-                                pinned_home: Boolean(p.pinned_home),
-                                hidden: !p.hidden,
-                                charge_category: (p.charge_category as any) || 'auto',
-                              });
-                              setRetryNonce((n) => n + 1);
+                              try {
+                                await placesApi.saveOverride({
+                                  loc_key: p.loc_key!,
+                                  custom_name: p.custom_name ?? null,
+                                  pinned_home: Boolean(p.pinned_home),
+                                  hidden: !p.hidden,
+                                  charge_category: (p.charge_category as any) || 'auto',
+                                });
+                                setRetryNonce((n) => n + 1);
+                              } catch (e: any) {
+                                setErrs((prev) => ({ ...prev, places: e?.message || String(e) }));
+                              }
                             }}
                           >
                             {p.hidden ? t(lang, 'place.unhide') : t(lang, 'place.hide')}
@@ -1351,15 +1383,19 @@ export function MonthlyReportDashboardView({
                         type="button"
                         class="button is-small is-link"
                         onClick={async () => {
-                          await placesApi.saveOverride({
-                            loc_key: editingPlace.loc_key!,
-                            custom_name: placeAlias.trim() || null,
-                            pinned_home: Boolean(editingPlace.pinned_home),
-                            hidden: Boolean(editingPlace.hidden),
-                            charge_category: placeCat,
-                          });
-                          setEditingPlace(null);
-                          setRetryNonce((n) => n + 1);
+                          try {
+                            await placesApi.saveOverride({
+                              loc_key: editingPlace.loc_key!,
+                              custom_name: placeAlias.trim() || null,
+                              pinned_home: Boolean(editingPlace.pinned_home),
+                              hidden: Boolean(editingPlace.hidden),
+                              charge_category: placeCat,
+                            });
+                            setEditingPlace(null);
+                            setRetryNonce((n) => n + 1);
+                          } catch (e: any) {
+                            setErrs((prev) => ({ ...prev, places: e?.message || String(e) }));
+                          }
                         }}
                       >
                         {t(lang, 'common.save')}

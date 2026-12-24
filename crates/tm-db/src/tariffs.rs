@@ -32,6 +32,34 @@ fn default_days_mask() -> i16 {
     127
 }
 
+/// Lazily ensures `public.tm_manual_charge_costs` exists without touching `public.schema_migrations`
+/// or acquiring DDL locks once created.
+pub async fn ensure_manual_charge_costs_table(pool: &PgPool) -> Result<()> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_manual_charge_costs') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if exists {
+        return Ok(());
+    }
+    let mut conn = pool.acquire().await?;
+    let _ = sqlx::query("SET client_min_messages = WARNING")
+        .execute(&mut *conn)
+        .await;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS public.tm_manual_charge_costs (
+            charging_process_id INTEGER PRIMARY KEY REFERENCES public.charging_processes(id) ON DELETE CASCADE,
+            updated_at TIMESTAMP NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')
+        )",
+    )
+    .execute(&mut *conn)
+    .await?;
+    let _ = sqlx::query("SET client_min_messages = NOTICE")
+        .execute(&mut *conn)
+        .await;
+    Ok(())
+}
+
 /// Ensures the optional Time-of-Use tariff table exists alongside official Ecto tables.
 pub async fn ensure_tou_tariff_schema(pool: &PgPool) -> Result<()> {
     let mut conn = pool.acquire().await?;

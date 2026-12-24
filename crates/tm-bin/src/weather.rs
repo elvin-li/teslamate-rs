@@ -66,23 +66,30 @@ pub async fn fetch_or_get_weather(
     let date_utc = hour_utc.date();
     let day_anchor = date_utc.and_hms_opt(0, 0, 0)?;
     let flight_key = (glat, glon, day_anchor);
-    {
-        let mut inflight = state.weather_inflight.lock().await;
-        if !inflight.insert(flight_key) {
-            drop(inflight);
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            return get_cached_weather(&state.pool, glat, glon, hour_utc)
-                .await
-                .ok()
-                .flatten();
-        }
+    let already_inflight = {
+        let mut inflight = state
+            .weather_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        !inflight.insert(flight_key)
+    };
+    if already_inflight {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        return get_cached_weather(&state.pool, glat, glon, hour_utc)
+            .await
+            .ok()
+            .flatten();
     }
-    struct InflightGuard<'a>(&'a tokio::sync::Mutex<std::collections::HashSet<(i32, i32, NaiveDateTime)>>, (i32, i32, NaiveDateTime));
+    struct InflightGuard<'a>(
+        &'a std::sync::Mutex<std::collections::HashSet<(i32, i32, NaiveDateTime)>>,
+        (i32, i32, NaiveDateTime),
+    );
     impl Drop for InflightGuard<'_> {
         fn drop(&mut self) {
-            if let Ok(mut g) = self.0.try_lock() {
-                g.remove(&self.1);
-            }
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.1);
         }
     }
     let _guard = InflightGuard(&state.weather_inflight, flight_key);
