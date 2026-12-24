@@ -20,6 +20,7 @@ NON_INTERACTIVE="false"
 REVOKE_SUPERUSER="false"
 FORCE="false"
 ENCRYPTION_KEY_ARG=""
+ENCRYPTION_KEY_EXPLICIT="false"
 PG_CONNECT_PORT=""
 TMP_HBA=""
 TMP_NEW_ENV=""
@@ -70,7 +71,7 @@ while [[ $# -gt 0 ]]; do
     --profile) PROFILE="${2:?missing value for --profile}"; shift 2 ;;
     --no-tune) NO_TUNE="true"; shift ;;
     --tz) TZ_ARG="${2:?missing value for --tz}"; shift 2 ;;
-    --encryption-key) ENCRYPTION_KEY_ARG="${2:?missing value for --encryption-key}"; shift 2 ;;
+    --encryption-key) ENCRYPTION_KEY_ARG="${2:?missing value for --encryption-key}"; ENCRYPTION_KEY_EXPLICIT="true"; shift 2 ;;
     --env-file) ENV_FILE="${2:?missing value for --env-file}"; shift 2 ;;
     --skip-install) SKIP_INSTALL="true"; shift ;;
     --non-interactive) NON_INTERACTIVE="true"; shift ;;
@@ -638,7 +639,7 @@ if $NEED_ENV_SUDO test -f "$ENV_FILE"; then
   upsert_env_in_place "$TMP_NEW_ENV" "POSTGRES_PASSWORD" "$DB_PASS"
   upsert_env_in_place "$TMP_NEW_ENV" "POSTGRES_DB" "$DB_NAME"
   upsert_env_in_place "$TMP_NEW_ENV" "POSTGRES_SHARED_BUFFERS" "$SHARED_BUFFERS"
-  if [[ -n "$ENCRYPTION_KEY_ARG" ]]; then
+  if [[ "$ENCRYPTION_KEY_EXPLICIT" == "true" && -n "$ENCRYPTION_KEY_ARG" ]]; then
     upsert_env_in_place "$TMP_NEW_ENV" "ENCRYPTION_KEY" "$ENCRYPTION_KEY_ARG"
   fi
   if grep -Eq '^[[:space:]]*(export[[:space:]]+)?DATABASE_URL=' "$TMP_NEW_ENV"; then

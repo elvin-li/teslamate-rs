@@ -86,7 +86,6 @@ fn close_pending_activities(state: &mut VehicleState, effects: &mut Effects) {
     if let Some(cid) = state.active_charging_id.take() {
         effects.push(Effect::CompleteCharging { charging_id: cid });
     }
-    state.active_update_id = None;
 }
 
 /// Pure, deterministic, zero-I/O vehicle telemetry state machine.
@@ -747,6 +746,9 @@ fn handle_asleep_or_offline(
                 return;
             }
             close_pending_activities(state, effects);
+            if let Some(uid) = state.active_update_id.take() {
+                effects.push(Effect::CancelUpdate { update_id: uid });
+            }
             transition_to_sleep(state, target, db_kind, now_ms, effects);
         }
         VehiclePhase::Charging | VehiclePhase::Updating => {
@@ -759,6 +761,9 @@ fn handle_asleep_or_offline(
                 }
             }
             close_pending_activities(state, effects);
+            if let Some(uid) = state.active_update_id.take() {
+                effects.push(Effect::CancelUpdate { update_id: uid });
+            }
             transition_to_sleep(state, target, db_kind, now_ms, effects);
         }
         p if p == target => {
@@ -771,6 +776,9 @@ fn handle_asleep_or_offline(
         }
         _ => {
             close_pending_activities(state, effects);
+            if let Some(uid) = state.active_update_id.take() {
+                effects.push(Effect::CancelUpdate { update_id: uid });
+            }
             transition_to_sleep(state, target, db_kind, now_ms, effects);
         }
     }
