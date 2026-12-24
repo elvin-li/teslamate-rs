@@ -260,8 +260,26 @@ async fn same_origin_csrf_guard(
             let Ok(sfs) = sfs_val.to_str() else {
                 return (StatusCode::FORBIDDEN, "Invalid Sec-Fetch-Site header").into_response();
             };
-            if sfs.trim().eq_ignore_ascii_case("cross-site") {
-                return (StatusCode::FORBIDDEN, "Cross-site request blocked").into_response();
+            match sfs.trim().to_ascii_lowercase().as_str() {
+                "cross-site" => {
+                    return (StatusCode::FORBIDDEN, "Cross-site request blocked").into_response();
+                }
+                "same-site" => {
+                    return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
+                }
+                "same-origin" => {
+                    if let Some(origin_val) = req.headers().get(header::ORIGIN)
+                        && origin_val.to_str().is_err()
+                    {
+                        return (StatusCode::FORBIDDEN, "Invalid Origin header").into_response();
+                    }
+                    return next.run(req).await;
+                }
+                "none" => {}
+                _ => {
+                    return (StatusCode::FORBIDDEN, "Invalid Sec-Fetch-Site header")
+                        .into_response();
+                }
             }
         }
         if let Some(origin_val) = req.headers().get(header::ORIGIN) {
@@ -286,7 +304,9 @@ async fn same_origin_csrf_guard(
             let Some((origin_auth, origin_https, origin_default_port)) = origin_parsed else {
                 return (StatusCode::FORBIDDEN, "Invalid Origin header").into_response();
             };
-            let fwd_proto_https = if state.config.trust_proxy_headers {
+            let trust_proxy_for_csrf =
+                state.config.trust_proxy_headers || state.config.http_unix_socket().is_some();
+            let fwd_proto_https = if trust_proxy_for_csrf {
                 req.headers()
                     .get_all("x-forwarded-proto")
                     .iter()
@@ -309,7 +329,19 @@ async fn same_origin_csrf_guard(
             let expected_default_port = fwd_proto_https
                 .map(|h| if h { 443 } else { 80 })
                 .unwrap_or(origin_default_port);
-            let fwd_host_hdr = if state.config.trust_proxy_headers {
+            let fwd_port = if trust_proxy_for_csrf {
+                req.headers()
+                    .get_all("x-forwarded-port")
+                    .iter()
+                    .next_back()
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.rsplit(',').next())
+                    .and_then(|p| p.trim().parse::<u16>().ok())
+            } else {
+                None
+            };
+            let authority_default_port = Some(fwd_port.unwrap_or(expected_default_port));
+            let fwd_host_hdr = if trust_proxy_for_csrf {
                 req.headers()
                     .get_all("x-forwarded-host")
                     .iter()
@@ -318,23 +350,13 @@ async fn same_origin_csrf_guard(
             } else {
                 None
             };
-            let fwd_auth = fwd_host_hdr.and_then(|h| {
-                let fwd_port = req
-                    .headers()
-                    .get_all("x-forwarded-port")
-                    .iter()
-                    .next_back()
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.rsplit(',').next())
-                    .and_then(|p| p.trim().parse::<u16>().ok())
-                    .or(Some(expected_default_port));
-                extract_header_authority(h, fwd_port)
-            });
+            let fwd_auth = fwd_host_hdr
+                .and_then(|h| extract_header_authority(h, authority_default_port));
             let host_auth = req
                 .headers()
                 .get(header::HOST)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|h| extract_header_authority(h, Some(expected_default_port)));
+                .and_then(|h| extract_header_authority(h, authority_default_port));
             let allowed = if fwd_host_hdr.is_some() {
                 fwd_auth.as_ref() == Some(&origin_auth)
             } else {
@@ -4352,5 +4374,129 @@ mod tests {
             .unwrap();
         let res_ws = app.oneshot(req_ws).await.unwrap();
         assert_eq!(res_ws.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn csrf_guard_allows_unix_socket_proxy_with_portless_host_and_xfp() {
+        let mut state_ref = make_test_state(None, false);
+        let state_mut = Arc::get_mut(&mut state_ref).expect("unique Arc");
+        let mut cfg = state_mut.config.clone();
+        cfg.http_unix_socket = Some(std::path::PathBuf::from("/tmp/teslamate-rs.sock"));
+        cfg.trust_proxy_headers = false;
+        state_mut.config = cfg;
+        let app = build_router(state_ref);
+
+        // Full Nginx Unix-socket header set (Host stripped of :4000, X-Forwarded-Port: 4000, no Sec-Fetch-Site)
+        let ok_xfh = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "192.168.1.10")
+            .header("x-forwarded-proto", "http")
+            .header("x-forwarded-host", "192.168.1.10")
+            .header("x-forwarded-port", "4000")
+            .header(header::ORIGIN, "http://192.168.1.10:4000")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(ok_xfh).await.unwrap().status(), StatusCode::OK);
+
+        // Without X-Forwarded-Host, Host + X-Forwarded-Port still matches
+        let ok_host_only = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "192.168.1.10")
+            .header("x-forwarded-proto", "http")
+            .header("x-forwarded-port", "4000")
+            .header(header::ORIGIN, "http://192.168.1.10:4000")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(ok_host_only).await.unwrap().status(), StatusCode::OK);
+
+        // Mismatched port
+        let bad_port = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "192.168.1.10")
+            .header("x-forwarded-proto", "http")
+            .header("x-forwarded-host", "192.168.1.10")
+            .header("x-forwarded-port", "4000")
+            .header(header::ORIGIN, "http://192.168.1.10:9999")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(bad_port).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Mismatched host
+        let bad_host = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "192.168.1.10")
+            .header("x-forwarded-proto", "http")
+            .header("x-forwarded-host", "192.168.1.10")
+            .header("x-forwarded-port", "4000")
+            .header(header::ORIGIN, "http://nas.example.com:4000")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(bad_host).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Mismatched scheme
+        let bad_scheme = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "192.168.1.10")
+            .header("x-forwarded-proto", "http")
+            .header("x-forwarded-host", "192.168.1.10")
+            .header("x-forwarded-port", "4000")
+            .header(header::ORIGIN, "https://192.168.1.10:4000")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(bad_scheme).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn csrf_guard_handles_sec_fetch_site_same_origin_and_same_site() {
+        let app = make_test_router();
+
+        // Sec-Fetch-Site: same-origin is trusted even when Host lacks custom port
+        let ok_same_origin = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::HOST, "teslamate.example.com")
+            .header(header::ORIGIN, "https://teslamate.example.com:8443")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(ok_same_origin).await.unwrap().status(), StatusCode::OK);
+
+        // Sec-Fetch-Site: same-site must be rejected
+        let bad_same_site = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header("sec-fetch-site", "same-site")
+            .header(header::HOST, "teslamate.example.com")
+            .header(header::ORIGIN, "https://teslamate.example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(bad_same_site).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Sec-Fetch-Site: same-origin with non-UTF-8 Origin must still be rejected
+        let bad_origin = axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap();
+        let bad_non_utf8 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::HOST, "teslamate.example.com")
+            .header(header::ORIGIN, bad_origin)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(bad_non_utf8).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Unknown Sec-Fetch-Site value must be rejected
+        let bad_bogus = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header("sec-fetch-site", "bogus")
+            .header(header::HOST, "teslamate.example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(bad_bogus).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
 }

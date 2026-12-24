@@ -84,6 +84,7 @@ mkdir -p "$BACKUP_DIR" "$IMPORT_DIR" "$SRTM_CACHE_DIR"
 
 export PORT="4000"
 export HTTP_BINDING_ADDRESS="0.0.0.0"
+export TRUST_PROXY_HEADERS="${TRUST_PROXY_HEADERS:-true}"
 export DATABASE_POOL_SIZE="${DATABASE_POOL_SIZE:-6}"
 if bashio::config.has_value 'auth_password'; then
   export AUTH_PASSWORD="$(bashio::config 'auth_password')"

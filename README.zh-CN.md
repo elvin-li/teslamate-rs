@@ -378,7 +378,7 @@ cargo build --release --bin teslamate-rs
 | | `PORT` | `4000` | HTTP / WebSocket 监听端口 |
 | | `HTTP_BINDING_ADDRESS` | `0.0.0.0` | HTTP 服务监听地址 |
 | | `HTTP_UNIX_SOCKET` | *未设置* | 可选本地反代 Unix Domain Socket 监听路径 |
-| | `TRUST_PROXY_HEADERS` | `false` | 信任反代追加的 `X-Forwarded-*` / `X-Real-IP` 头（仅在可信反代后开启） |
+| | `TRUST_PROXY_HEADERS` | `false` | 信任反代追加的 `X-Forwarded-*` / `X-Real-IP` 头（配置 `HTTP_UNIX_SOCKET` 时自动用于 CSRF 校验，Home Assistant 插件默认开启） |
 | | `AUTH_USERNAME` | `admin` | HTTP Basic Auth 用户名（配置了 `AUTH_PASSWORD` 后生效） |
 | | `AUTH_PASSWORD` | *未设置* | 可选网页访问密码（`/health` 与 `/health/ready` 探针豁免） |
 | | `TZ` | `UTC` | 运行时区（如 `UTC`、`America/New_York`、`Europe/Berlin`、`Asia/Shanghai`） |

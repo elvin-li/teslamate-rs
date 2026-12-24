@@ -378,7 +378,7 @@ All environment variables are parsed by [`crates/tm-bin/src/config.rs`](crates/t
 | | `PORT` | `4000` | HTTP/WebSocket listening port |
 | | `HTTP_BINDING_ADDRESS` | `0.0.0.0` | HTTP server bind address |
 | | `HTTP_UNIX_SOCKET` | *unset* | Optional Unix domain socket path for local reverse proxies |
-| | `TRUST_PROXY_HEADERS` | `false` | Trust proxy-appended `X-Forwarded-*` / `X-Real-IP` headers (enable only behind a trusted reverse proxy) |
+| | `TRUST_PROXY_HEADERS` | `false` | Trust proxy-appended `X-Forwarded-*` / `X-Real-IP` headers (auto-enabled for CSRF when `HTTP_UNIX_SOCKET` is set, and enabled by default in the Home Assistant Add-on) |
 | | `AUTH_USERNAME` | `admin` | HTTP Basic Auth username (active when `AUTH_PASSWORD` is non-empty) |
 | | `AUTH_PASSWORD` | *unset* | Optional HTTP Basic Auth password (`/health` and `/health/ready` stay exempt) |
 | | `TZ` | `UTC` | Runtime timezone (e.g. `UTC`, `America/New_York`, `Europe/Berlin`, `Asia/Shanghai`) |
