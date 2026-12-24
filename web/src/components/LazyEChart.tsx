@@ -29,6 +29,10 @@ function loadEChart(): Promise<(props: LazyEChartProps) => any> {
   return pendingLoad;
 }
 
+export function preloadEChart() {
+  loadEChart().catch(() => {});
+}
+
 export function LazyEChart({
   option,
   height = 240,

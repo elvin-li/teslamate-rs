@@ -8,7 +8,8 @@ import {
   TimeRangeQuery,
 } from './lib/api';
 import { initLiveSummaries, patchLiveSummary, useLiveCarSummary } from './lib/liveStore';
-import { TmLogoSvg } from './components/GrafanaWidgets';
+import { preloadOsmMap, TmLogoSvg } from './components/GrafanaWidgets';
+import { preloadEChart } from './components/LazyEChart';
 import { NavIcon, NavIconName, TeslaBrandEmblem, TeslaVehicleSvg } from './components/TeslaIcons';
 import { Lang, normalizeLang, t, translateDashboardTitle, translateVehicleState } from './lib/i18n';
 import { HomeView } from './views/HomeView';
@@ -18,14 +19,32 @@ type GeofencesViewProps = Parameters<typeof import('./views/GeofencesView').Geof
 type SettingsViewProps = Parameters<typeof import('./views/SettingsView').SettingsView>[0];
 
 function makeLazyView<P extends object>(loader: () => Promise<ComponentType<P>>) {
-  return function LazyView(props: P) {
-    const [Mod, setMod] = useState<ComponentType<P> | null>(null);
+  let cached: ComponentType<P> | null = null;
+  let pending: Promise<ComponentType<P>> | null = null;
+  const load = () => {
+    if (cached) return Promise.resolve(cached);
+    if (!pending) {
+      pending = loader()
+        .then((comp) => {
+          cached = comp;
+          return comp;
+        })
+        .catch((err) => {
+          pending = null;
+          throw err;
+        });
+    }
+    return pending;
+  };
+  const LazyView = function LazyView(props: P) {
+    const [Mod, setMod] = useState<ComponentType<P> | null>(() => cached);
     const [failed, setFailed] = useState(false);
     const [attempt, setAttempt] = useState(0);
     useEffect(() => {
+      if (Mod && attempt === 0) return;
       let alive = true;
       setFailed(false);
-      loader()
+      load()
         .then((comp) => {
           if (alive) setMod(() => comp);
         })
@@ -59,7 +78,11 @@ function makeLazyView<P extends object>(loader: () => Promise<ComponentType<P>>)
       );
     }
     return <Mod {...props} />;
+  } as ((props: P) => any) & { preload: () => void };
+  LazyView.preload = () => {
+    load().catch(() => {});
   };
+  return LazyView;
 }
 
 const LazyDashboardsHost = makeLazyView<DashboardsHostProps>(() =>
@@ -411,6 +434,21 @@ export function App() {
 
   useEffect(() => {
     refreshBootstrap();
+    if (section === 'home') {
+      preloadOsmMap();
+      preloadEChart();
+    } else if (section === 'dashboards') {
+      LazyDashboardsHost.preload();
+      preloadEChart();
+      if (!['monthly-report', 'journeys', 'year-review'].includes(dashUid)) {
+        grafanaApi.prefetch(dashUid);
+      }
+    } else if (section === 'geofences') {
+      LazyGeofencesView.preload();
+      preloadOsmMap();
+    } else if (section === 'settings') {
+      LazySettingsView.preload();
+    }
     const onHash = () => {
       const r = parseHashRoute();
       setSection(r.section);

@@ -48,7 +48,7 @@ pub async fn serve_static(uri: Uri, req_headers: HeaderMap) -> Response {
     let cache_ctrl = if asset.immutable {
         "public, max-age=31536000, immutable"
     } else {
-        "no-store, must-revalidate"
+        "no-cache"
     };
 
     let builder = Response::builder()
@@ -66,14 +66,27 @@ pub async fn serve_static(uri: Uri, req_headers: HeaderMap) -> Response {
             .body(Body::from(asset.data))
             .unwrap()
     } else {
-        let mut raw = Vec::new();
-        let mut dec = brotli::Decompressor::new(asset.data, 4096);
-        if dec.read_to_end(&mut raw).is_err() {
+        let data: &'static [u8] = asset.data;
+        let raw_res = if data.len() >= 16 * 1024 {
+            tokio::task::spawn_blocking(move || {
+                let mut raw = Vec::new();
+                let mut dec = brotli::Decompressor::new(data, 4096);
+                dec.read_to_end(&mut raw).map(|_| raw)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            let mut raw = Vec::new();
+            let mut dec = brotli::Decompressor::new(data, 4096);
+            dec.read_to_end(&mut raw).ok().map(|_| raw)
+        };
+        let Some(raw) = raw_res else {
             return Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .body(Body::from("Asset decompression error"))
                 .unwrap();
-        }
+        };
         builder
             .header(header::VARY, HeaderValue::from_static("Accept-Encoding"))
             .body(Body::from(raw))

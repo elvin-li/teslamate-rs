@@ -18,6 +18,7 @@ import {
 } from '../../lib/grafanaTransforms';
 import { Lang, t, translateGrafanaLabel, translateGrafanaOption } from '../../lib/i18n';
 import { GrafanaPanelRenderer } from '../../components/GrafanaPanelRenderer';
+import { preloadEChart } from '../../components/LazyEChart';
 import { MobileSpan, resolvePanelFrames, selectTargetColumns } from '../../components/grafana/utils';
 
 const EMPTY_VAR_TEXTS: Record<string, string> = {};
@@ -397,6 +398,10 @@ export function GrafanaDashboardView({
   const [loadedDetailKey, setLoadedDetailKey] = useState<string>('');
   const lastSingleDriveIdRef = useRef<string>('');
   const detailLoaded = !isDetailDash || loadedDetailKey === curDetailKey;
+
+  useEffect(() => {
+    preloadEChart();
+  }, []);
 
   useEffect(() => {
     if (isDriveDetail && vars.drive_id && vars.drive_id !== 'all') {

@@ -2228,6 +2228,7 @@ pub async fn get_footprint(
                AND d.end_date IS NOT NULL
                AND p.car_id = $1
                AND p.date >= $2 - INTERVAL '1 day'
+               AND p.date <= $3 + INTERVAL '1 day'
                AND p.date <= d.end_date + INTERVAL '1 hour'
              ORDER BY d.start_date ASC, d.id ASC, p.date ASC, p.id ASC"
         } else {
@@ -2249,6 +2250,7 @@ pub async fn get_footprint(
                   AND d.end_date IS NOT NULL
                   AND p.car_id = $1
                   AND p.date >= $2 - INTERVAL '1 day'
+                  AND p.date <= $3 + INTERVAL '1 day'
                   AND p.date <= d.end_date + INTERVAL '1 hour'
             )
             SELECT drive_id, lat, lon

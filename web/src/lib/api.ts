@@ -1452,10 +1452,52 @@ export interface GrafanaQueryResponse {
   cached: boolean;
 }
 
+const dashDefCache = new Map<string, NormalizedDashboard>();
+const dashDefInflight = new Map<string, Promise<NormalizedDashboard>>();
+
+function withAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 export const grafanaApi = {
   list: () => req<GrafanaDashboardListItem[]>('/api/grafana/dashboards'),
-  get: (uid: string, signal?: AbortSignal) =>
-    req<NormalizedDashboard>(`/api/grafana/dashboards/${encodeURIComponent(uid)}`, { signal }),
+  get: (uid: string, signal?: AbortSignal) => {
+    const cached = dashDefCache.get(uid);
+    if (cached) return Promise.resolve(cached);
+    let inflight = dashDefInflight.get(uid);
+    if (!inflight) {
+      inflight = req<NormalizedDashboard>(`/api/grafana/dashboards/${encodeURIComponent(uid)}`)
+        .then((d) => {
+          dashDefCache.set(uid, d);
+          return d;
+        })
+        .finally(() => {
+          dashDefInflight.delete(uid);
+        });
+      dashDefInflight.set(uid, inflight);
+    }
+    return withAbortSignal(inflight, signal);
+  },
+  prefetch: (uid: string) => {
+    grafanaApi.get(uid).catch(() => {});
+  },
   query: (
     uid: string,
     body: {
@@ -1472,16 +1514,26 @@ export const grafanaApi = {
       body: JSON.stringify({ tz_offset_mins: localTzOffsetMins(), ...body }),
       signal,
     }),
-  syncUpstream: () => req<{ synced: number }>('/api/grafana/sync-upstream', { method: 'POST' }),
-  importJson: (raw: any) =>
-    req<GrafanaDashboardListItem>('/api/grafana/import', {
+  syncUpstream: async () => {
+    const res = await req<{ synced: number }>('/api/grafana/sync-upstream', { method: 'POST' });
+    dashDefCache.clear();
+    return res;
+  },
+  importJson: async (raw: any) => {
+    const res = await req<GrafanaDashboardListItem>('/api/grafana/import', {
       method: 'POST',
       body: JSON.stringify(raw),
-    }),
-  deleteCustom: (uid: string) =>
-    req<{ ok: boolean }>(`/api/grafana/dashboards/${encodeURIComponent(uid)}`, {
+    });
+    dashDefCache.clear();
+    return res;
+  },
+  deleteCustom: async (uid: string) => {
+    const res = await req<{ ok: boolean }>(`/api/grafana/dashboards/${encodeURIComponent(uid)}`, {
       method: 'DELETE',
-    }),
+    });
+    dashDefCache.clear();
+    return res;
+  },
 };
 
 export type CloudProvider = 'gcs' | 'gdrive' | 's3' | 'webdav';

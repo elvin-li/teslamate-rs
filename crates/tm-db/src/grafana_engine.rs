@@ -2053,57 +2053,59 @@ fn optimize_panel_raw_sql<'a>(
     }
     if uid == "FkUpJpQZk" {
         if panel_id == 42 {
-            return std::borrow::Cow::Owned(raw_sql.replace(
+            let mut sql = raw_sql.replace(
                 "AND car_id = $car_id\n",
                 "AND car_id = $car_id AND ideal_battery_range_km IS NOT NULL\n",
-            ));
+            );
+            if span_ms >= 14 * 86_400_000 {
+                sql = sql.replace("$__timeGroup(date, '5s')", "$__timeGroup(date, $__interval)");
+            }
+            return std::borrow::Cow::Owned(sql);
         }
-        if span_ms >= 30 * 86_400_000 {
+        if span_ms >= 14 * 86_400_000 {
             if panel_id == 6 && ref_id == "A" {
-                return std::borrow::Cow::Borrowed(
-                    "WITH d_win AS ( \
-                        SELECT id, start_position_id, end_position_id, \
-                               GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0) AS dur, \
-                               SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur \
-                        FROM drives \
-                        WHERE car_id = $car_id AND end_date IS NOT NULL \
-                          AND start_position_id IS NOT NULL AND end_position_id IS NOT NULL \
-                          AND $__timeFilter(start_date) \
-                    ), pts AS ( \
-                        SELECT d.id AS d_id, d.end_position_id, \
-                               d.start_position_id + ((d.end_position_id - d.start_position_id)::bigint * gs.i / GREATEST(1, LEAST(59, CEIL(4000.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::int AS tid \
-                        FROM d_win d \
-                        CROSS JOIN LATERAL generate_series(0, GREATEST(1, LEAST(59, CEIL(4000.0 * d.dur / NULLIF(d.total_dur, 0))::int))) AS gs(i) \
-                    ) SELECT DISTINCT ON (p.id) p.date AS time, pts.d_id AS drive_id, p.latitude, p.longitude \
-                    FROM pts CROSS JOIN LATERAL ( \
-                        SELECT id, date, latitude, longitude FROM positions \
-                        WHERE id >= pts.tid AND id <= pts.end_position_id AND drive_id = pts.d_id \
-                        ORDER BY id ASC LIMIT 1 \
-                    ) p ORDER BY p.id ASC",
-                );
+                return std::borrow::Cow::Borrowed(if span_ms >= 90 * 86_400_000 {
+                    "SELECT DISTINCT ON (floor(extract(epoch FROM date) / 180)) \
+                        date AS time, drive_id, latitude, longitude \
+                    FROM positions \
+                    WHERE car_id = $car_id \
+                      AND ideal_battery_range_km IS NOT NULL \
+                      AND drive_id IS NOT NULL \
+                      AND $__timeFilter(date) \
+                    ORDER BY floor(extract(epoch FROM date) / 180), date ASC"
+                } else {
+                    "SELECT DISTINCT ON (floor(extract(epoch FROM date) / 30)) \
+                        date AS time, drive_id, latitude, longitude \
+                    FROM positions \
+                    WHERE car_id = $car_id \
+                      AND ideal_battery_range_km IS NOT NULL \
+                      AND drive_id IS NOT NULL \
+                      AND $__timeFilter(date) \
+                    ORDER BY floor(extract(epoch FROM date) / 30), date ASC"
+                });
             }
             if panel_id == 8 && ref_id == "A" {
-                return std::borrow::Cow::Borrowed(
-                    "WITH d_win AS ( \
-                        SELECT id, start_position_id, end_position_id, \
-                               GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0) AS dur, \
-                               SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur \
-                        FROM drives \
-                        WHERE car_id = $car_id AND end_date IS NOT NULL \
-                          AND start_position_id IS NOT NULL AND end_position_id IS NOT NULL \
-                          AND $__timeFilter(start_date) \
-                    ), pts AS ( \
-                        SELECT d.id AS d_id, d.end_position_id, \
-                               d.start_position_id + ((d.end_position_id - d.start_position_id)::bigint * gs.i / GREATEST(1, LEAST(39, CEIL(2400.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::int AS tid \
-                        FROM d_win d \
-                        CROSS JOIN LATERAL generate_series(0, GREATEST(1, LEAST(39, CEIL(2400.0 * d.dur / NULLIF(d.total_dur, 0))::int))) AS gs(i) \
-                    ) SELECT $__timeGroup(p.date, '15m') AS time, ROUND(convert_m(avg(p.elevation), '$alternative_length_unit')) AS elevation_${alternative_length_unit} \
-                    FROM pts CROSS JOIN LATERAL ( \
-                        SELECT date, elevation FROM positions \
-                        WHERE id >= pts.tid AND id <= pts.end_position_id AND drive_id = pts.d_id \
-                        ORDER BY id ASC LIMIT 1 \
-                    ) p WHERE p.elevation IS NOT NULL GROUP BY 1 ORDER BY 1 ASC",
-                );
+                return std::borrow::Cow::Borrowed(if span_ms >= 90 * 86_400_000 {
+                    "SELECT $__timeGroup(date, '15m') AS time, \
+                        ROUND(convert_m(avg(elevation), '$alternative_length_unit')) AS elevation_${alternative_length_unit} \
+                    FROM positions \
+                    WHERE car_id = $car_id \
+                      AND ideal_battery_range_km IS NOT NULL \
+                      AND elevation IS NOT NULL \
+                      AND $__timeFilter(date) \
+                    GROUP BY 1 \
+                    ORDER BY 1 ASC"
+                } else {
+                    "SELECT $__timeGroup(date, '5m') AS time, \
+                        ROUND(convert_m(avg(elevation), '$alternative_length_unit')) AS elevation_${alternative_length_unit} \
+                    FROM positions \
+                    WHERE car_id = $car_id \
+                      AND ideal_battery_range_km IS NOT NULL \
+                      AND elevation IS NOT NULL \
+                      AND $__timeFilter(date) \
+                    GROUP BY 1 \
+                    ORDER BY 1 ASC"
+                });
             }
         }
     }
@@ -3337,7 +3339,7 @@ pub async fn query_grafana_dashboard(
     let trusted_arc = Arc::new(trusted_raw);
     let hidden_err_arc = Arc::new(hidden_var_err);
     let dash_uid = uid.to_owned();
-    let sem = Arc::new(Semaphore::new(2));
+    let sem = Arc::new(Semaphore::new(3));
     let mut handles = Vec::new();
     let user_has_from = req.from_ms.is_some();
     let shared_src_ids: std::collections::HashSet<i64> = norm

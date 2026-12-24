@@ -553,19 +553,29 @@ export function TimeRangeBar({
   );
 }
 
+let cachedOsmMap: ComponentType<OsmMapProps> | null = null;
 let osmMapPromise: Promise<{ default: ComponentType<OsmMapProps> }> | null = null;
 function loadOsmMap() {
   if (!osmMapPromise) {
-    osmMapPromise = import('./OsmMapImpl').catch((err) => {
-      osmMapPromise = null;
-      throw err;
-    });
+    osmMapPromise = import('./OsmMapImpl')
+      .then((m) => {
+        cachedOsmMap = m.default;
+        return m;
+      })
+      .catch((err) => {
+        osmMapPromise = null;
+        throw err;
+      });
   }
   return osmMapPromise;
 }
 
+export function preloadOsmMap() {
+  loadOsmMap().catch(() => {});
+}
+
 export function OsmMap(props: OsmMapProps) {
-  const [Comp, setComp] = useState<ComponentType<OsmMapProps> | null>(null);
+  const [Comp, setComp] = useState<ComponentType<OsmMapProps> | null>(() => cachedOsmMap);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {

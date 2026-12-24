@@ -36,15 +36,19 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
   const uLen = settings.unit_of_length;
   const uTemp = settings.unit_of_temperature;
   const prevCarIdRef = useRef(carId);
+  const loadedKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     const carChanged = prevCarIdRef.current !== carId;
     const effectiveYear = carChanged ? undefined : year;
     if (carChanged) {
       prevCarIdRef.current = carId;
+      loadedKeyRef.current = null;
       setYear(undefined);
       setRep(null);
       setShareOpen(false);
+    } else if (effectiveYear != null && loadedKeyRef.current === `${carId}:${effectiveYear}`) {
+      return;
     }
     const ac = new AbortController();
     setLoading(true);
@@ -53,6 +57,7 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
       .get(carId, effectiveYear, localTzOffsetMins(), ac.signal)
       .then((res) => {
         if (!ac.signal.aborted) {
+          loadedKeyRef.current = `${carId}:${res.year}`;
           setRep(res);
           if (effectiveYear == null) setYear(res.year);
         }

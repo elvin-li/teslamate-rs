@@ -751,17 +751,39 @@ async fn bootstrap(
         req.extensions().get::<crate::device_auth::AuthPrincipal>(),
         Some(crate::device_auth::AuthPrincipal::ReadOnlyToken { .. })
     );
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
-    let cars = list_cars_with_settings(&state.pool).await.map_err(db_err)?;
-    let geofences = list_geofences(&state.pool).await.map_err(db_err)?;
+    let (settings_res, cars_res, geofences_res, mqtt_status, tok_acct_opt) = tokio::join!(
+        get_global_settings(&state.pool),
+        list_cars_with_settings(&state.pool),
+        list_geofences(&state.pool),
+        state.mqtt_status.snapshot(),
+        async {
+            if is_readonly {
+                None
+            } else {
+                let (tok, accts) = tokio::join!(
+                    build_token_status(&state),
+                    build_account_summaries(&state),
+                );
+                Some((tok, accts))
+            }
+        }
+    );
+    let settings = settings_res.map_err(db_err)?;
+    let cars = cars_res.map_err(db_err)?;
+    let geofences = geofences_res.map_err(db_err)?;
     let summaries_map = state.summaries.read().await.clone();
     let summaries: HashMap<String, _> = summaries_map
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
-    let mqtt_status = state.mqtt_status.snapshot().await;
     let feature_prefs = state.feature_prefs.read().await.clone();
-    let (token_status, accounts, auth_role) = if is_readonly {
+    let (token_status, accounts, auth_role) = if let Some((tok, accts)) = tok_acct_opt {
+        (
+            serde_json::to_value(tok).unwrap_or_default(),
+            serde_json::to_value(accts).unwrap_or_default(),
+            "admin",
+        )
+    } else {
         (
             serde_json::json!({
                 "has_tokens": false,
@@ -771,12 +793,6 @@ async fn bootstrap(
             }),
             serde_json::json!([]),
             "readonly",
-        )
-    } else {
-        (
-            serde_json::to_value(build_token_status(&state).await).unwrap_or_default(),
-            serde_json::to_value(build_account_summaries(&state).await).unwrap_or_default(),
-            "admin",
         )
     };
 

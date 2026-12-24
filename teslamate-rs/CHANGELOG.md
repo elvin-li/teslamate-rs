@@ -7,6 +7,11 @@
   - Updated `same_origin_csrf_guard` to trust browser-enforced `Sec-Fetch-Site: same-origin` (while rejecting `same-site` and invalid tokens), automatically honor `X-Forwarded-*` (including `X-Forwarded-Port` with `Host` fallback) when `HTTP_UNIX_SOCKET` is set, and default `TRUST_PROXY_HEADERS=true` in the Home Assistant Add-on (`teslamate-rs/rootfs/run.sh`).
   - Kept `pairing_redeem` rate-limit client IP keying strictly gated on explicit `TRUST_PROXY_HEADERS`.
   - Updated Nginx FAQ snippets (`docs/FAQ.md`, `docs/FAQ.zh-CN.md`) to use `Host $http_host` alongside `X-Forwarded-Host $http_host` and `X-Forwarded-Port $server_port`, and clarified `TRUST_PROXY_HEADERS` defaults in both READMEs.
+- **Page-Load & Dashboard Performance**:
+  - Excluded `.css` from Vite's `leaflet` `manualChunks` rule to eliminate unwanted `leaflet-*.js` preload and static import on non-map pages (`44 KB gz` saved on initial load).
+  - Added module-level caches and parallel boot preloading (`preloadOsmMap`, `preloadEChart`, `LazyView.preload`, in-memory `grafanaApi.get` definition cache with in-flight deduplication), and eliminated the duplicate initial `/api/year-review` request.
+  - Parallelized `/api/bootstrap` DB queries via `tokio::join!` (`55.7 ms → 8.6 ms`), switched non-immutable static assets to `Cache-Control: no-cache`, and offloaded `>=16 KiB` HTTP Brotli decompression to `spawn_blocking`.
+  - Replaced `FkUpJpQZk` (`Trip`) `LATERAL` probe rewrites with direct partial-index scans and `$__interval` on Panel 42 (`30d: 1,248 ms → 91 ms`, `1y: 2,994 ms → 540 ms`), raised per-dashboard panel semaphore from `2` to `3` (`temperatures 1y: 561 ms → 370 ms`), and bounded `get_footprint` upper date.
 
 ## 0.9.4
 
