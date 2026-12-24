@@ -209,19 +209,27 @@ pub fn create_backup_blocking(
     });
 
     let write_res = (|| -> Result<(), String> {
+        if let Ok(meta) = fs::symlink_metadata(&tmp_path) {
+            if !meta.file_type().is_file() {
+                return Err("temporary backup path exists and is not a regular file".to_owned());
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt;
             fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .open(&tmp_path)
                 .map_err(|e| format!("failed to create backup file: {e}"))?
         };
         #[cfg(not(unix))]
-        let file = File::create(&tmp_path)
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
             .map_err(|e| format!("failed to create backup file: {e}"))?;
         let mut gz = GzEncoder::new(file, Compression::default());
         let mut reader = BufReader::with_capacity(64 * 1024, stdout);

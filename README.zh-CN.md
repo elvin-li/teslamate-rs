@@ -46,12 +46,12 @@
 | 对比维度 | 官方原版 (Elixir + Grafana) | TeslaMate-RS（`v0.9.3`） |
 | --- | --- | --- |
 | **二进制与技术栈** | Elixir BEAM + Phoenix + 独立 Grafana 容器 | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** 静态 Linux 单文件（纯 `rustls` 零 OpenSSL，2 线程 Tokio 运行时，`512 KiB` 栈） |
-| **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9**（**`420.2 KB`**，ECharts 纯按需异步加载） |
+| **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9**（**`448.6 KiB`**，`459,347 bytes`，ECharts 6 与 Leaflet 1.9 均按需异步加载） |
 | **内存占用** | 多容器常驻 `~550–650 MB` RSS | `vmmap` 实测空闲仅 **`4.1 MB`** / 重负载 1 年多表查询后 **`11.0 MB`** |
 | **车辆休眠 DB 连接** | BEAM / Grafana 长连接池常驻 | **归零连接池**（`min_connections = 0`、`idle_timeout = 60s`，车辆休眠后 PG 活跃连接自动归 **`0`**） |
 | **磁盘写事务次数** | 逐帧写入 `positions` | `PositionBatcher` **`UNNEST` 微批原子写入**（满 15 帧 / 5 秒 / 状态切换 / `SIGTERM` 强制落盘，减少 **`85%+`** 写事务） |
 | **1 年跨度分析耗时** | Grafana 逐面板串行 SQL（1y `行程详情` `12,358 ms`） | 内置只读事务 + `ETag`/gzip 缓存引擎（1y `行程详情` **`124 ms`**、`行程统计` **`135 ms`**、`满电续航估算` **`136 ms`**，缓存命中 **`1.1 ms`**） |
-| **PostgreSQL 与结构** | PG 15–17（`public.schema_migrations` + `AES.GCM.V1`） | 支持 **PG 15–19**（直接执行 `109` 条 Ecto 迁移，不建 `_sqlx_migrations`，仅增 `3` 张 `tm_*` 辅助表，原库零改动、免重登） |
+| **PostgreSQL 与结构** | PG 15–17（`public.schema_migrations` + `AES.GCM.V1`） | 支持 **PG 15–19**（直接执行 `109` 条 Ecto 迁移，不建 `_sqlx_migrations`，仅增 `14` 张 `tm_*` 辅助表：`public` 7 张 + `private` 7 张，原库零改动、免重登） |
 | **界面、主题与电价** | 仅英文界面、单一固定围栏电价 | **简体中文 / English**、**6 套明暗双色主题**、**3 档字号密度**（标准 / 紧凑 / 大字护眼）、**峰谷分时电价**、**MQTT/HA 实时状态**、**GPX/CSV 导出**、**全模块化独立开关**（24h 时间轴、多段旅程、年度回顾、PNG 战报卡、挪车折叠、只读 MCP、纯 Rust Web Push、多设备只读令牌） |
 
 ### 为什么这么快
@@ -73,12 +73,12 @@
 
 前端资源体量（预压缩）
   Grafana + Phoenix 前端        ████████████████████  ~300 MB+
-  TeslaMate-RS Brotli-11 SPA    ▏                     420.2 KB  （ECharts 6 按需懒加载 + Leaflet 1.9 Canvas 渲染）
+  TeslaMate-RS Brotli-11 SPA    ▏                     448.6 KiB  （ECharts 6 与 Leaflet 1.9 Canvas 均按需懒加载）
 ```
 
 没有任何玄学——核心在于消除了每一层的无效开销：
 - **零跨进程序列化跳转**：看板 SQL 直接在进程内通过 `BEGIN TRANSACTION READ ONLY` 与服务端降采样执行，告别 Phoenix → HTTP → Grafana → 浏览器多跳转发。
-- **毫秒级缓存与极简前端**：单调 `ETag` + `304` + 实时 `gzip` 让二次打开低至 **`1.1 ms`**；内嵌 **`420.2 KB`** Brotli-11 SPA 严格按需异步加载 ECharts，首屏秒开。
+- **毫秒级缓存与极简前端**：单调 `ETag` + `304` + 实时 `gzip` 让二次打开低至 **`1.1 ms`**；内嵌 **`448.6 KiB`** Brotli-11 SPA 严格按需异步加载 ECharts 与 Leaflet，首屏秒开。
 - **`UNNEST` 批量原子落盘（写事务 `-85%+`）**：`PositionBatcher` 把高频坐标打包为数组一次写入，显著减少 WAL 写入放大，延长树莓派 SD 卡与 SSD 寿命。
 - **连接池休眠归零与受限运行时**：2-Worker Tokio（`512 KiB` 栈）搭配 `rustls`（零 OpenSSL），车辆休眠 60 秒后连接池自动缩容至 **`0`**。
 - **零堆内存地形直读**：SRTM `.hgt` 瓦片通过 `8 字节` `read_exact_at` 偏移直读，不把整块高程网格加载进内存。
@@ -214,7 +214,7 @@
 
 ## 30 秒无损平滑迁移（随时回滚）
 
-由于 TeslaMate-RS 共享官方 Ecto 库结构（`public.schema_migrations`）与 `Cloak.Ciphers.AES.GCM` 密钥体系（仅额外增加 `tm_accounts`、`tm_car_accounts`、`tm_geofence_tariffs` 三张隔离辅助表，绝不修改任何官方表），现有用户迁移 **无需重新登录或转换数据库**：
+由于 TeslaMate-RS 共享官方 Ecto 库结构（`public.schema_migrations`）与 `Cloak.Ciphers.AES.GCM` 密钥体系（仅额外增加 `14` 张 `tm_*` 前缀隔离辅助表：`public` 下 7 张 `tm_manual_charge_costs`、`tm_geofence_tariffs`、`tm_feature_prefs`、`tm_journeys`、`tm_journey_drives`、`tm_place_overrides`、`tm_weather_cache`；`private` 下 7 张 `tm_accounts`、`tm_car_accounts`、`tm_device_tokens`、`tm_pairing_codes`、`tm_web_push_vapid`、`tm_web_push_subs`、`tm_web_push_log`，绝不修改任何官方表），现有用户迁移 **无需重新登录或转换数据库**：
 
 1. **停止** 官方 `teslamate` 与 `grafana` 容器（保持现有 PostgreSQL 运行）。
 2. **启动 `teslamate-rs`**：使用相同的 `DATABASE_*` 参数与完全一致的 `ENCRYPTION_KEY`（可用 [deploy/docker-compose.external-db.yml](deploy/docker-compose.external-db.yml)、Home Assistant Add-on `external` 模式或原生二进制）。
@@ -370,7 +370,7 @@ cargo build --release --bin teslamate-rs
 | | `DATABASE_PORT` | `5432` | PostgreSQL 端口 |
 | | `DATABASE_NAME` | `teslamate` | 数据库名 |
 | | `DATABASE_SOCKET_DIR` | *未设置* | Unix Domain Socket 目录（可选） |
-| | `DATABASE_POOL_SIZE` | `3` | 最大连接数（空闲 60 秒后仍自动缩容至 `0`） |
+| | `DATABASE_POOL_SIZE` | `6` | 最大连接数（Docker Compose / `.env.example` 覆盖为 `3`；空闲 60 秒后仍自动缩容至 `0`） |
 | | `DATABASE_TIMEOUT` | `60000` | SQL 查询超时时间（毫秒） |
 | | `DATABASE_SSL` | `false` | TLS 模式（`false`、`noverify`，或需配套 `DATABASE_SSL_CA_CERT_FILE` 的 `true`） |
 | | `DATABASE_SSL_CA_CERT_FILE` | *未设置* | PostgreSQL 自定义 CA 证书路径（启用 `DATABASE_SSL=true` 时必填） |
@@ -408,7 +408,7 @@ cargo build --release --bin teslamate-rs
 - **会误唤醒休眠中的车辆吗？**
   不会。`tm-core` 状态机在 `TryingToSleep`、`Asleep`、`Offline` 下仅做不会唤醒车机的状态检查，睡眠或离线时主动断开 Streaming，并在收到限流/静默事件时严格遵守 `retry_after`。
 - **从官方 TeslaMate 切过来之后还能切回去吗？**
-  可以。`teslamate-rs` 直接运行官方 109 条 Ecto 迁移且不修改任何官方表结构（仅使用 3 张 `tm_*` 前缀辅助表），停止后即可随时切回官方容器。
+  可以。`teslamate-rs` 直接运行官方 109 条 Ecto 迁移且不修改任何官方表结构（仅使用 14 张 `tm_*` 前缀辅助表：`public` 7 张 + `private` 7 张），停止后即可随时切回官方容器。
 - **如何安全获取特斯拉 OAuth 登录令牌？**
   切勿向陌生网站提交特斯拉账号密码！建议在本地用开源工具 [Tesla Auth](https://github.com/adriankumpf/tesla_auth) 生成 Access / Refresh Token 后粘贴到 **设置 → 账号管理**。
 - **同时支持国际版和中国区特斯拉账号吗？**

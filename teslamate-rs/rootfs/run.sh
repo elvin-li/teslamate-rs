@@ -231,14 +231,30 @@ SQL
 
   CHILD_PID=""
   REVOKE_PID=""
+  revoke_temp_su() {
+    if [[ "$NEEDS_TEMP_SU" == "1" ]]; then
+      if su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d postgres >/dev/null <<SQL
+SELECT format('ALTER ROLE %I NOSUPERUSER', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'));
+\gexec
+SQL
+      then
+        bashio::log.info "Revoked temporary SUPERUSER from DB role."
+        NEEDS_TEMP_SU="0"
+      else
+        bashio::log.error "Failed to revoke temporary SUPERUSER from DB role!"
+      fi
+    fi
+  }
   stop_stack() {
     if [[ -n "$REVOKE_PID" ]] && kill -0 "$REVOKE_PID" 2>/dev/null; then
       kill -TERM "$REVOKE_PID" 2>/dev/null || true
+      wait "$REVOKE_PID" 2>/dev/null || true
     fi
     if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
       kill -TERM "$CHILD_PID" 2>/dev/null || true
       wait "$CHILD_PID" || true
     fi
+    revoke_temp_su
     bashio::log.info "Stopping embedded PostgreSQL 17 cleanly..."
     su-exec postgres pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
     exit 0
@@ -250,19 +266,25 @@ SQL
 
   if [[ "$NEEDS_TEMP_SU" == "1" ]]; then
     (
-      for _ in $(seq 1 90); do
+      TRIES=0
+      while kill -0 "$CHILD_PID" 2>/dev/null; do
         sleep 2
-        if ! kill -0 "$CHILD_PID" 2>/dev/null; then
-          exit 0
-        fi
+        TRIES=$((TRIES + 1))
         DONE="$(su-exec postgres psql -h 127.0.0.1 -p 5432 -d "$DB_NAME" -tA -c "SELECT CASE WHEN to_regclass('public.schema_migrations') IS NOT NULL AND EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = 20250407155134) THEN '1' ELSE '0' END;" 2>/dev/null || echo "0")"
         if [[ "$DONE" == "1" ]]; then
-          su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d postgres >/dev/null <<SQL || true
+          if su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d postgres >/dev/null <<SQL
 SELECT format('ALTER ROLE %I NOSUPERUSER', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'));
 \gexec
 SQL
-          bashio::log.info "Initial geo-extension migrations complete; revoked temporary SUPERUSER."
-          exit 0
+          then
+            bashio::log.info "Initial geo-extension migrations complete; revoked temporary SUPERUSER."
+            exit 0
+          else
+            bashio::log.error "Failed to revoke temporary SUPERUSER after migration; will retry."
+          fi
+        fi
+        if (( TRIES % 90 == 0 )); then
+          bashio::log.warning "Still waiting for initial geo-extension migrations to finish before revoking temporary SUPERUSER (${TRIES}x2s)..."
         fi
       done
     ) &
@@ -273,7 +295,9 @@ SQL
   wait "$CHILD_PID" || EXIT_CODE=$?
   if [[ -n "$REVOKE_PID" ]] && kill -0 "$REVOKE_PID" 2>/dev/null; then
     kill -TERM "$REVOKE_PID" 2>/dev/null || true
+    wait "$REVOKE_PID" 2>/dev/null || true
   fi
+  revoke_temp_su
   su-exec postgres pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
   exit "$EXIT_CODE"
 fi

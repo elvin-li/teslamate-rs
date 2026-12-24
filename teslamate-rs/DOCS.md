@@ -1,6 +1,6 @@
 # TeslaMate-RS Home Assistant Add-on
 
-Ultra-lean single-binary Rust drop-in implementation of TeslaMate (`~7.8 MB` macOS / `~8.4–10.0 MiB` Linux static binary, `4.1 MB` idle / `11.0 MB` active physical footprint) with compile-time Brotli-11 embedded Web Cockpit (`420.2 KB` + strict lazy-loaded ECharts), optional **embedded ultra-lean PostgreSQL 17**, full Ecto schema compatibility (`public.schema_migrations`), Cloak `AES.GCM.V1` token decryption, Time-of-Use geofence tariffs, live MQTT/HA connection status, GPX/CSV exports, automated backup & FastCDC incremental cloud backup, and historical drive/charge merge tools.
+Ultra-lean single-binary Rust drop-in implementation of TeslaMate (`~7.8 MB` macOS / `~8.4–10.0 MiB` Linux static binary, `4.1 MB` idle / `11.0 MB` active physical footprint) with compile-time Brotli-11 embedded Web Cockpit (`448.6 KiB` + lazy-loaded ECharts 6 & Leaflet 1.9), optional **embedded ultra-lean PostgreSQL 17**, full Ecto schema compatibility (`public.schema_migrations`), Cloak `AES.GCM.V1` token decryption, Time-of-Use geofence tariffs, live MQTT/HA connection status, GPX/CSV exports, automated backup & FastCDC incremental cloud backup, and historical drive/charge merge tools.
 
 ## Database Modes (`database_mode`)
 
@@ -31,7 +31,9 @@ Ultra-lean single-binary Rust drop-in implementation of TeslaMate (`~7.8 MB` mac
 | `postgres_shared_buffers_mb` | `32` | Shared buffers for `embedded` PG17 (`16–512` MB) |
 | `database_host` / `database_port` | `core-postgres` / `5432` | External PostgreSQL host and port |
 | `database_name` / `database_user` / `database_pass` | `teslamate` / `teslamate` / `""` | Database name, role, and password (auto-generated if blank in `embedded`) |
-| `database_ssl` | `false` | External DB TLS mode (`false` or `noverify`) |
+| `database_ssl` | `false` | External DB TLS mode (`false`, `noverify`, or `true` requiring `database_ssl_ca_cert_file`) |
+| `database_ssl_ca_cert_file` | `""` | Custom CA certificate path for `database_ssl: true` |
+| `auth_password` | `""` | Optional HTTP Basic Auth password (`/health` and `/health/ready` stay exempt) |
 | `encryption_key` | `""` | Vault encryption key (`AES.GCM.V1`; keep original key when migrating) |
 | `mqtt_enabled` | `true` | Enable MQTT telemetry publishing |
 | `mqtt_host` / `mqtt_port` / `mqtt_username` / `mqtt_password` / `mqtt_namespace` | auto / `1883` / `""` | Auto-discovered from Supervisor `mqtt` service when `mqtt_host` is blank |

@@ -1117,9 +1117,9 @@ pub(crate) async fn complete_charging_process_with_energy_used<'c>(
             && (cpu.is_some() || fee.is_some())
         {
             let unit_cost = match (billing, cpu) {
-                (BillingType::PerKwh, Some(rate)) => effective_kwh.map(|e| e * rate),
+                (BillingType::PerKwh, Some(rate)) => effective_kwh.and_then(|e| e.checked_mul(rate)),
                 (BillingType::PerMinute, Some(rate)) => {
-                    dur_min.map(|m| Decimal::from(m) * rate)
+                    dur_min.and_then(|m| Decimal::from(m).checked_mul(rate))
                 }
                 _ => None,
             };
@@ -1128,7 +1128,10 @@ pub(crate) async fn complete_charging_process_with_energy_used<'c>(
             } else {
                 Decimal::ZERO
             };
-            let total = unit_cost.unwrap_or(Decimal::ZERO) + eff_fee;
+            let total = unit_cost
+                .unwrap_or(Decimal::ZERO)
+                .checked_add(eff_fee)
+                .unwrap_or(Decimal::MAX);
             cost = Some(total.round_dp(2));
         }
     } else if cost.is_none() && free_sc && is_supercharger {

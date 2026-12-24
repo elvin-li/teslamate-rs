@@ -1265,3 +1265,27 @@ fn stale_stream_frame_does_not_clear_stream_blind_or_update_ts() {
     assert_eq!(s1.stream_blind, Some(StreamBlindReason::Connection));
     assert!(eff.is_empty());
 }
+
+#[test]
+fn delayed_stream_frame_older_than_poll_does_not_clear_stream_blind() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let mut state = VehicleState::new(1_000);
+    state.phase = VehiclePhase::Online;
+    state.last_poll_ts_ms = Some(50_000);
+    state.last_stream_ts_ms = Some(30_000);
+    state.stream_blind = Some(StreamBlindReason::Connection);
+
+    let delayed = StreamSnapshot {
+        timestamp_ms: 40_000,
+        shift_state: Some("D".to_owned()),
+        ..Default::default()
+    };
+    let (s1, eff) = transition(state, InputEvent::StreamFrame(delayed), 60_000, &settings);
+    assert_eq!(s1.last_stream_ts_ms, Some(30_000));
+    assert_eq!(s1.stream_blind, Some(StreamBlindReason::Connection));
+    assert_eq!(s1.phase, VehiclePhase::Online);
+    assert!(eff.is_empty());
+}

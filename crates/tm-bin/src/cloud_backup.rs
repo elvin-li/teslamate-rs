@@ -1098,11 +1098,12 @@ trait CheckedJsonExt {
 impl CheckedJsonExt for reqwest::Response {
     async fn into_checked_json(self, label: &str) -> Result<serde_json::Value, String> {
         let status = self.status();
-        let text = self.text().await.unwrap_or_default();
+        let raw = read_response_bytes_capped(self, MAX_CLOUD_LIST_BYTES, label).await?;
+        let text = String::from_utf8_lossy(&raw);
         if !status.is_success() {
             return Err(format!("{label} error {status}: {}", trunc_err_body(&text)));
         }
-        serde_json::from_str(&text).map_err(|e| format!("{label} parse failed: {e}"))
+        serde_json::from_slice(&raw).map_err(|e| format!("{label} parse failed: {e}"))
     }
 }
 
@@ -1320,8 +1321,9 @@ impl RemoteStorage {
         let tok = self.gdrive_token.as_deref().ok_or("no gdrive token")?;
         let mut out = HashMap::new();
         let mut page_token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
         let q = format!("'{folder_id}' in parents and trashed = false");
-        loop {
+        for page in 0..MAX_CLOUD_LIST_PAGES {
             let mut url = format!(
                 "https://www.googleapis.com/drive/v3/files?q={}&fields=nextPageToken,files(id,name)&pageSize=1000",
                 percent_encode_component(&q)
@@ -1350,7 +1352,12 @@ impl RemoteStorage {
                 }
             }
             match r.get("nextPageToken").and_then(|v| v.as_str()) {
-                Some(nt) if !nt.is_empty() => page_token = Some(nt.to_owned()),
+                Some(nt) if !nt.is_empty() => {
+                    if !seen_tokens.insert(nt.to_owned()) || page + 1 == MAX_CLOUD_LIST_PAGES {
+                        return Err("Drive list pagination exceeded safety limit or repeated page token".to_owned());
+                    }
+                    page_token = Some(nt.to_owned());
+                }
                 _ => break,
             }
         }

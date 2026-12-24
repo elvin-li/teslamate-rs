@@ -556,7 +556,10 @@ export function TimeRangeBar({
 let osmMapPromise: Promise<{ default: ComponentType<OsmMapProps> }> | null = null;
 function loadOsmMap() {
   if (!osmMapPromise) {
-    osmMapPromise = import('./OsmMapImpl');
+    osmMapPromise = import('./OsmMapImpl').catch((err) => {
+      osmMapPromise = null;
+      throw err;
+    });
   }
   return osmMapPromise;
 }

@@ -300,7 +300,10 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), String> {
             }
             let escaped_c_style = i > 0
                 && (bytes[i - 1] == b'E' || bytes[i - 1] == b'e')
-                && (i == 1 || !is_ident_continue(bytes[i - 2]));
+                && (i == 1
+                    || (bytes[i - 2].is_ascii()
+                        && !is_ident_continue(bytes[i - 2])
+                        && !matches!(bytes[i - 2], b'$' | b'"')));
             i += 1;
             let mut closed = false;
             while i < bytes.len() {
@@ -730,5 +733,6 @@ mod tests {
         assert!(validate_read_only_sql("SHOW ALL").is_err());
         assert!(validate_read_only_sql("SHOW hba_file").is_err());
         assert!(validate_read_only_sql("SHOW server_version").is_ok());
+        assert!(validate_read_only_sql("SELECT éE'\\'; DROP TABLE cars; --'").is_err());
     }
 }

@@ -46,12 +46,12 @@ Verified against a production PostgreSQL database (`11.27M+` rows in `positions`
 | Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.9.3`) |
 | --- | --- | --- |
 | **Runtime & Binary** | Elixir BEAM VM + Phoenix + external Grafana container | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** static Linux binary (`rustls`, zero OpenSSL, 2-worker Tokio w/ `512 KiB` stack) |
-| **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9** SPA (**`420.2 KB`**, `430,313 bytes`, strict lazy ECharts) |
+| **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9** SPA (**`448.6 KiB`**, `459,347 bytes`, lazy-loaded ECharts 6 + Leaflet 1.9) |
 | **Memory Footprint** | `~550–650 MB` RSS across containers | **`4.1 MB`** idle / **`11.0 MB`** under heavy 1y dashboard load (`vmmap` measured) |
 | **Idle DB Connections** | Persistent BEAM/Grafana connection pools | **Scale-to-zero** PG pool (`min_connections = 0`, `idle_timeout = 60s` → **`0`** active connections while sleeping) |
 | **Disk Write IOPS** | Per-frame `positions` inserts | `PositionBatcher` **`UNNEST` micro-batches** (15 frames / 5s / state change / `SIGTERM` → **`85%+` fewer write txns**) |
 | **1-Year Analytics Speed** | Grafana panel-by-panel SQL (`12,358 ms` on 1y Drive Details) | Built-in `BEGIN TRANSACTION READ ONLY` + `ETag`/gzip engine (`124 ms` 1y `Drive Details`, `135 ms` `Drive Stats`, `136 ms` `Projected Range`, **`1.1 ms`** cached) |
-| **PostgreSQL & Schema** | PG 15–17 (`public.schema_migrations` + `AES.GCM.V1`) | **PG 15–19** (`109` Ecto migrations directly, zero `_sqlx_migrations`, `3` small additive `tm_*` tables only; zero re-login) |
+| **PostgreSQL & Schema** | PG 15–17 (`public.schema_migrations` + `AES.GCM.V1`) | **PG 15–19** (`109` Ecto migrations directly, zero `_sqlx_migrations`, `14` additive `tm_*` tables only: `7` in `public` + `7` in `private`; zero re-login) |
 | **UI, Themes & Tariffs** | English-only Grafana UI, flat geofence pricing | **English / 简体中文**, **6 Light + Dark themes**, **3 density modes** (`Compact` / `Comfortable` / `Large Text`), **TOU tariffs**, **live MQTT/HA status**, **GPX/CSV export**, **toggleable Feature Modules** (24h Timeline, Journeys, Year in Review, PNG Share Cards, Re-park Collapsing, Read-Only MCP, Pure-Rust Web Push, Multi-Device Tokens) |
 
 ### Why It's So Fast
@@ -73,12 +73,12 @@ Application Resident Memory (excluding PostgreSQL)
 
 Frontend Payload (compressed)
   Grafana + Phoenix Assets      ████████████████████  ~300 MB+
-  TeslaMate-RS Brotli-11 SPA    ▏                     420.2 KB  (strict lazy-loaded ECharts 6 + Leaflet 1.9 Canvas)
+  TeslaMate-RS Brotli-11 SPA    ▏                     448.6 KiB  (lazy-loaded ECharts 6 + Leaflet 1.9 Canvas)
 ```
 
 Why there is no magic — just less overhead on every path:
 - **Zero IPC & Serialization Hops**: Queries run in-process inside `BEGIN TRANSACTION READ ONLY` with server-side downsampling instead of passing JSON across Phoenix → HTTP → Grafana → Browser.
-- **Zero-Copy Streaming & Caching**: Monotonic `ETag` + `304 Not Modified` + on-the-fly `gzip` serve repeated dashboard opens in **`1.1 ms`**, while the `420.2 KB` Brotli-11 frontend skips parsing heavy ECharts bundles until a chart view opens.
+- **Zero-Copy Streaming & Caching**: Monotonic `ETag` + `304 Not Modified` + on-the-fly `gzip` serve repeated dashboard opens in **`1.1 ms`**, while the `448.6 KiB` Brotli-11 frontend skips parsing heavy ECharts and Leaflet bundles until a chart or map view opens.
 - **Batched Writes (`85%+` Fewer TXNs)**: `PositionBatcher` merges high-frequency frames into single `UNNEST` array inserts instead of one PostgreSQL transaction per second, preserving SD cards and SSD endurance.
 - **Scale-to-Zero & Bounded Runtime**: A fixed 2-worker Tokio runtime (`512 KiB` stack) and `rustls` (zero OpenSSL) let `min_connections = 0` drop database connections to `0` whenever the car sleeps.
 - **Zero-Heap SRTM Elevation**: `8-byte` `read_exact_at` file offsets read cached `.hgt` elevation tiles directly from disk without loading multi-megabyte terrain grids into RAM.
@@ -214,7 +214,7 @@ All backup and cleanup tools live under **Settings → Advanced · Data & Cloud 
 
 ## 30-Second Lossless Migration (Instant Rollback)
 
-Because TeslaMate-RS shares the exact official Ecto schema (`public.schema_migrations`) and `Cloak.Ciphers.AES.GCM` (`AES.GCM.V1`) cipher — using only three additive `tm_`-prefixed helper tables (`tm_accounts`, `tm_car_accounts`, `tm_geofence_tariffs`) without altering any official table — existing TeslaMate users do **not** need to log in again or convert their database:
+Because TeslaMate-RS shares the exact official Ecto schema (`public.schema_migrations`) and `Cloak.Ciphers.AES.GCM` (`AES.GCM.V1`) cipher — using only 14 additive `tm_`-prefixed helper tables (`7` in `public`: `tm_manual_charge_costs`, `tm_geofence_tariffs`, `tm_feature_prefs`, `tm_journeys`, `tm_journey_drives`, `tm_place_overrides`, `tm_weather_cache`; `7` in `private`: `tm_accounts`, `tm_car_accounts`, `tm_device_tokens`, `tm_pairing_codes`, `tm_web_push_vapid`, `tm_web_push_subs`, `tm_web_push_log`) without altering any official table — existing TeslaMate users do **not** need to log in again or convert their database:
 
 1. **Stop** the official `teslamate` and `grafana` containers (keep your existing PostgreSQL server/container running).
 2. **Start `teslamate-rs`** using your existing `DATABASE_*` credentials and exact `ENCRYPTION_KEY` (e.g., via [deploy/docker-compose.external-db.yml](deploy/docker-compose.external-db.yml), the Home Assistant Add-on in `external` mode, or native binary).
@@ -370,7 +370,7 @@ All environment variables are parsed by [`crates/tm-bin/src/config.rs`](crates/t
 | | `DATABASE_PORT` | `5432` | PostgreSQL port |
 | | `DATABASE_NAME` | `teslamate` | PostgreSQL database name |
 | | `DATABASE_SOCKET_DIR` | *unset* | Unix domain socket directory (optional) |
-| | `DATABASE_POOL_SIZE` | `3` | Max pool connections (idle pool still scales down to `0`) |
+| | `DATABASE_POOL_SIZE` | `6` | Max pool connections (Docker Compose / `.env.example` override to `3`; idle pool scales down to `0`) |
 | | `DATABASE_TIMEOUT` | `60000` | Query timeout in milliseconds |
 | | `DATABASE_SSL` | `false` | TLS mode (`false`, `noverify`, or `true` requiring `DATABASE_SSL_CA_CERT_FILE`) |
 | | `DATABASE_SSL_CA_CERT_FILE` | *unset* | Custom CA certificate path (required when `DATABASE_SSL=true`) |

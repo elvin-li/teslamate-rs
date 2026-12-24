@@ -617,8 +617,20 @@ if [ "$(id -u)" -eq 0 ]; then
   chown -R 10001:10001 "$INSTALL_DIR/backups" "$INSTALL_DIR/import" "$INSTALL_DIR/srtm" 2>/dev/null || true
 else
   chmod 0775 "$INSTALL_DIR/backups" "$INSTALL_DIR/import" "$INSTALL_DIR/srtm" 2>/dev/null || true
-  if [ ! -w "$INSTALL_DIR/backups" ] || [ ! -w "$INSTALL_DIR/import" ] || [ ! -w "$INSTALL_DIR/srtm" ]; then
-    echo "Warning: container runs as UID 10001; ensure ${INSTALL_DIR}/{backups,import,srtm} are writable by UID 10001." >&2
+  DIR_NEEDS_CHOWN=0
+  for d in "$INSTALL_DIR/backups" "$INSTALL_DIR/import" "$INSTALL_DIR/srtm"; do
+    d_uid="$(stat -c '%u' "$d" 2>/dev/null || stat -f '%u' "$d" 2>/dev/null || echo "")"
+    d_perm="$(stat -c '%a' "$d" 2>/dev/null || stat -f '%Lp' "$d" 2>/dev/null || echo "")"
+    case "$d_perm" in
+      *7|*6|*3|*2) other_w=1 ;;
+      *) other_w=0 ;;
+    esac
+    if [ "$d_uid" != "10001" ] && [ "$other_w" -eq 0 ]; then
+      DIR_NEEDS_CHOWN=1
+    fi
+  done
+  if [ "$DIR_NEEDS_CHOWN" -eq 1 ]; then
+    echo "Warning: container runs as UID 10001 (read_only rootfs); run 'sudo chown -R 10001:10001 ${INSTALL_DIR}/{backups,import,srtm}' so backups/import/SRTM writes succeed." >&2
   fi
 fi
 

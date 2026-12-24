@@ -99,6 +99,7 @@ pub struct AppState {
     pub pair_limiter: Arc<tokio::sync::Mutex<crate::device_auth::PairingRateLimiter>>,
     pub verified_tokens: crate::device_auth::VerifiedTokenCache,
     pub weather_inflight: std::sync::Mutex<HashSet<(i32, i32, NaiveDateTime)>>,
+    pub reconcile_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -177,7 +178,6 @@ impl AppState {
     pub async fn invalidate_account_cache(&self, account_id: i32) {
         self.token_cache.write().await.remove(&account_id);
         self.failed_accounts.write().await.remove(&account_id);
-        self.remove_emergency_journal(account_id);
     }
 
     pub async fn mark_account_auth_failed(&self, account_id: i32, msg: &str) {
@@ -381,6 +381,7 @@ impl AppState {
     }
 
     pub async fn try_reconcile_vehicles(self: &Arc<Self>, resync_api: bool) -> Result<(), String> {
+        let _reconcile_guard = self.reconcile_lock.lock().await;
         let cars = if resync_api {
             self.try_sync_cars_from_api().await?
         } else {
@@ -744,6 +745,8 @@ async fn run_vehicle_actor(
     // Publish initial summary (and MQTT initial retained snapshot if online)
     let mut hydrated_consumed = false;
     let mut last_broadcast_summary = Some(summary.clone());
+    let mut batch_flush_failures: u32 = 0;
+    let mut batch_flush_backoff_until: Option<tokio::time::Instant> = None;
     app.summaries
         .write()
         .await
@@ -754,7 +757,7 @@ async fn run_vehicle_actor(
 
     loop {
         let mut pending_events: Vec<InputEvent> = Vec::new();
-        let next_batch_deadline = if !pending_close_drives.is_empty()
+        let base_batch_deadline = if !pending_close_drives.is_empty()
             || !pending_complete_charges.is_empty()
         {
             Some(tokio::time::Instant::now() + Duration::from_secs(2))
@@ -762,6 +765,11 @@ async fn run_vehicle_actor(
             batcher
                 .next_flush_deadline()
                 .map(tokio::time::Instant::from_std)
+        };
+        let next_batch_deadline = match (base_batch_deadline, batch_flush_backoff_until) {
+            (Some(d), Some(bo)) => Some(d.max(bo)),
+            (Some(d), None) => Some(d),
+            (None, _) => None,
         };
 
         tokio::select! {
@@ -791,16 +799,37 @@ async fn run_vehicle_actor(
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                if batcher.should_flush(Instant::now())
-                    && let Err(e) = batcher.flush().await
-                {
-                    warn!(car_id = car.id, error = %e, "periodic position batch flush failed");
+                if batcher.should_flush(Instant::now()) {
+                    match batcher.flush().await {
+                        Ok(_) => {
+                            batch_flush_failures = 0;
+                            batch_flush_backoff_until = None;
+                        }
+                        Err(e) => {
+                            batch_flush_failures = batch_flush_failures.saturating_add(1);
+                            let backoff_secs = (2u64 << batch_flush_failures.saturating_sub(1).min(4)).min(30);
+                            batch_flush_backoff_until =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs));
+                            warn!(
+                                car_id = car.id,
+                                error = %e,
+                                backoff_secs,
+                                "periodic position batch flush failed; backing off"
+                            );
+                        }
+                    }
                 }
                 while let Some(&did) = pending_close_drives.front() {
                     if let Err(e) = batcher.flush().await {
-                        warn!(car_id = car.id, drive_id = did, error = %e, "retry flush before close_drive failed");
+                        batch_flush_failures = batch_flush_failures.saturating_add(1);
+                        let backoff_secs = (2u64 << batch_flush_failures.saturating_sub(1).min(4)).min(30);
+                        batch_flush_backoff_until =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs));
+                        warn!(car_id = car.id, drive_id = did, error = %e, backoff_secs, "retry flush before close_drive failed");
                         break;
                     }
+                    batch_flush_failures = 0;
+                    batch_flush_backoff_until = None;
                     match close_drive(&app.pool, did).await {
                         Ok(CloseDriveOutcome::Closed(d)) => {
                             info!(car_id = car.id, drive_id = did, distance_km = ?d.distance, "closed drive");
@@ -880,9 +909,16 @@ async fn run_vehicle_actor(
                             rated_range_km: f.range_mi.map(miles_to_km),
                             est_range_km: f.est_range_mi.map(miles_to_km),
                         };
-                        if machine_state
-                            .last_stream_ts_ms
-                            .is_none_or(|ts| snap.timestamp_ms >= ts)
+                        let stale_vs_poll = matches!(
+                            machine_state.phase,
+                            VehiclePhase::Online | VehiclePhase::Suspended
+                        ) && machine_state
+                            .last_poll_ts_ms
+                            .is_some_and(|ts| snap.timestamp_ms < ts);
+                        if !stale_vs_poll
+                            && machine_state
+                                .last_stream_ts_ms
+                                .is_none_or(|ts| snap.timestamp_ms >= ts)
                         {
                             summary.latitude = snap.latitude.or(summary.latitude);
                             summary.longitude = snap.longitude.or(summary.longitude);
@@ -981,6 +1017,35 @@ async fn run_vehicle_actor(
                                         car.vid.to_string()
                                     };
                                     machine_state.stream_connected = false;
+                                    machine_state.stream_blind = None;
+                                    machine_state.stream_heard_at_ms = Some(now_ms());
+                                    let (stop_tx, stop_rx) = watch::channel(false);
+                                    let jh = tokio::spawn(run_stream_supervisor(
+                                        Arc::clone(&app),
+                                        car.id,
+                                        b.account_id,
+                                        tag,
+                                        stream_gen,
+                                        stream_tx.clone(),
+                                        stop_rx,
+                                    ));
+                                    stream_account_id = Some(b.account_id);
+                                    stream_task = Some((stop_tx, jh));
+                                }
+                                Some(b)
+                                    if machine_state.stream_blind
+                                        == Some(StreamBlindReason::TokensExpired) =>
+                                {
+                                    stream_gen = stream_gen.wrapping_add(1);
+                                    stop_stream_handle(stream_task.take());
+                                    let tag = if app.config.tesla_wss_use_vin {
+                                        car.vin.clone()
+                                    } else {
+                                        car.vid.to_string()
+                                    };
+                                    machine_state.stream_connected = false;
+                                    machine_state.stream_blind = None;
+                                    machine_state.stream_heard_at_ms = Some(now_ms());
                                     let (stop_tx, stop_rx) = watch::channel(false);
                                     let jh = tokio::spawn(run_stream_supervisor(
                                         Arc::clone(&app),
@@ -2505,6 +2570,7 @@ mod tests {
             )),
             verified_tokens: crate::device_auth::VerifiedTokenCache::default(),
             weather_inflight: std::sync::Mutex::new(HashSet::new()),
+            reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
 
         let (tx, mut rx) = mpsc::channel(4);

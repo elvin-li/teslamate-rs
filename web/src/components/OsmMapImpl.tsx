@@ -322,7 +322,7 @@ export default function OsmMapImpl({
 
     if (!hasOverlays) {
       const prev = prevCenterRef.current;
-      const jumpThresh = clickable ? 0.05 : 0.0005;
+      const jumpThresh = 0.05;
       const jumped =
         prev != null &&
         (Math.abs(prev[0] - center[0]) > jumpThresh || Math.abs(prev[1] - center[1]) > jumpThresh);

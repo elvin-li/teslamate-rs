@@ -814,7 +814,10 @@ pub async fn update_charge_cost_opt(
                         "cannot compute cost_per_kwh without positive charge energy".to_owned(),
                     )
                 })?;
-            (energy * rate).round_dp(2)
+            let raw_total = energy
+                .checked_mul(rate)
+                .ok_or_else(|| DbError::Config("cost_per_kwh * energy overflows numeric range".to_owned()))?;
+            raw_total.round_dp(2)
         }
         (None, None) => {
             return Err(DbError::Config(

@@ -221,11 +221,11 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn extract_header_authority(raw: &str, default_port: Option<u16>) -> Option<(String, Option<u16>)> {
-    let first = raw.split(',').next()?.trim();
-    if first.is_empty() {
+    let last = raw.rsplit(',').next()?.trim();
+    if last.is_empty() {
         return None;
     }
-    if let Some(after_bracket) = first.strip_prefix('[') {
+    if let Some(after_bracket) = last.strip_prefix('[') {
         let (ipv6, rest) = after_bracket.split_once(']')?;
         let port = if rest.is_empty() {
             default_port
@@ -235,14 +235,14 @@ fn extract_header_authority(raw: &str, default_port: Option<u16>) -> Option<(Str
         };
         return Some((ipv6.to_ascii_lowercase(), port));
     }
-    if let Some((host_part, port_part)) = first.rsplit_once(':') {
+    if let Some((host_part, port_part)) = last.rsplit_once(':') {
         if host_part.contains(':') {
-            return Some((first.to_ascii_lowercase(), default_port));
+            return Some((last.to_ascii_lowercase(), default_port));
         }
         let port = port_part.trim().parse::<u16>().ok()?;
         return Some((host_part.trim().to_ascii_lowercase(), Some(port)));
     }
-    Some((first.to_ascii_lowercase(), default_port))
+    Some((last.to_ascii_lowercase(), default_port))
 }
 
 async fn same_origin_csrf_guard(
@@ -256,19 +256,18 @@ async fn same_origin_csrf_guard(
     );
     let is_ws = req.uri().path() == "/ws/live";
     if is_state_changing || is_ws {
-        if let Some(sfs) = req
-            .headers()
-            .get("sec-fetch-site")
-            .and_then(|v| v.to_str().ok())
-            && sfs.trim().eq_ignore_ascii_case("cross-site")
-        {
-            return (StatusCode::FORBIDDEN, "Cross-site request blocked").into_response();
+        if let Some(sfs_val) = req.headers().get("sec-fetch-site") {
+            let Ok(sfs) = sfs_val.to_str() else {
+                return (StatusCode::FORBIDDEN, "Invalid Sec-Fetch-Site header").into_response();
+            };
+            if sfs.trim().eq_ignore_ascii_case("cross-site") {
+                return (StatusCode::FORBIDDEN, "Cross-site request blocked").into_response();
+            }
         }
-        if let Some(origin_raw) = req
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-        {
+        if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+            let Ok(origin_raw) = origin_val.to_str() else {
+                return (StatusCode::FORBIDDEN, "Invalid Origin header").into_response();
+            };
             let origin_parsed = url::Url::parse(origin_raw.trim()).ok().and_then(|u| {
                 let host = u
                     .host_str()?
@@ -289,9 +288,11 @@ async fn same_origin_csrf_guard(
             };
             let fwd_proto_https = if state.config.trust_proxy_headers {
                 req.headers()
-                    .get("x-forwarded-proto")
+                    .get_all("x-forwarded-proto")
+                    .iter()
+                    .next_back()
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.split(',').next())
+                    .and_then(|s| s.rsplit(',').next())
                     .and_then(|p| match p.trim().to_ascii_lowercase().as_str() {
                         "https" | "wss" => Some(true),
                         "http" | "ws" => Some(false),
@@ -310,7 +311,9 @@ async fn same_origin_csrf_guard(
                 .unwrap_or(origin_default_port);
             let fwd_host_hdr = if state.config.trust_proxy_headers {
                 req.headers()
-                    .get("x-forwarded-host")
+                    .get_all("x-forwarded-host")
+                    .iter()
+                    .next_back()
                     .and_then(|v| v.to_str().ok())
             } else {
                 None
@@ -318,9 +321,11 @@ async fn same_origin_csrf_guard(
             let fwd_auth = fwd_host_hdr.and_then(|h| {
                 let fwd_port = req
                     .headers()
-                    .get("x-forwarded-port")
+                    .get_all("x-forwarded-port")
+                    .iter()
+                    .next_back()
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.split(',').next())
+                    .and_then(|s| s.rsplit(',').next())
                     .and_then(|p| p.trim().parse::<u16>().ok())
                     .or(Some(expected_default_port));
                 extract_header_authority(h, fwd_port)
@@ -2040,7 +2045,9 @@ async fn pairing_redeem(
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 headers
-                    .get("x-forwarded-for")
+                    .get_all("x-forwarded-for")
+                    .iter()
+                    .next_back()
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.rsplit(',').next())
                     .map(str::trim)
@@ -3080,6 +3087,9 @@ async fn accounts_update(
         .ok_or((StatusCode::NOT_FOUND, format!("account {id} not found")))?;
 
         state.invalidate_account_cache(id).await;
+        if body.access_token.is_some() || body.refresh_token.is_some() {
+            state.remove_emergency_journal(id);
+        }
     }
     let needs_sync = body.access_token.is_some()
         || body.refresh_token.is_some()
@@ -3106,6 +3116,7 @@ async fn accounts_delete(
             return Err((StatusCode::NOT_FOUND, format!("account {id} not found")));
         }
         state.invalidate_account_cache(id).await;
+        state.remove_emergency_journal(id);
     }
     drop(acct_lock);
     state.account_locks.lock().await.remove(&id);
@@ -3839,6 +3850,7 @@ mod tests {
             )),
             verified_tokens: crate::device_auth::VerifiedTokenCache::default(),
             weather_inflight: std::sync::Mutex::new(HashSet::new()),
+            reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -4267,7 +4279,44 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
             .unwrap();
-        let res2 = app.oneshot(req2).await.unwrap();
+        let res2 = app.clone().oneshot(req2).await.unwrap();
         assert_eq!(res2.status(), StatusCode::UNAUTHORIZED);
+
+        // Unauthenticated request with invalid JSON must still fail with 401 (auth before parse)
+        let req3 = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("not valid json"))
+            .unwrap();
+        let res3 = app.oneshot(req3).await.unwrap();
+        assert_eq!(res3.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn csrf_guard_rejects_non_utf8_origin_and_spoofed_leftmost_xfp() {
+        let app = make_test_router_with_opts(None, true);
+        let bad_origin = axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/features")
+            .header(header::HOST, "teslamate.example.com")
+            .header(header::ORIGIN, bad_origin)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Rightmost X-Forwarded-Proto is http, so https Origin must be rejected even if leftmost is https
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/features")
+            .header(header::HOST, "teslamate.example.com")
+            .header("x-forwarded-proto", "https, http")
+            .header(header::ORIGIN, "https://teslamate.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let res2 = app.oneshot(req2).await.unwrap();
+        assert_eq!(res2.status(), StatusCode::FORBIDDEN);
     }
 }

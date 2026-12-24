@@ -746,7 +746,7 @@ async fn apply_tou_cost_for_charge_with_rules(
         .fetch_one(&mut *tx)
         .await?;
         let duration_min = cp.try_get::<Option<i16>, _>("duration_min")?.unwrap_or(0);
-        if duration_min <= 0 && cp.try_get::<Option<f64>, _>("session_fee")?.unwrap_or(0.0) <= 0.0 {
+        if target_kwh <= 0.0 && raw_sum <= 0.0 && duration_min <= 0 {
             return Ok(None);
         }
         let end_dt = cp_end_dt.unwrap_or(start_dt).max(start_dt);

@@ -162,9 +162,15 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let grafana_dir = cfg.grafana_dashboards_dir.clone().or_else(|| {
-        cfg.backup_dir
-            .as_ref()
-            .and_then(|d| d.parent().map(|p| p.join("dashboards")))
+        cfg.backup_dir.as_ref().and_then(|d| {
+            // Inside containers where BACKUP_DIR=/backups on a read-only rootfs,
+            // keep synced/custom dashboards under the writable /backups volume.
+            if d == std::path::Path::new("/backups") {
+                Some(d.join("dashboards"))
+            } else {
+                d.parent().map(|p| p.join("dashboards"))
+            }
+        })
     });
     let state = Arc::new(AppState {
         config: cfg.clone(),
@@ -203,6 +209,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         )),
         verified_tokens: device_auth::VerifiedTokenCache::default(),
         weather_inflight: std::sync::Mutex::new(HashSet::new()),
+        reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
     });
 
     let terrain_handle = if !cfg.disable_terrain && cfg.srtm_cache_dir.is_some() {

@@ -135,14 +135,31 @@ impl AppState {
         let raw = fs::read(&path).ok()?;
         let json_str = vault.decrypt(&raw).ok()?;
         let entry: EmergencyTokenJournal = serde_json::from_str(&json_str).ok()?;
-        // Never overwrite a newer DB row with a stale emergency journal!
-        if !entry.is_legacy
-            && let Ok(Some(acc_row)) = get_account(&self.pool, account_id).await
-            && acc_row.updated_at.and_utc().timestamp() > entry.saved_at_unix
-        {
-            let _ = fs::remove_file(&path);
-            info!(account_id, "discarded stale emergency OAuth token journal older than DB row");
-            return None;
+        // Verify account still exists, is enabled, and DB row is not newer before replaying!
+        if !entry.is_legacy && account_id > 0 {
+            match get_account(&self.pool, account_id).await {
+                Ok(Some(acc_row)) => {
+                    if !acc_row.enabled {
+                        let _ = fs::remove_file(&path);
+                        info!(account_id, "discarded emergency OAuth token journal for disabled account");
+                        return None;
+                    }
+                    if acc_row.updated_at.and_utc().timestamp() > entry.saved_at_unix {
+                        let _ = fs::remove_file(&path);
+                        info!(account_id, "discarded stale emergency OAuth token journal older than DB row");
+                        return None;
+                    }
+                }
+                Ok(None) => {
+                    let _ = fs::remove_file(&path);
+                    info!(account_id, "discarded emergency OAuth token journal for deleted account");
+                    return None;
+                }
+                Err(_) => {
+                    // Transient DB failure: leave the journal intact on disk for retry.
+                    return None;
+                }
+            }
         }
         let enc_acc = vault.encrypt(&entry.access).ok()?;
         let enc_ref = vault.encrypt(&entry.refresh).ok()?;

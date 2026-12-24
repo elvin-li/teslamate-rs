@@ -398,6 +398,15 @@ pub async fn patch_feature_prefs(
     pool: &PgPool,
     patch: &FeaturePrefsPatch,
 ) -> Result<FeaturePrefs> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS public.tm_feature_prefs (
+            id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+            prefs JSONB NOT NULL DEFAULT '{}'::jsonb,
+            updated_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')
+        )",
+    )
+    .execute(pool)
+    .await?;
     let mut tx = pool.begin().await?;
     let existing: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT prefs FROM public.tm_feature_prefs WHERE id = 1 FOR UPDATE",

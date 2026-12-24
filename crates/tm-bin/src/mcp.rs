@@ -221,7 +221,7 @@ fn check_basic_auth(header_val: &str, expected_user: &str, expected_pass: &str) 
 pub async fn mcp_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<JsonRpcReq>,
+    body: axum::body::Bytes,
 ) -> Response {
     let prefs = state.feature_prefs.read().await.clone();
     if !prefs.mcp_enabled {
@@ -322,6 +322,21 @@ pub async fn mcp_handler(
         )
             .into_response();
     }
+
+    let req: JsonRpcReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                })),
+            )
+                .into_response();
+        }
+    };
 
     let id = req.id.clone().unwrap_or(Value::Null);
     match req.method.as_str() {

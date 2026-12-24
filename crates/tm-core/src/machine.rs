@@ -236,6 +236,13 @@ pub fn transition(
             {
                 return (state, effects);
             }
+            if matches!(state.phase, VehiclePhase::Online | VehiclePhase::Suspended)
+                && state
+                    .last_poll_ts_ms
+                    .is_some_and(|ts| frame.timestamp_ms < ts)
+            {
+                return (state, effects);
+            }
             heard_from_stream(&mut state, now_ms);
             state.last_stream_ts_ms = Some(frame.timestamp_ms);
 
