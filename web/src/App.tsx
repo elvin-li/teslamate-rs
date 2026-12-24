@@ -554,11 +554,13 @@ export function App() {
     opts?: { vars?: Record<string, string>; timeRange?: TimeRangeQuery }
   ) {
     if (cid != null) setCarId(cid);
-    if (opts && (opts.vars || opts.timeRange)) {
-      setDashInit({ uid, vars: opts.vars, timeRange: opts.timeRange, nonce: Date.now() });
-    } else {
-      setDashInit(null);
-    }
+    const hasOpts = Boolean(opts && (opts.vars || opts.timeRange));
+    setDashInit((prev) => ({
+      uid,
+      vars: hasOpts ? opts?.vars : undefined,
+      timeRange: hasOpts ? opts?.timeRange : undefined,
+      nonce: Math.max(Date.now(), (prev?.nonce ?? 0) + 1),
+    }));
     setDashUid(uid);
     navigateSection('dashboards', `#/dashboards/${encodeURIComponent(uid)}`);
   }

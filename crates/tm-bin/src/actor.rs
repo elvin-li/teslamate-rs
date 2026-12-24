@@ -177,6 +177,7 @@ impl AppState {
     pub async fn invalidate_account_cache(&self, account_id: i32) {
         self.token_cache.write().await.remove(&account_id);
         self.failed_accounts.write().await.remove(&account_id);
+        self.remove_emergency_journal(account_id);
     }
 
     pub async fn mark_account_auth_failed(&self, account_id: i32, msg: &str) {
@@ -350,6 +351,10 @@ impl AppState {
                 count += 1;
             }
         }
+        self.failed_accounts.write().await.remove(&account_id);
+        if let Some(entry) = self.token_cache.write().await.get_mut(&account_id) {
+            entry.auth_failed = false;
+        }
         let _ = update_account_sync_status(&self.pool, account_id, true, None).await;
         Ok(count)
     }
@@ -405,6 +410,24 @@ impl AppState {
             }
             if let Some(h) = self.actor_handles.lock().await.remove(&cid) {
                 let _ = h.await;
+            }
+        }
+
+        // Prune any panicked/finished vehicle actors so they are respawned below
+        let finished_ids: Vec<(i16, JoinHandle<()>)> = {
+            let mut handles = self.actor_handles.lock().await;
+            let done: Vec<i16> = handles
+                .iter()
+                .filter_map(|(&cid, h)| h.is_finished().then_some(cid))
+                .collect();
+            done.into_iter()
+                .filter_map(|cid| handles.remove(&cid).map(|h| (cid, h)))
+                .collect()
+        };
+        for (cid, h) in finished_ids {
+            self.car_cmds.write().await.remove(&cid);
+            if let Err(e) = h.await {
+                error!(car_id = cid, error = %e, "vehicle actor exited unexpectedly; respawning on reconcile");
             }
         }
 
@@ -495,8 +518,10 @@ pub async fn start_vehicle_supervisor(
                         MqttCommand::SuspendLogging { car_id } => (car_id, CarActorCmd::SuspendLogging),
                         MqttCommand::ResumeLogging { car_id } => (car_id, CarActorCmd::ResumeLogging),
                     };
-                    if let Some(tx) = cmd_map.read().await.get(&car_id).cloned() {
-                        let _ = tx.send(actor_cmd).await;
+                    if let Some(tx) = cmd_map.read().await.get(&car_id).cloned()
+                        && let Err(e) = tx.try_send(actor_cmd)
+                    {
+                        warn!(car_id, error = %e, "dropping MQTT command: vehicle actor queue full or closed");
                     }
                 }
             }
@@ -841,20 +866,25 @@ async fn run_vehicle_actor(
                             rated_range_km: f.range_mi.map(miles_to_km),
                             est_range_km: f.est_range_mi.map(miles_to_km),
                         };
-                        summary.latitude = snap.latitude.or(summary.latitude);
-                        summary.longitude = snap.longitude.or(summary.longitude);
-                        summary.heading = snap.heading.or(summary.heading);
-                        summary.speed = snap.speed_kmh.or(summary.speed);
-                        summary.power = snap.power_kw.or(summary.power);
-                        summary.battery_level = snap.soc.or(summary.battery_level);
-                        summary.elevation = snap.elevation_m.or(summary.elevation);
-                        summary.odometer = snap.odometer_km.or(summary.odometer);
-                        summary.shift_state = snap.shift_state.clone().or(summary.shift_state);
-                        summary.rated_battery_range_km = snap.rated_range_km.or(summary.rated_battery_range_km);
-                        summary.est_battery_range_km = snap.est_range_km.or(summary.est_battery_range_km);
-                        if let (Some(lat), Some(lon)) = (summary.latitude, summary.longitude) {
-                            let gfs = app.geofences.read().await;
-                            summary.geofence = match_geofence(&gfs, lat, lon).map(|g| g.name.clone());
+                        if machine_state
+                            .last_stream_ts_ms
+                            .is_none_or(|ts| snap.timestamp_ms >= ts)
+                        {
+                            summary.latitude = snap.latitude.or(summary.latitude);
+                            summary.longitude = snap.longitude.or(summary.longitude);
+                            summary.heading = snap.heading.or(summary.heading);
+                            summary.speed = snap.speed_kmh.or(summary.speed);
+                            summary.power = snap.power_kw.or(summary.power);
+                            summary.battery_level = snap.soc.or(summary.battery_level);
+                            summary.elevation = snap.elevation_m.or(summary.elevation);
+                            summary.odometer = snap.odometer_km.or(summary.odometer);
+                            summary.shift_state = snap.shift_state.clone().or(summary.shift_state);
+                            summary.rated_battery_range_km = snap.rated_range_km.or(summary.rated_battery_range_km);
+                            summary.est_battery_range_km = snap.est_range_km.or(summary.est_battery_range_km);
+                            if let (Some(lat), Some(lon)) = (summary.latitude, summary.longitude) {
+                                let gfs = app.geofences.read().await;
+                                summary.geofence = match_geofence(&gfs, lat, lon).map(|g| g.name.clone());
+                            }
                         }
                         pending_events.push(InputEvent::StreamFrame(snap));
                     }
@@ -1019,10 +1049,14 @@ async fn run_vehicle_actor(
                                         if let Some(ref name) = v.display_name {
                                             summary.display_name = Some(name.clone());
                                         }
-                                        pending_events.push(InputEvent::VehicleSummary {
-                                            api_state: v.state,
-                                            display_name: v.display_name,
-                                        });
+                                        if v.in_service {
+                                            pending_events.push(map_api_err(ApiError::VehicleInService));
+                                        } else {
+                                            pending_events.push(InputEvent::VehicleSummary {
+                                                api_state: v.state,
+                                                display_name: v.display_name,
+                                            });
+                                        }
                                     }
                                     Err(ApiError::Unauthorized) => {
                                         consecutive_401s = consecutive_401s.saturating_add(1);
@@ -1090,7 +1124,9 @@ async fn run_vehicle_actor(
                                 match res {
                                     Ok(v) => {
                                         consecutive_401s = 0;
-                                        if v.state != "online" {
+                                        if v.in_service {
+                                            pending_events.push(map_api_err(ApiError::VehicleInService));
+                                        } else if v.state != "online" {
                                             pending_events.push(InputEvent::VehicleSummary {
                                                 api_state: v.state,
                                                 display_name: v.display_name,
@@ -1108,6 +1144,10 @@ async fn run_vehicle_actor(
                                             if snap.drive.timestamp_ms.is_some_and(|ts| ts > now_wall_ms + 5 * 60_000) {
                                                 warn!(car_id = car.id, "clamping corrupted future drive_state timestamp to wall clock");
                                                 snap.drive.timestamp_ms = Some(now_wall_ms);
+                                            }
+                                            if snap.charge.timestamp_ms.is_some_and(|ts| ts > now_wall_ms + 5 * 60_000) {
+                                                warn!(car_id = car.id, "clamping corrupted future charge_state timestamp to wall clock");
+                                                snap.charge.timestamp_ms = Some(now_wall_ms);
                                             }
                                             if snap.timestamp_ms.is_some_and(|ts| ts > now_wall_ms + 5 * 60_000) {
                                                 snap.timestamp_ms = Some(now_wall_ms);
@@ -1134,10 +1174,14 @@ async fn run_vehicle_actor(
                                         match app.owner_api.get_vehicle(&used_tok, binding.remote_eid).await {
                                             Ok(v) => {
                                                 consecutive_401s = 0;
-                                                pending_events.push(InputEvent::VehicleSummary {
-                                                    api_state: v.state,
-                                                    display_name: v.display_name,
-                                                });
+                                                if v.in_service {
+                                                    pending_events.push(map_api_err(ApiError::VehicleInService));
+                                                } else {
+                                                    pending_events.push(InputEvent::VehicleSummary {
+                                                        api_state: v.state,
+                                                        display_name: v.display_name,
+                                                    });
+                                                }
                                             }
                                             Err(ApiError::Unauthorized) => {
                                                 consecutive_401s = consecutive_401s.saturating_add(1);
@@ -1286,6 +1330,7 @@ async fn run_vehicle_actor(
                                 warn!(car_id = car.id, error = %e, "start_drive failed; reverting Driving phase to retry");
                                 machine_state.phase = VehiclePhase::Online;
                                 machine_state.active_drive_id = None;
+                                summary.apply_state(&machine_state, Utc::now().timestamp_millis());
                                 next_fetch_at = tokio::time::Instant::now() + Duration::from_secs(5);
                             }
                         }

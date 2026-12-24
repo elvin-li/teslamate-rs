@@ -74,6 +74,22 @@ const FORBIDDEN_IDENTIFIERS: &[&str] = &[
     "cursor_to_xml_and_xmlschema",
     "pg_stat_activity",
     "current_setting",
+    "pg_file_settings",
+    "pg_hba_file_rules",
+    "pg_ident_file_mappings",
+    "pg_config",
+    "pg_ls_archive_statusdir",
+    "pg_ls_logicalmapdir",
+    "pg_ls_logicalsnapdir",
+    "pg_ls_replslotdir",
+    "pg_largeobject",
+    "pg_largeobject_metadata",
+    "lo_open",
+    "loread",
+    "dblink_send_query",
+    "dblink_get_result",
+    "dblink_open",
+    "dblink_fetch",
 ];
 
 const FORBIDDEN_DML_KEYWORDS: &[&str] = &[
@@ -147,7 +163,7 @@ pub fn strip_leading_sql_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if s.starts_with("--") {
-            if let Some(nl) = s.find('\n') {
+            if let Some(nl) = s.find(['\n', '\r']) {
                 s = &s[nl + 1..];
             } else {
                 return "";
@@ -213,10 +229,10 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), String> {
     while i < bytes.len() {
         let b = bytes[i];
 
-        // 1. Line comment `-- ... \n`
+        // 1. Line comment `-- ... \n` or `\r` (matches PostgreSQL lexer)
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -653,5 +669,13 @@ mod tests {
             compiled,
             "SELECT * FROM drives WHERE car_id = 99 AND addr ILIKE '%$car_id%'"
         );
+    }
+
+    #[test]
+    fn rejects_cr_line_comment_smuggling_and_pg_hba_rules() {
+        assert!(validate_read_only_sql("-- harmless\rDROP TABLE cars").is_err());
+        assert!(validate_read_only_sql("SELECT 1 -- note\r; DROP TABLE cars").is_err());
+        assert!(validate_read_only_sql("SELECT * FROM pg_file_settings").is_err());
+        assert!(validate_read_only_sql("SELECT * FROM pg_hba_file_rules").is_err());
     }
 }

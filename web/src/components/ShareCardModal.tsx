@@ -15,10 +15,12 @@ export function ShareCardModal({ data, filename, lang, onClose }: Props) {
   const [canShare, setCanShare] = useState(false);
 
   useEffect(() => {
+    let alive = true;
     let url: string | null = null;
     const canvas = renderShareCardCanvas(data);
     canvas.toBlob((b) => {
       if (!b) return;
+      if (!alive) return;
       setBlob(b);
       url = URL.createObjectURL(b);
       setPreviewUrl(url);
@@ -34,7 +36,11 @@ export function ShareCardModal({ data, filename, lang, onClose }: Props) {
       }
     }, 'image/png');
     return () => {
-      if (url) URL.revokeObjectURL(url);
+      alive = false;
+      if (url) {
+        URL.revokeObjectURL(url);
+        url = null;
+      }
     };
   }, [data, filename]);
 

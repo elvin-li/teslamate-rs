@@ -474,10 +474,17 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
         return Err(DbError::Config("at least 2 distinct drive IDs required".to_owned()));
     }
 
-    type DriveMergeRow = (i32, i16, Option<i32>, Option<i32>, Option<NaiveDateTime>);
+    type DriveMergeRow = (
+        i32,
+        i16,
+        Option<i32>,
+        Option<i32>,
+        NaiveDateTime,
+        Option<NaiveDateTime>,
+    );
     let mut tx = pool.begin().await?;
     let rows: Vec<DriveMergeRow> = sqlx::query_as(
-        "SELECT id, car_id, start_address_id, end_address_id, end_date
+        "SELECT id, car_id, start_address_id, end_address_id, start_date, end_date
          FROM public.drives
          WHERE id = ANY($1)
          ORDER BY start_date ASC, id ASC
@@ -490,7 +497,7 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
     if rows.len() != ids.len() {
         return Err(DbError::Config("one or more drives not found".to_owned()));
     }
-    if rows.iter().any(|r| r.4.is_none()) {
+    if rows.iter().any(|r| r.5.is_none()) {
         return Err(DbError::Config("cannot merge open drive(s)".to_owned()));
     }
     let car_id = rows[0].1;
@@ -501,6 +508,8 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
     let primary_id = rows[0].0;
     let first_start_addr = rows.iter().find_map(|r| r.2);
     let last_end_addr = rows.iter().rev().find_map(|r| r.3);
+    let merged_start_date = rows.iter().map(|r| r.4).min().unwrap_or(rows[0].4);
+    let merged_end_date = rows.iter().filter_map(|r| r.5).max();
     let secondary_ids: Vec<i32> = rows[1..].iter().map(|r| r.0).collect();
 
     let moved = sqlx::query("UPDATE public.positions SET drive_id = $1 WHERE drive_id = ANY($2)")
@@ -538,6 +547,21 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
         .bind(&secondary_ids)
         .execute(&mut *tx)
         .await?;
+
+    // Expand primary drive window to cover all merged drives before close_drive
+    // recomputes bounds (otherwise close_drive may truncate positions >1h past
+    // the primary drive's old end_date).
+    sqlx::query(
+        "UPDATE public.drives
+         SET start_date = $2,
+             end_date = $3
+         WHERE id = $1",
+    )
+    .bind(primary_id)
+    .bind(merged_start_date)
+    .bind(merged_end_date)
+    .execute(&mut *tx)
+    .await?;
 
     let outcome = close_drive(&mut *tx, primary_id).await?;
     let (distance_km, duration_min) = match outcome {

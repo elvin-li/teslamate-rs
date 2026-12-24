@@ -188,20 +188,51 @@ pub fn parse_teslafi_csv_reader<R: BufRead>(
     Ok((rows, rejected))
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        let nl_pos = avail.iter().position(|&b| b == b'\n');
+        let take_len = nl_pos.map_or(avail.len(), |p| p + 1);
+        if buf.len().saturating_add(take_len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CSV record exceeds 1 MiB limit",
+            ));
+        }
+        buf.extend_from_slice(&avail[..take_len]);
+        reader.consume(take_len);
+        if nl_pos.is_some() {
+            break;
+        }
+    }
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    String::from_utf8(buf).map(Some).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid UTF-8 in CSV record: {e}"),
+        )
+    })
+}
+
 fn read_csv_record<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Vec<String>>> {
     const MAX_RECORD_BYTES: usize = 1024 * 1024;
     let mut record = String::new();
     let mut in_quotes = false;
     let mut field_start = true;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+        let remaining = MAX_RECORD_BYTES.saturating_sub(record.len());
+        let Some(line) = read_bounded_line(reader, remaining.max(1))? else {
             if record.is_empty() {
                 return Ok(None);
             }
             break;
-        }
+        };
         if record.len().saturating_add(line.len()) > MAX_RECORD_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -210,6 +241,9 @@ fn read_csv_record<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Vec<Str
         }
         let bytes = line.as_bytes();
         let mut i = 0;
+        if record.is_empty() && bytes.starts_with(b"\xEF\xBB\xBF") {
+            i = 3;
+        }
         while i < bytes.len() {
             let b = bytes[i];
             if in_quotes {
@@ -236,7 +270,8 @@ fn read_csv_record<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Vec<Str
         }
     }
 
-    let trimmed = record.trim_end_matches(['\r', '\n']);
+    let stripped = record.strip_prefix('\u{feff}').unwrap_or(&record);
+    let trimmed = stripped.trim_end_matches(['\r', '\n']);
     Ok(Some(split_csv_fields(trimmed)))
 }
 
@@ -808,5 +843,18 @@ mod tests {
         assert_eq!(rejected[2].row_number, 6);
         assert_eq!(rejected[2].reason, "invalid_fields");
         assert_eq!(rejected[2].fields, vec!["drive_state.speed"]);
+    }
+
+    #[test]
+    fn handles_bom_before_quoted_header_and_rejects_oversized_line() {
+        let csv = "\u{feff}\"Date\",\"Latitude\",\"Longitude\"\n2023-05-01 10:00:00,31.23,121.47\n";
+        let (rows, rejected) = parse_teslafi_csv_reader(Cursor::new(csv.as_bytes()), 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rejected.is_empty());
+
+        let mut giant = String::from("Date,Latitude,Longitude\n");
+        giant.extend(std::iter::repeat_n('x', 1024 * 1024 + 32));
+        let err = parse_teslafi_csv_reader(Cursor::new(giant.as_bytes()), 0).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

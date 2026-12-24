@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
@@ -135,10 +135,10 @@ pub fn list_backups(dir: &Path) -> Vec<BackupFileInfo> {
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
             continue;
         };
-        if !meta.is_file() {
+        if !meta.file_type().is_file() {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
@@ -293,9 +293,13 @@ pub fn create_backup_blocking(
 pub fn verify_backup_blocking(dir: &Path, filename: &str) -> Result<BackupVerifyResult, String> {
     validate_backup_filename(filename)?;
     let path = dir.join(filename);
-    let meta = fs::metadata(&path).map_err(|e| format!("backup file not accessible: {e}"))?;
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|e| format!("backup file not accessible: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("backup path is not a regular file".to_owned());
+    }
     let compressed_bytes = meta.len();
-    let file = File::open(&path).map_err(|e| format!("failed to open backup file: {e}"))?;
+    let file = open_regular_readonly(&path)?;
 
     let is_gz = filename.ends_with(".gz");
     let reader: Box<dyn Read> = if is_gz {
@@ -304,16 +308,17 @@ pub fn verify_backup_blocking(dir: &Path, filename: &str) -> Result<BackupVerify
         Box::new(BufReader::with_capacity(64 * 1024, file))
     };
 
-    let mut line_reader = BufReader::with_capacity(64 * 1024, reader);
-    let mut line = String::new();
+    const MAX_VERIFY_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+    let mut stream_reader = BufReader::with_capacity(64 * 1024, reader);
+    let mut buf = [0u8; 64 * 1024];
+    let mut tail = String::new();
     let mut uncompressed_bytes = 0u64;
     let mut has_pg_header = false;
     let mut has_schema_migrations = false;
     let mut has_positions = false;
 
     loop {
-        line.clear();
-        let n = match line_reader.read_line(&mut line) {
+        let n = match stream_reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
@@ -328,15 +333,45 @@ pub fn verify_backup_blocking(dir: &Path, filename: &str) -> Result<BackupVerify
                 });
             }
         };
-        uncompressed_bytes += n as u64;
-        if !has_pg_header && (line.contains("PostgreSQL database dump") || line.starts_with("SET ")) {
-            has_pg_header = true;
+        uncompressed_bytes = uncompressed_bytes.saturating_add(n as u64);
+        if uncompressed_bytes > MAX_VERIFY_UNCOMPRESSED_BYTES {
+            return Ok(BackupVerifyResult {
+                ok: false,
+                filename: filename.to_owned(),
+                compressed_bytes,
+                uncompressed_bytes,
+                has_schema_migrations,
+                has_positions,
+                message: "archive exceeded uncompressed verification safety limit".to_owned(),
+            });
         }
-        if !has_schema_migrations && line.contains("schema_migrations") {
-            has_schema_migrations = true;
-        }
-        if !has_positions && line.contains("positions") {
-            has_positions = true;
+        if !(has_pg_header && has_schema_migrations && has_positions) {
+            let chunk = String::from_utf8_lossy(&buf[..n]);
+            let combined = if tail.is_empty() {
+                chunk
+            } else {
+                std::borrow::Cow::Owned(format!("{tail}{chunk}"))
+            };
+            if !has_pg_header
+                && (combined.contains("PostgreSQL database dump")
+                    || combined.starts_with("SET ")
+                    || combined.contains("\nSET "))
+            {
+                has_pg_header = true;
+            }
+            if !has_schema_migrations && combined.contains("schema_migrations") {
+                has_schema_migrations = true;
+            }
+            if !has_positions && combined.contains("positions") {
+                has_positions = true;
+            }
+            let keep = 64.min(combined.len());
+            let mut start = combined.len() - keep;
+            while start < combined.len() && !combined.is_char_boundary(start) {
+                start += 1;
+            }
+            tail.clear();
+            tail.push_str(&combined[start..]);
         }
     }
 
@@ -358,11 +393,35 @@ pub fn verify_backup_blocking(dir: &Path, filename: &str) -> Result<BackupVerify
     })
 }
 
+pub fn open_regular_readonly(path: &Path) -> Result<File, String> {
+    let link_meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat backup file: {e}"))?;
+    if !link_meta.file_type().is_file() {
+        return Err("backup path is not a regular file".to_owned());
+    }
+    let file = File::open(path).map_err(|e| format!("failed to open backup file: {e}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat opened backup file: {e}"))?;
+    if !opened_meta.file_type().is_file() {
+        return Err("backup path is not a regular file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if link_meta.dev() != opened_meta.dev() || link_meta.ino() != opened_meta.ino() {
+            return Err("backup file changed during open (possible symlink swap)".to_owned());
+        }
+    }
+    Ok(file)
+}
+
 pub fn delete_backup(dir: &Path, filename: &str) -> Result<(), String> {
     validate_backup_filename(filename)?;
     let path = dir.join(filename);
-    if !path.is_file() {
-        return Err("backup file not found".to_owned());
+    let meta = fs::symlink_metadata(&path).map_err(|_| "backup file not found".to_owned())?;
+    if !meta.file_type().is_file() {
+        return Err("backup path is not a regular file".to_owned());
     }
     fs::remove_file(&path).map_err(|e| format!("failed to delete backup: {e}"))
 }

@@ -275,38 +275,67 @@ async fn same_origin_csrf_guard(
                     .trim_start_matches('[')
                     .trim_end_matches(']')
                     .to_ascii_lowercase();
-                let default_port = match u.scheme() {
-                    "http" | "ws" => Some(80),
-                    "https" | "wss" => Some(443),
-                    _ => None,
+                let is_https = match u.scheme() {
+                    "http" | "ws" => false,
+                    "https" | "wss" => true,
+                    _ => return None,
                 };
-                let port = u.port().or(default_port);
-                Some(((host, port), default_port))
+                let default_port = if is_https { 443 } else { 80 };
+                let port = u.port().or(Some(default_port));
+                Some(((host, port), is_https, default_port))
             });
-            let Some((origin_auth, default_port)) = origin_parsed else {
+            let Some((origin_auth, origin_https, origin_default_port)) = origin_parsed else {
                 return (StatusCode::FORBIDDEN, "Invalid Origin header").into_response();
             };
-            let fwd_auth = if state.config.trust_proxy_headers {
+            let fwd_proto_https = if state.config.trust_proxy_headers {
+                req.headers()
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .and_then(|p| match p.trim().to_ascii_lowercase().as_str() {
+                        "https" | "wss" => Some(true),
+                        "http" | "ws" => Some(false),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            if let Some(expected_https) = fwd_proto_https
+                && origin_https != expected_https
+            {
+                return (StatusCode::FORBIDDEN, "Cross-scheme request blocked").into_response();
+            }
+            let expected_default_port = fwd_proto_https
+                .map(|h| if h { 443 } else { 80 })
+                .unwrap_or(origin_default_port);
+            let fwd_host_hdr = if state.config.trust_proxy_headers {
+                req.headers()
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok())
+            } else {
+                None
+            };
+            let fwd_auth = fwd_host_hdr.and_then(|h| {
                 let fwd_port = req
                     .headers()
                     .get("x-forwarded-port")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.split(',').next())
                     .and_then(|p| p.trim().parse::<u16>().ok())
-                    .or(default_port);
-                req.headers()
-                    .get("x-forwarded-host")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|h| extract_header_authority(h, fwd_port))
-            } else {
-                None
-            };
+                    .or(Some(expected_default_port));
+                extract_header_authority(h, fwd_port)
+            });
             let host_auth = req
                 .headers()
                 .get(header::HOST)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|h| extract_header_authority(h, default_port));
-            if fwd_auth.as_ref() != Some(&origin_auth) && host_auth.as_ref() != Some(&origin_auth) {
+                .and_then(|h| extract_header_authority(h, Some(expected_default_port)));
+            let allowed = if fwd_host_hdr.is_some() {
+                fwd_auth.as_ref() == Some(&origin_auth)
+            } else {
+                host_auth.as_ref() == Some(&origin_auth)
+            };
+            if !allowed {
                 return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
             }
         }
@@ -1981,21 +2010,26 @@ async fn pairing_redeem(
         return Err((StatusCode::FORBIDDEN, "Device pairing is disabled".to_owned()));
     }
     let client_key = if state.config.trust_proxy_headers {
+        // Prefer proxy-supplied single-IP headers; for X-Forwarded-For take the rightmost
+        // entry appended by the trusted reverse proxy (never the spoofable leftmost value).
         headers
-            .get("cf-connecting-ip")
-            .or_else(|| headers.get("x-real-ip"))
-            .or_else(|| headers.get("x-forwarded-for"))
+            .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.rsplit(',').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("direct")
     } else {
-        headers
-            .get(header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(|ua| &ua[..ua.len().min(64)])
-            .unwrap_or("direct")
+        // Without a trusted reverse proxy (and over Unix sockets), never key rate-limits
+        // on attacker-controlled headers like User-Agent or X-Forwarded-For.
+        "direct"
     };
     if !state.pair_limiter.lock().await.allow_for_client(client_key) {
         return Err((StatusCode::TOO_MANY_REQUESTS, "Too many pairing attempts".to_owned()));
@@ -2516,17 +2550,14 @@ async fn backups_download(
         .ok_or((StatusCode::BAD_REQUEST, "BACKUP_DIR is not configured".to_owned()))?;
     validate_backup_filename(&filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let path = dir.join(&filename);
-    let meta = std::fs::metadata(&path)
+    let mut f = crate::backup::open_regular_readonly(&path)
         .map_err(|_| (StatusCode::NOT_FOUND, "backup file not found".to_owned()))?;
-    if !meta.is_file() {
-        return Err((StatusCode::NOT_FOUND, "backup file not found".to_owned()));
-    }
+    let meta = f
+        .metadata()
+        .map_err(|_| (StatusCode::NOT_FOUND, "backup file not found".to_owned()))?;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     tokio::task::spawn_blocking(move || {
-        let Ok(mut f) = File::open(&path) else {
-            return;
-        };
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match std::io::Read::read(&mut f, &mut buf) {
@@ -3010,21 +3041,25 @@ async fn accounts_update(
         };
 
     let clean_label = body.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    update_account(
-        &state.pool,
-        id,
-        clean_label,
-        computed_region.as_deref(),
-        enc_acc.as_deref(),
-        enc_ref.as_deref(),
-        body.enabled,
-        body.is_primary,
-    )
-    .await
-    .map_err(db_err)?
-    .ok_or((StatusCode::NOT_FOUND, format!("account {id} not found")))?;
+    let acct_lock = state.lock_for_account(id).await;
+    {
+        let _guard = acct_lock.lock().await;
+        update_account(
+            &state.pool,
+            id,
+            clean_label,
+            computed_region.as_deref(),
+            enc_acc.as_deref(),
+            enc_ref.as_deref(),
+            body.enabled,
+            body.is_primary,
+        )
+        .await
+        .map_err(db_err)?
+        .ok_or((StatusCode::NOT_FOUND, format!("account {id} not found")))?;
 
-    state.invalidate_account_cache(id).await;
+        state.invalidate_account_cache(id).await;
+    }
     let needs_sync = body.access_token.is_some()
         || body.refresh_token.is_some()
         || body.enabled == Some(true);
@@ -3042,11 +3077,16 @@ async fn accounts_delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,
 ) -> ApiRes<Vec<AccountSummary>> {
-    let deleted = delete_account(&state.pool, id).await.map_err(db_err)?;
-    if !deleted {
-        return Err((StatusCode::NOT_FOUND, format!("account {id} not found")));
+    let acct_lock = state.lock_for_account(id).await;
+    {
+        let _guard = acct_lock.lock().await;
+        let deleted = delete_account(&state.pool, id).await.map_err(db_err)?;
+        if !deleted {
+            return Err((StatusCode::NOT_FOUND, format!("account {id} not found")));
+        }
+        state.invalidate_account_cache(id).await;
     }
-    state.invalidate_account_cache(id).await;
+    drop(acct_lock);
     state.account_locks.lock().await.remove(&id);
     state.reconcile_vehicles(false).await;
     Ok(Json(build_account_summaries(&state).await))

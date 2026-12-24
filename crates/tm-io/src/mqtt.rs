@@ -379,14 +379,19 @@ pub fn summary_to_messages(
         raw.push(("location", json, true));
     }
 
-    if let Some(ref ver) = summary.version
-        && let Some(ref upd) = summary.update_version
-        && let Ok(json) = serde_json::to_string(&SoftwareUpdatePayload {
+    if let Some(ref ver) = summary.version {
+        let latest = summary
+            .update_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && summary.update_available == Some(true))
+            .unwrap_or(ver.as_str());
+        if let Ok(json) = serde_json::to_string(&SoftwareUpdatePayload {
             installed_version: ver,
-            latest_version: upd,
-        })
-    {
-        raw.push(("software_update", json, true));
+            latest_version: latest,
+        }) {
+            raw.push(("software_update", json, true));
+        }
     }
 
     if let Some(ref gf) = summary.geofence {

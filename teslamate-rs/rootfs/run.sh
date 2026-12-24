@@ -2,15 +2,27 @@
 # shellcheck shell=bash
 set -euo pipefail
 
-DB_MODE="$(bashio::config 'database_mode')"
-if [[ -z "$DB_MODE" || "$DB_MODE" == "null" ]]; then
+cfg_str() {
+  local key="$1"
+  local val=""
+  if bashio::config.has_value "$key"; then
+    val="$(bashio::config "$key")"
+  fi
+  if [[ "$val" == "null" ]]; then
+    val=""
+  fi
+  printf '%s' "$val"
+}
+
+DB_MODE="$(cfg_str 'database_mode')"
+if [[ -z "$DB_MODE" ]]; then
   DB_MODE="embedded"
 fi
 
-DB_NAME="$(bashio::config 'database_name')"
-DB_USER="$(bashio::config 'database_user')"
-DB_PASS="$(bashio::config 'database_pass')"
-ENCRYPTION_KEY_CFG="$(bashio::config 'encryption_key')"
+DB_NAME="$(cfg_str 'database_name')"
+DB_USER="$(cfg_str 'database_user')"
+DB_PASS="$(cfg_str 'database_pass')"
+ENCRYPTION_KEY_CFG="$(cfg_str 'encryption_key')"
 
 gen_hex() {
   local bytes="$1"
@@ -23,14 +35,14 @@ b64_one() {
 
 if bashio::config.true 'mqtt_enabled'; then
   export DISABLE_MQTT="false"
-  MQTT_HOST_CFG="$(bashio::config 'mqtt_host')"
+  MQTT_HOST_CFG="$(cfg_str 'mqtt_host')"
   if [[ -n "$MQTT_HOST_CFG" ]]; then
     export MQTT_HOST="$MQTT_HOST_CFG"
-    MQTT_PORT_CFG="$(bashio::config 'mqtt_port')"
+    MQTT_PORT_CFG="$(cfg_str 'mqtt_port')"
     export MQTT_PORT="${MQTT_PORT_CFG:-1883}"
-    MQTT_USERNAME="$(bashio::config 'mqtt_username')"
+    MQTT_USERNAME="$(cfg_str 'mqtt_username')"
     export MQTT_USERNAME
-    MQTT_PASSWORD="$(bashio::config 'mqtt_password')"
+    MQTT_PASSWORD="$(cfg_str 'mqtt_password')"
     export MQTT_PASSWORD
   elif bashio::services.available 'mqtt'; then
     export MQTT_HOST
@@ -45,12 +57,12 @@ if bashio::config.true 'mqtt_enabled'; then
     bashio::log.warning "MQTT enabled but mqtt_host is empty and Supervisor mqtt service not found; disabling MQTT"
     export DISABLE_MQTT="true"
   fi
-  MQTT_NAMESPACE="$(bashio::config 'mqtt_namespace')"
+  MQTT_NAMESPACE="$(cfg_str 'mqtt_namespace')"
   export MQTT_NAMESPACE
   export MQTT_HOME_ASSISTANT_DISCOVERY
-  MQTT_HOME_ASSISTANT_DISCOVERY="$(bashio::config 'mqtt_home_assistant_discovery')"
+  MQTT_HOME_ASSISTANT_DISCOVERY="$(cfg_str 'mqtt_home_assistant_discovery')"
   export MQTT_HOME_ASSISTANT_DISCOVERY_PREFIX
-  MQTT_HOME_ASSISTANT_DISCOVERY_PREFIX="$(bashio::config 'mqtt_home_assistant_discovery_prefix')"
+  MQTT_HOME_ASSISTANT_DISCOVERY_PREFIX="$(cfg_str 'mqtt_home_assistant_discovery_prefix')"
 else
   export DISABLE_MQTT="true"
 fi
@@ -188,6 +200,26 @@ SELECT format('ALTER SCHEMA public OWNER TO %I', convert_from(decode('${ROLE_B64
 \gexec
 SQL
 
+  # Fresh databases need temporary SUPERUSER so Ecto migrations 20190925/20240929/20250407
+  # can DROP/CREATE/UPDATE the cube & earthdistance C extensions. We drop SUPERUSER
+  # immediately once migration 20250407155134 is recorded.
+  NEEDS_TEMP_SU="0"
+  if [[ "$DB_EXISTS" != "1" ]]; then
+    NEEDS_TEMP_SU="1"
+  else
+    MIG_DONE="$(su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d "$DB_NAME" -tA -c "SELECT CASE WHEN to_regclass('public.schema_migrations') IS NOT NULL AND EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = 20250407155134) THEN '1' ELSE '0' END;" 2>/dev/null || echo "0")"
+    if [[ "$MIG_DONE" != "1" ]]; then
+      NEEDS_TEMP_SU="1"
+    fi
+  fi
+  if [[ "$NEEDS_TEMP_SU" == "1" ]]; then
+    bashio::log.info "Granting temporary SUPERUSER to DB role for initial geo-extension migrations..."
+    su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d postgres >/dev/null <<SQL
+SELECT format('ALTER ROLE %I SUPERUSER', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'));
+\gexec
+SQL
+  fi
+
   export DATABASE_HOST="127.0.0.1"
   export DATABASE_PORT="5432"
   export DATABASE_NAME="$DB_NAME"
@@ -198,7 +230,11 @@ SQL
   bashio::log.info "Starting TeslaMate-RS (Ingress :4000, database_mode=embedded, backups=$BACKUP_DIR)"
 
   CHILD_PID=""
+  REVOKE_PID=""
   stop_stack() {
+    if [[ -n "$REVOKE_PID" ]] && kill -0 "$REVOKE_PID" 2>/dev/null; then
+      kill -TERM "$REVOKE_PID" 2>/dev/null || true
+    fi
     if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
       kill -TERM "$CHILD_PID" 2>/dev/null || true
       wait "$CHILD_PID" || true
@@ -211,25 +247,50 @@ SQL
 
   /usr/local/bin/teslamate-rs &
   CHILD_PID="$!"
+
+  if [[ "$NEEDS_TEMP_SU" == "1" ]]; then
+    (
+      for _ in $(seq 1 90); do
+        sleep 2
+        if ! kill -0 "$CHILD_PID" 2>/dev/null; then
+          exit 0
+        fi
+        DONE="$(su-exec postgres psql -h 127.0.0.1 -p 5432 -d "$DB_NAME" -tA -c "SELECT CASE WHEN to_regclass('public.schema_migrations') IS NOT NULL AND EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = 20250407155134) THEN '1' ELSE '0' END;" 2>/dev/null || echo "0")"
+        if [[ "$DONE" == "1" ]]; then
+          su-exec postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -d postgres >/dev/null <<SQL || true
+SELECT format('ALTER ROLE %I NOSUPERUSER', convert_from(decode('${ROLE_B64}', 'base64'), 'UTF8'));
+\gexec
+SQL
+          bashio::log.info "Initial geo-extension migrations complete; revoked temporary SUPERUSER."
+          exit 0
+        fi
+      done
+    ) &
+    REVOKE_PID="$!"
+  fi
+
   EXIT_CODE=0
   wait "$CHILD_PID" || EXIT_CODE=$?
+  if [[ -n "$REVOKE_PID" ]] && kill -0 "$REVOKE_PID" 2>/dev/null; then
+    kill -TERM "$REVOKE_PID" 2>/dev/null || true
+  fi
   su-exec postgres pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
   exit "$EXIT_CODE"
 fi
 
 # External PostgreSQL mode: skip embedded PG daemon completely for minimal memory usage
 export DATABASE_HOST
-DATABASE_HOST="$(bashio::config 'database_host')"
+DATABASE_HOST="$(cfg_str 'database_host')"
 if [[ -z "$DATABASE_HOST" ]]; then
   bashio::exit.nok "database_host must be configured when database_mode is 'external'"
 fi
-DB_PORT_CFG="$(bashio::config 'database_port')"
+DB_PORT_CFG="$(cfg_str 'database_port')"
 export DATABASE_PORT="${DB_PORT_CFG:-5432}"
 export DATABASE_NAME="$DB_NAME"
 export DATABASE_USER="$DB_USER"
 export DATABASE_PASS="$DB_PASS"
 export DATABASE_SSL
-DATABASE_SSL="$(bashio::config 'database_ssl')"
+DATABASE_SSL="$(cfg_str 'database_ssl')"
 
 if [[ -z "$ENCRYPTION_KEY_CFG" ]]; then
   bashio::exit.nok "encryption_key must be configured in external database mode (compatible with TeslaMate Vault key)"

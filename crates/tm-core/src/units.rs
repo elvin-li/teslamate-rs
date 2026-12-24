@@ -25,7 +25,7 @@ pub fn round_2(val: f64) -> f64 {
 /// Spherical haversine surface distance in meters between two WGS-84 coordinates.
 pub fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     if !lat1.is_finite() || !lon1.is_finite() || !lat2.is_finite() || !lon2.is_finite() {
-        return 0.0;
+        return f64::INFINITY;
     }
     let d_lat = (lat2 - lat1).to_radians();
     let d_lon = (lon2 - lon1).to_radians();
@@ -34,4 +34,17 @@ pub fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let a = (d_lat / 2.0).sin().powi(2)
         + r_lat1.cos() * r_lat2.cos() * (d_lon / 2.0).sin().powi(2);
     2.0 * EARTH_RADIUS_M * a.clamp(0.0, 1.0).sqrt().asin()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn haversine_returns_infinity_for_non_finite_coords() {
+        assert_eq!(haversine_meters(f64::NAN, 0.0, 0.0, 0.0), f64::INFINITY);
+        assert_eq!(haversine_meters(0.0, f64::INFINITY, 0.0, 0.0), f64::INFINITY);
+        assert_eq!(haversine_meters(0.0, 0.0, f64::NEG_INFINITY, 0.0), f64::INFINITY);
+        assert_eq!(haversine_meters(0.0, 0.0, 0.0, f64::NAN), f64::INFINITY);
+    }
 }

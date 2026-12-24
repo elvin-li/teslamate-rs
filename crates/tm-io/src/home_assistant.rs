@@ -464,7 +464,7 @@ fn build_components(
             "icon": "mdi:numeric"
         }),
     );
-    b.sensor(
+    b.binary_true_false(
         "update_available",
         "update_available",
         "Update Available",

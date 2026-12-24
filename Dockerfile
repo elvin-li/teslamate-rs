@@ -32,8 +32,8 @@ RUN cargo build --locked --release --bin teslamate-rs
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata postgresql17-client \
     && adduser -D -H -u 10001 teslamate \
-    && mkdir -p /backups /import /srtm_cache \
-    && chown -R teslamate:teslamate /backups /import /srtm_cache
+    && mkdir -p /backups /import /srtm /srtm_cache \
+    && chown -R teslamate:teslamate /backups /import /srtm /srtm_cache
 COPY --from=rust-builder /app/target/release/teslamate-rs /usr/local/bin/teslamate-rs
 USER 10001:10001
 EXPOSE 4000

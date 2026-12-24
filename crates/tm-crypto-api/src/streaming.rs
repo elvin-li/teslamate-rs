@@ -475,6 +475,10 @@ pub async fn run_stream_session(
                 .await;
         }
         StreamSessionEnd::Reconnect { reason, .. } if reason == "garbled frames" => {}
+        StreamSessionEnd::Timeout { .. } if sent_connected => {
+            // Parked/idle cars simply send no `data:update` frames after `control:hello`;
+            // do NOT emit `StreamBlind(Connection)` or we trigger vampire-drain polling.
+        }
         StreamSessionEnd::Timeout { .. } | StreamSessionEnd::Reconnect { .. } => {
             let _ = tx
                 .send(StreamEvent::Blind(StreamBlindKind::Connection))

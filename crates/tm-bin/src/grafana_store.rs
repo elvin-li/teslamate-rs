@@ -483,7 +483,8 @@ impl GrafanaStore {
         // Validate every SQL target and templating query is strictly read-only SELECT/WITH
         let norm = normalize_dashboard(&raw, "custom", "custom")?;
         for tv in &norm.templating {
-            if let Some(q) = tv.raw_query_sql.as_deref()
+            if tv.kind == "query"
+                && let Some(q) = tv.raw_query_sql.as_deref()
                 && !q.trim().is_empty()
             {
                 validate_read_only_sql(q)?;

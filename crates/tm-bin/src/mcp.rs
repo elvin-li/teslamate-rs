@@ -251,6 +251,13 @@ pub async fn mcp_handler(
             )
                 .into_response();
         };
+        if !prefs.device_tokens_enabled {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Device tokens are disabled" })),
+            )
+                .into_response();
+        }
         let hash = sha256_hex(tok.as_bytes());
         let verified_scope = if let Some((_, scope)) = state.verified_tokens.get(&hash) {
             Some(scope)
@@ -274,14 +281,20 @@ pub async fn mcp_handler(
         } else {
             state.config.auth_username.as_str()
         };
-        let bearer_ok = if let Some(tok) = extract_bearer_token(auth_hdr) {
-            let hash = sha256_hex(tok.as_bytes());
-            if let Some((_, scope)) = state.verified_tokens.get(&hash) {
-                scope == "mcp" || scope == "readonly"
-            } else if let Ok(Some((tid, _, scope))) = verify_device_token_hash(&state.pool, &hash).await {
-                let ok = scope == "mcp" || scope == "readonly";
-                state.verified_tokens.insert(hash, tid, scope);
-                ok
+        let bearer_ok = if prefs.device_tokens_enabled {
+            if let Some(tok) = extract_bearer_token(auth_hdr) {
+                let hash = sha256_hex(tok.as_bytes());
+                if let Some((_, scope)) = state.verified_tokens.get(&hash) {
+                    scope == "mcp" || scope == "readonly"
+                } else if let Ok(Some((tid, _, scope))) =
+                    verify_device_token_hash(&state.pool, &hash).await
+                {
+                    let ok = scope == "mcp" || scope == "readonly";
+                    state.verified_tokens.insert(hash, tid, scope);
+                    ok
+                } else {
+                    false
+                }
             } else {
                 false
             }

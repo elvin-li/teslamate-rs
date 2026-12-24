@@ -8,12 +8,15 @@ pub fn match_geofence<'a>(
     lat: f64,
     lon: f64,
 ) -> Option<&'a GeofenceRow> {
+    if !lat.is_finite() || !lon.is_finite() {
+        return None;
+    }
     let mut best: Option<(f64, &'a GeofenceRow)> = None;
     for gf in geofences {
-        let Some(glat) = gf.latitude.to_f64() else {
+        let Some(glat) = gf.latitude.to_f64().filter(|v| v.is_finite()) else {
             continue;
         };
-        let Some(glon) = gf.longitude.to_f64() else {
+        let Some(glon) = gf.longitude.to_f64().filter(|v| v.is_finite()) else {
             continue;
         };
         let dist = haversine_meters(lat, lon, glat, glon);
@@ -67,5 +70,7 @@ mod tests {
         let matched = match_geofence(&gfs, 31.23042, 121.47371).unwrap();
         assert_eq!(matched.id, 2);
         assert!(match_geofence(&gfs, 35.0, 139.0).is_none());
+        assert!(match_geofence(&gfs, f64::NAN, 121.47371).is_none());
+        assert!(match_geofence(&gfs, 31.23042, f64::INFINITY).is_none());
     }
 }

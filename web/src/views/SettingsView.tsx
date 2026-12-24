@@ -226,6 +226,7 @@ export function SettingsView({
   }, [cloudProg?.running]);
 
   async function saveGlobal(patch: Partial<GlobalSettings>) {
+    const prev = gs;
     const next = { ...gs, ...patch };
     setGs(next);
     setMsg(null);
@@ -234,12 +235,14 @@ export function SettingsView({
       await onUpdated();
       setMsg('Settings updated.');
     } catch (e: any) {
+      setGs(prev);
       setMsg(e?.message || String(e));
     }
   }
 
   async function saveCar(patch: Partial<CarSettings>) {
     if (!currentCar || !cs) return;
+    const prev = cs;
     setCs({ ...cs, ...patch });
     setMsg(null);
     try {
@@ -247,6 +250,7 @@ export function SettingsView({
       await onUpdated();
       setMsg('Vehicle settings updated.');
     } catch (e: any) {
+      setCs(prev);
       setMsg(e?.message || String(e));
     }
   }
@@ -505,7 +509,24 @@ export function SettingsView({
                       placeholder={t(lang, 'set.auto_est')}
                       onBlur={(e) => {
                         const raw = (e.target as HTMLInputElement).value.trim();
-                        saveCar({ usable_kwh_new: raw === '' ? null : Number(raw) });
+                        const prevVal = cs.usable_kwh_new ?? null;
+                        if (raw === '') {
+                          if (prevVal !== null) saveCar({ usable_kwh_new: null });
+                          return;
+                        }
+                        const parsed = Number(raw);
+                        if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 500) {
+                          setMsg(
+                            lang === 'zh'
+                              ? '新车可用容量必须为大于 0 的有效数字'
+                              : 'Usable battery capacity must be a positive number'
+                          );
+                          (e.target as HTMLInputElement).value = prevVal == null ? '' : String(prevVal);
+                          return;
+                        }
+                        if (parsed !== prevVal) {
+                          saveCar({ usable_kwh_new: parsed });
+                        }
                       }}
                     />
                   </div>
@@ -969,6 +990,8 @@ export function SettingsView({
                                   try {
                                     await accountsApi.update(acc.id, { is_primary: true });
                                     await onUpdated();
+                                  } catch (e: any) {
+                                    setMsg(e?.message || String(e));
                                   } finally {
                                     setBusy(false);
                                   }
@@ -986,6 +1009,8 @@ export function SettingsView({
                                 try {
                                   await accountsApi.update(acc.id, { enabled: !acc.enabled });
                                   await onUpdated();
+                                } catch (e: any) {
+                                  setMsg(e?.message || String(e));
                                 } finally {
                                   setBusy(false);
                                 }
@@ -1015,6 +1040,8 @@ export function SettingsView({
                                   await accountsApi.delete(acc.id);
                                   await onUpdated();
                                   setMsg(t(lang, 'acc.deleted'));
+                                } catch (e: any) {
+                                  setMsg(e?.message || String(e));
                                 } finally {
                                   setBusy(false);
                                 }
@@ -1113,6 +1140,8 @@ export function SettingsView({
                                 try {
                                   await accountsApi.assignCarAccount(c.car.id, raw ? Number(raw) : null);
                                   await onUpdated();
+                                } catch (e: any) {
+                                  setMsg(e?.message || String(e));
                                 } finally {
                                   setBusy(false);
                                 }
@@ -1584,6 +1613,8 @@ export function SettingsView({
                             try {
                               await cloudBackupApi.deleteSnapshot(s.id);
                               await refreshAdvanced();
+                            } catch (e: any) {
+                              setMsg(e?.message || String(e));
                             } finally {
                               setBusy(false);
                             }

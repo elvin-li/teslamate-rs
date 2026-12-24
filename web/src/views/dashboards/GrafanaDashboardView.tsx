@@ -529,7 +529,7 @@ export function GrafanaDashboardView({
         setDetailOptions(items);
         setVars((prev) => {
           const next = { ...prev };
-          const wanted = initialVars?.[varKey] || next[varKey];
+          const wanted = next[varKey] || initialVars?.[varKey];
           if (isDriveDetail && wanted === 'all') {
             next[varKey] = 'all';
           } else if (items.length > 0) {

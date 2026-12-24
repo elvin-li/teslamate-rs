@@ -284,7 +284,7 @@ export function GaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
     colConfigs[valCol] || resolveFieldConfig(panel, { name: 'val', kind: 'number' }, vars, dynamicConfig);
   const rawVal = table.rows.length > 0 ? reduceColumnValues(table.rows, valCol, calc) : null;
   const num = rawVal == null ? null : Number(rawVal);
-  const hasVal = num != null && !Number.isNaN(num);
+  const hasVal = num != null && Number.isFinite(num);
   const min = fc.min ?? 0;
   const max = fc.max ?? 100;
   const color =
@@ -405,20 +405,31 @@ export function BarGaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
     });
   }
 
-  const maxVal = Math.max(1e-6, ...items.map((x) => x.fc.max ?? x.val));
+  const maxVal = Math.max(
+    1e-6,
+    ...items.map((x) => {
+      const candidate = x.fc.max ?? x.val;
+      return Number.isFinite(candidate) ? candidate : 0;
+    })
+  );
   const isInlineCompact = items.length === 1 && (panel.grid_pos?.h ?? 6) <= 3;
 
   if (isInlineCompact) {
     const it = items[0];
+    const finiteVal = Number.isFinite(it.val) ? it.val : null;
     const barMin = it.fc.min ?? 0;
     const barMax = Math.max(barMin + 1e-6, it.fc.max ?? maxVal);
-    const pct = Math.max(0, Math.min(100, ((it.val - barMin) / (barMax - barMin)) * 100));
+    const pct =
+      finiteVal == null ? 0 : Math.max(0, Math.min(100, ((finiteVal - barMin) / (barMax - barMin)) * 100));
     const barColor =
       it.fc.color ||
-      resolveGrafanaThresholdColor(it.val, it.fc.thresholds) ||
-      resolveGrafanaThresholdColor(it.val, panel.field_config) ||
+      (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, it.fc.thresholds) : null) ||
+      (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, panel.field_config) : null) ||
       chartPalette[0];
-    const valText = formatGrafanaValue(it.val, it.fc.unit, it.fc.decimals, settings, it.fc.mappings, lang);
+    const valText =
+      finiteVal == null
+        ? '—'
+        : formatGrafanaValue(finiteVal, it.fc.unit, it.fc.decimals, settings, it.fc.mappings, lang);
     const translatedDesc = panel.description ? translatePanelDescription(lang, panel.description) : panel.description;
     const hasDesc = Boolean(translatedDesc && translatedDesc.trim().length > 0);
     return (
@@ -493,13 +504,17 @@ export function BarGaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           <div class="has-text-grey has-text-centered py-4">{t(lang, 'common.no_data')}</div>
         )}
         {items.map((it, idx) => {
+          const finiteVal = Number.isFinite(it.val) ? it.val : null;
           const barMin = it.fc.min ?? 0;
           const barMax = Math.max(barMin + 1e-6, it.fc.max ?? maxVal);
-          const pct = Math.max(0, Math.min(100, ((it.val - barMin) / (barMax - barMin)) * 100));
+          const pct =
+            finiteVal == null
+              ? 0
+              : Math.max(0, Math.min(100, ((finiteVal - barMin) / (barMax - barMin)) * 100));
           const barColor =
             it.fc.color ||
-            resolveGrafanaThresholdColor(it.val, it.fc.thresholds) ||
-            resolveGrafanaThresholdColor(it.val, panel.field_config) ||
+            (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, it.fc.thresholds) : null) ||
+            (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, panel.field_config) : null) ||
             chartPalette[0];
           return (
             <div key={idx}>
@@ -516,7 +531,9 @@ export function BarGaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
                   {it.label}
                 </span>
                 <strong class="is-tabular" style={{ color: barColor, flexShrink: 0 }}>
-                  {formatGrafanaValue(it.val, it.fc.unit, it.fc.decimals, settings, it.fc.mappings, lang)}
+                  {finiteVal == null
+                    ? '—'
+                    : formatGrafanaValue(finiteVal, it.fc.unit, it.fc.decimals, settings, it.fc.mappings, lang)}
                 </strong>
               </div>
               <div class="gf-bargauge-track" style={compactMultiList ? { height: '4px' } : undefined}>

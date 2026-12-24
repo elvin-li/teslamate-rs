@@ -30,11 +30,15 @@ self.addEventListener('push', function (event) {
 
 self.addEventListener('notificationclick', function (event) {
   event.notification.close();
+  var scopeUrl = (self.registration && self.registration.scope) || self.location.href;
   var rawTarget = (event.notification.data && event.notification.data.url) || './#/';
-  var targetUrl = './#/';
+  var targetUrl = new URL('./#/', scopeUrl).href;
   try {
-    var parsedUrl = new URL(rawTarget, self.location.origin);
-    if (parsedUrl.origin === self.location.origin) {
+    var relTarget = typeof rawTarget === 'string' && rawTarget.startsWith('/')
+      ? './' + rawTarget.replace(/^\/+/, '')
+      : rawTarget;
+    var parsedUrl = new URL(relTarget, scopeUrl);
+    if (parsedUrl.origin === self.location.origin && parsedUrl.href.indexOf(scopeUrl) === 0) {
       targetUrl = parsedUrl.href;
     }
   } catch (_) {}

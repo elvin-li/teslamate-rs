@@ -883,7 +883,7 @@ export function formatGrafanaValue(
   }
 
   const num = Number(val);
-  if (Number.isNaN(num)) return String(val);
+  if (!Number.isFinite(num)) return typeof val === 'number' ? '—' : String(val);
 
   if (unit?.startsWith('time:')) {
     return fmtDatePattern(num, unit.slice(5).trim());

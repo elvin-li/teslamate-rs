@@ -613,6 +613,14 @@ if [ "$ACTION" = "upgrade" ]; then
 fi
 
 mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/backups" "$INSTALL_DIR/import" "$INSTALL_DIR/srtm" "$INSTALL_DIR/scripts"
+if [ "$(id -u)" -eq 0 ]; then
+  chown -R 10001:10001 "$INSTALL_DIR/backups" "$INSTALL_DIR/import" "$INSTALL_DIR/srtm" 2>/dev/null || true
+else
+  chmod 0775 "$INSTALL_DIR/backups" "$INSTALL_DIR/import" "$INSTALL_DIR/srtm" 2>/dev/null || true
+  if [ ! -w "$INSTALL_DIR/backups" ] || [ ! -w "$INSTALL_DIR/import" ] || [ ! -w "$INSTALL_DIR/srtm" ]; then
+    echo "Warning: container runs as UID 10001; ensure ${INSTALL_DIR}/{backups,import,srtm} are writable by UID 10001." >&2
+  fi
+fi
 
 if [ "$EXTERNAL_DB" -eq 1 ]; then
   COMPOSE_URL="${RAW_BASE}/deploy/docker-compose.external-db.yml"

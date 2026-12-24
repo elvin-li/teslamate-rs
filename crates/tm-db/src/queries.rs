@@ -544,7 +544,16 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    let has_geofence_tariffs: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_geofence_tariffs') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    let has_manual_costs: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_manual_charge_costs') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+
+    let mut update_sql = String::from(
         "UPDATE public.charging_processes cp
          SET cost = CASE
              WHEN cs.free_supercharging AND EXISTS (
@@ -582,14 +591,25 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
            AND car.id = cp.car_id
            AND cp.end_date IS NOT NULL
            AND cp.cost IS NULL
-           AND NOT EXISTS (
+           AND (g.cost_per_unit IS NOT NULL OR g.session_fee IS NOT NULL)",
+    );
+    if has_manual_costs {
+        update_sql.push_str(
+            "\n           AND NOT EXISTS (
                SELECT 1 FROM public.tm_manual_charge_costs m
                WHERE m.charging_process_id = cp.id
-           )
-           AND (g.cost_per_unit IS NOT NULL OR g.session_fee IS NOT NULL)",
-    )
-    .execute(pool)
-    .await?;
+           )",
+        );
+    }
+    if has_geofence_tariffs {
+        update_sql.push_str(
+            "\n           AND NOT EXISTS (
+               SELECT 1 FROM public.tm_geofence_tariffs t
+               WHERE t.geofence_id = g.id
+           )",
+        );
+    }
+    sqlx::query(&update_sql).execute(pool).await?;
 
     Ok(())
 }
@@ -1013,7 +1033,7 @@ pub(crate) async fn complete_charging_process_with_energy_used<'c>(
          FROM public.charges c
          CROSS JOIN fc
          WHERE c.charging_process_id = $1
-         WINDOW w AS (ORDER BY c.date RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+         WINDOW w AS (ORDER BY c.date ASC, c.id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
          LIMIT 1",
     )
     .bind(charging_process_id)
@@ -1042,7 +1062,7 @@ pub(crate) async fn complete_charging_process_with_energy_used<'c>(
                SELECT CASE WHEN c.charger_phases IS NULL THEN c.charger_power::float
                            ELSE coalesce(c.charger_actual_current::int * c.charger_voltage * ph.ph / 1000.0, c.charger_power)
                       END *
-                      EXTRACT(epoch FROM (c.date - lag(c.date) OVER (ORDER BY c.date))) / 3600.0 AS energy
+                      EXTRACT(epoch FROM (c.date - lag(c.date) OVER (ORDER BY c.date ASC, c.id ASC))) / 3600.0 AS energy
                FROM public.charges c
                CROSS JOIN phases ph
                WHERE c.charging_process_id = $1
@@ -1540,6 +1560,7 @@ pub async fn recalculate_efficiency(pool: &PgPool, car_id: i16) -> Result<Option
                AND c.end_battery_level <= 95
                AND c.{end_col} IS NOT NULL
                AND c.{start_col} IS NOT NULL
+               AND c.{end_col} > c.{start_col}
                AND c.charge_energy_added > 0.0
              GROUP BY 1
              ORDER BY 2 DESC

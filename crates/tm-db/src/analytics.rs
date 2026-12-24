@@ -2799,7 +2799,7 @@ pub async fn get_drive_speed_bands(pool: &PgPool, drive_id: i32) -> Result<Speed
         let prev = &win[0];
         let curr = &win[1];
         let dt_sec = (curr.date - prev.date).num_milliseconds() as f64 / 1000.0;
-        if dt_sec <= 0.0 {
+        if dt_sec <= 0.0 || dt_sec >= 360.0 {
             continue;
         }
         let speed = curr.speed.or(prev.speed).unwrap_or(0).max(0);
@@ -2954,7 +2954,9 @@ pub async fn get_frequent_places_ext(
                 d.end_address_id,
                 LEAD(d.start_date) OVER (ORDER BY d.start_date ASC, d.id ASC) AS next_start
             FROM public.drives d
-            WHERE d.car_id = $1 AND d.end_date IS NOT NULL
+            WHERE d.car_id = $1
+              AND d.end_date IS NOT NULL
+              AND NOT (d.id = ANY($4))
          )
          SELECT
             CASE
@@ -2984,7 +2986,6 @@ pub async fn get_frequent_places_ext(
          LEFT JOIN public.addresses a ON a.id = od.end_address_id
          WHERE ($2::timestamp IS NULL OR od.end_date >= $2)
            AND ($3::timestamp IS NULL OR od.end_date < $3)
-           AND NOT (od.id = ANY($4))
            AND (od.end_geofence_id IS NOT NULL OR od.end_address_id IS NOT NULL)
          GROUP BY 1, 2, 5, 6",
     )

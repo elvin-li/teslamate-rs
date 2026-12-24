@@ -34,9 +34,16 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'teslamate')\gexec
 
 ALTER SCHEMA public OWNER TO teslamate;
 
--- Pre-install contrib extensions as postgres superuser so the runtime `teslamate` role never needs SUPERUSER
+-- Pre-install contrib extensions as postgres superuser so already-migrated databases never need SUPERUSER
 CREATE EXTENSION IF NOT EXISTS cube;
 CREATE EXTENSION IF NOT EXISTS earthdistance;
+
+-- NOTE: On a brand-new EMPTY database, Ecto migrations 20240929084639_recreate_geo_extensions
+-- and 20250407155134_upgrade_earthdistance run DROP/CREATE/ALTER EXTENSION as `teslamate`.
+-- Grant SUPERUSER temporarily for the very first boot, then revoke it immediately after startup:
+--   ALTER ROLE teslamate SUPERUSER;
+--   (start TeslaMate-RS once until schema_migrations reaches 20250407155134+)
+--   ALTER ROLE teslamate NOSUPERUSER;
 
 -- Verify contrib extensions required by Ecto migrations
 SELECT name, default_version, installed_version

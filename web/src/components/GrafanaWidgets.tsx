@@ -199,7 +199,10 @@ export function StateTimelinePanel({
       ctx.clearRect(0, 0, cssW, cssH);
 
       const minMs = spans[0].start_ms;
-      const maxMs = Math.max(...spans.map((s) => s.end_ms), minMs + 1);
+      let maxMs = minMs + 1;
+      for (let i = 0; i < spans.length; i++) {
+        if (spans[i].end_ms > maxMs) maxMs = spans[i].end_ms;
+      }
       const total = Math.max(1, maxMs - minMs);
 
       for (const s of spans) {
@@ -222,7 +225,10 @@ export function StateTimelinePanel({
       return { minMs: 0, maxMs: 1, legendKeys: Object.keys(STATE_COLORS) };
     }
     const min = spans[0].start_ms;
-    const max = Math.max(...spans.map((s) => s.end_ms), min + 1);
+    let max = min + 1;
+    for (let i = 0; i < spans.length; i++) {
+      if (spans[i].end_ms > max) max = spans[i].end_ms;
+    }
     const presentStates = Array.from(new Set(spans.map((s) => s.state)));
     return {
       minMs: min,

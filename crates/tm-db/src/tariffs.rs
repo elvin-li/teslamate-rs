@@ -374,6 +374,13 @@ fn rule_matches(local_dt: DateTime<FixedOffset>, rule: &TariffRule) -> bool {
 }
 
 pub async fn list_geofence_tariffs(pool: &PgPool, geofence_id: i32) -> Result<Vec<TariffRule>> {
+    let has_table: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_geofence_tariffs') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
     list_geofence_tariffs_exec(pool, geofence_id).await
 }
 
@@ -478,6 +485,7 @@ pub async fn replace_geofence_tariffs(
     rules: &[TariffRuleInput],
 ) -> Result<Vec<TariffRule>> {
     validate_tou_rules(rules)?;
+    ensure_tou_tariff_schema(pool).await?;
 
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM public.tm_geofence_tariffs WHERE geofence_id = $1")
@@ -545,7 +553,18 @@ async fn apply_tou_cost_for_charge_with_rules(
     preloaded_rules: Option<&[TariffRule]>,
 ) -> Result<Option<f64>> {
     let mut tx = pool.begin().await?;
-    let cp_row = sqlx::query(
+    let has_tariffs: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_geofence_tariffs') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if !has_tariffs && preloaded_rules.is_none_or(|r| r.is_empty()) {
+        return Ok(None);
+    }
+    let has_manual: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_manual_charge_costs') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    let cp_sql = if has_manual {
         "SELECT
             cp.geofence_id,
             (cp.end_date IS NOT NULL) AS is_completed,
@@ -565,11 +584,30 @@ async fn apply_tou_cost_for_charge_with_rules(
          JOIN public.car_settings cs ON cs.id = c.settings_id
          LEFT JOIN public.geofences g ON g.id = cp.geofence_id
          WHERE cp.id = $1
-         FOR NO KEY UPDATE OF cp",
-    )
-    .bind(charging_process_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+         FOR NO KEY UPDATE OF cp"
+    } else {
+        "SELECT
+            cp.geofence_id,
+            (cp.end_date IS NOT NULL) AS is_completed,
+            cp.duration_min,
+            cp.charge_energy_used::float8 AS energy_used,
+            cp.charge_energy_added::float8 AS energy_added,
+            cs.free_supercharging,
+            false AS is_manual_cost,
+            g.cost_per_unit::float8 AS cost_per_unit,
+            g.session_fee::float8 AS session_fee,
+            g.billing_type
+         FROM public.charging_processes cp
+         JOIN public.cars c ON c.id = cp.car_id
+         JOIN public.car_settings cs ON cs.id = c.settings_id
+         LEFT JOIN public.geofences g ON g.id = cp.geofence_id
+         WHERE cp.id = $1
+         FOR NO KEY UPDATE OF cp"
+    };
+    let cp_row = sqlx::query(cp_sql)
+        .bind(charging_process_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
     let Some(cp) = cp_row else {
         return Ok(None);
@@ -591,6 +629,9 @@ async fn apply_tou_cost_for_charge_with_rules(
     let rules = match preloaded_rules {
         Some(r) => r,
         None => {
+            if !has_tariffs {
+                return Ok(None);
+            }
             owned_rules = list_geofence_tariffs_exec(&mut *tx, geofence_id).await?;
             &owned_rules
         }
@@ -639,12 +680,8 @@ async fn apply_tou_cost_for_charge_with_rules(
     .fetch_all(&mut *tx)
     .await?;
 
-    if sample_rows.is_empty() {
-        return Ok(None);
-    }
-
     let mut spans: Vec<(DateTime<Utc>, DateTime<Utc>, f64)> =
-        Vec::with_capacity(sample_rows.len());
+        Vec::with_capacity(sample_rows.len().max(1));
     let mut prev_dt: Option<DateTime<Utc>> = None;
     let mut prev_added: Option<f64> = None;
     let mut first_dt: Option<DateTime<Utc>> = None;
@@ -689,16 +726,32 @@ async fn apply_tou_cost_for_charge_with_rules(
         .unwrap_or(raw_sum);
 
     if raw_sum <= 0.0 && target_kwh > 0.0 {
-        let start_dt: DateTime<Utc> = sqlx::query_scalar(
-            "SELECT (start_date AT TIME ZONE 'UTC') FROM public.charging_processes WHERE id = $1",
+        let (start_dt, cp_end_dt): (DateTime<Utc>, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT (start_date AT TIME ZONE 'UTC'), (end_date AT TIME ZONE 'UTC')
+             FROM public.charging_processes WHERE id = $1",
         )
         .bind(charging_process_id)
         .fetch_one(&mut *tx)
         .await?;
-        let end_dt = last_dt.unwrap_or(start_dt);
+        let end_dt = last_dt.or(cp_end_dt).unwrap_or(start_dt).max(start_dt);
         first_dt = Some(start_dt);
         last_dt = Some(end_dt);
         spans.push((start_dt, end_dt, target_kwh));
+    } else if raw_sum <= 0.0 && first_dt.is_none() {
+        let (start_dt, cp_end_dt): (DateTime<Utc>, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT (start_date AT TIME ZONE 'UTC'), (end_date AT TIME ZONE 'UTC')
+             FROM public.charging_processes WHERE id = $1",
+        )
+        .bind(charging_process_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let duration_min = cp.try_get::<Option<i16>, _>("duration_min")?.unwrap_or(0);
+        if duration_min <= 0 && cp.try_get::<Option<f64>, _>("session_fee")?.unwrap_or(0.0) <= 0.0 {
+            return Ok(None);
+        }
+        let end_dt = cp_end_dt.unwrap_or(start_dt).max(start_dt);
+        first_dt = Some(start_dt);
+        last_dt = Some(end_dt);
     } else if raw_sum > 0.0 && target_kwh > 0.0 {
         let scale = target_kwh / raw_sum;
         for (_, _, kwh) in &mut spans {
@@ -714,9 +767,14 @@ async fn apply_tou_cost_for_charge_with_rules(
 
     let fallback = cp.try_get::<Option<f64>, _>("cost_per_unit")?;
     let session_fee = cp.try_get::<Option<f64>, _>("session_fee")?.unwrap_or(0.0);
-    let duration_min = cp.try_get::<Option<i32>, _>("duration_min")?.unwrap_or(0);
-    let has_activity = target_kwh > 0.0 || raw_sum > 0.0 || duration_min > 0;
-    let effective_fee = if has_activity { session_fee } else { 0.0 };
+    let effective_fee = if target_kwh > 0.0
+        || raw_sum > 0.0
+        || cp.try_get::<Option<i16>, _>("duration_min")?.unwrap_or(0) > 0
+    {
+        session_fee
+    } else {
+        0.0
+    };
     let energy_cost = compute_tou_cost_spans(&spans, rules, fallback, &offset_changes);
     let raw_total = energy_cost + effective_fee;
 
@@ -760,8 +818,19 @@ pub async fn recalculate_geofence_tou_costs_in_tz(
 
 /// Prices any unpriced (`cost IS NULL`) completed charging processes at geofences that have TOU rules.
 pub async fn backfill_unpriced_geofence_costs_in_tz(pool: &PgPool, tz: &str) -> Result<u64> {
+    let has_tariffs: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_geofence_tariffs') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if !has_tariffs {
+        return Ok(0);
+    }
+    let has_manual: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_manual_charge_costs') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
     let resolved = resolve_tz(pool, tz).await?;
-    let gids: Vec<i32> = sqlx::query_scalar(
+    let gids_sql = if has_manual {
         "SELECT DISTINCT t.geofence_id
          FROM public.tm_geofence_tariffs t
          JOIN public.charging_processes cp ON cp.geofence_id = t.geofence_id
@@ -770,10 +839,15 @@ pub async fn backfill_unpriced_geofence_costs_in_tz(pool: &PgPool, tz: &str) -> 
            AND NOT EXISTS (
                SELECT 1 FROM public.tm_manual_charge_costs m
                WHERE m.charging_process_id = cp.id
-           )",
-    )
-    .fetch_all(pool)
-    .await?;
+           )"
+    } else {
+        "SELECT DISTINCT t.geofence_id
+         FROM public.tm_geofence_tariffs t
+         JOIN public.charging_processes cp ON cp.geofence_id = t.geofence_id
+         WHERE cp.end_date IS NOT NULL
+           AND cp.cost IS NULL"
+    };
+    let gids: Vec<i32> = sqlx::query_scalar(gids_sql).fetch_all(pool).await?;
 
     let mut updated = 0u64;
     for gid in gids {
@@ -781,7 +855,7 @@ pub async fn backfill_unpriced_geofence_costs_in_tz(pool: &PgPool, tz: &str) -> 
         if rules.is_empty() {
             continue;
         }
-        let ids: Vec<i32> = sqlx::query_scalar(
+        let ids_sql = if has_manual {
             "SELECT cp.id
              FROM public.charging_processes cp
              WHERE cp.geofence_id = $1
@@ -791,11 +865,19 @@ pub async fn backfill_unpriced_geofence_costs_in_tz(pool: &PgPool, tz: &str) -> 
                    SELECT 1 FROM public.tm_manual_charge_costs m
                    WHERE m.charging_process_id = cp.id
                )
-             ORDER BY cp.id DESC",
-        )
-        .bind(gid)
-        .fetch_all(pool)
-        .await?;
+             ORDER BY cp.id DESC"
+        } else {
+            "SELECT cp.id
+             FROM public.charging_processes cp
+             WHERE cp.geofence_id = $1
+               AND cp.end_date IS NOT NULL
+               AND cp.cost IS NULL
+             ORDER BY cp.id DESC"
+        };
+        let ids: Vec<i32> = sqlx::query_scalar(ids_sql)
+            .bind(gid)
+            .fetch_all(pool)
+            .await?;
         for id in ids {
             if apply_tou_cost_for_charge_with_rules(pool, id, &resolved, Some(&rules))
                 .await?
@@ -814,9 +896,21 @@ async fn recalculate_geofence_tou_costs_with_tz(
     tz: &ResolvedTz,
 ) -> Result<u64> {
     crate::queries::sync_all_geofence_relations(pool).await?;
+    let has_manual: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_manual_charge_costs') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    let manual_clause = if has_manual {
+        "\n                   AND NOT EXISTS (
+                       SELECT 1 FROM public.tm_manual_charge_costs m
+                       WHERE m.charging_process_id = cp.id
+                   )"
+    } else {
+        ""
+    };
     let rules = list_geofence_tariffs(pool, geofence_id).await?;
     if rules.is_empty() {
-        let res = sqlx::query(
+        let sql = format!(
             "WITH computed AS (
                  SELECT
                      cp.id,
@@ -855,38 +949,32 @@ async fn recalculate_geofence_tou_costs_with_tz(
                  JOIN public.cars car ON car.id = cp.car_id
                  JOIN public.car_settings cs ON cs.id = car.settings_id
                  WHERE cp.geofence_id = $1
-                   AND cp.end_date IS NOT NULL
-                   AND NOT EXISTS (
-                       SELECT 1 FROM public.tm_manual_charge_costs m
-                       WHERE m.charging_process_id = cp.id
-                   )
+                   AND cp.end_date IS NOT NULL{manual_clause}
              )
              UPDATE public.charging_processes cp
              SET cost = c.new_cost
              FROM computed c
              WHERE cp.id = c.id
-               AND cp.cost IS DISTINCT FROM c.new_cost",
-        )
-        .bind(geofence_id)
-        .execute(pool)
-        .await?;
+               AND cp.cost IS DISTINCT FROM c.new_cost"
+        );
+        let res = sqlx::query(&sql)
+            .bind(geofence_id)
+            .execute(pool)
+            .await?;
         return Ok(res.rows_affected());
     }
 
-    let ids: Vec<i32> = sqlx::query_scalar(
+    let ids_sql = format!(
         "SELECT cp.id
          FROM public.charging_processes cp
          WHERE cp.geofence_id = $1
-           AND cp.end_date IS NOT NULL
-           AND NOT EXISTS (
-               SELECT 1 FROM public.tm_manual_charge_costs m
-               WHERE m.charging_process_id = cp.id
-           )
-         ORDER BY cp.id DESC",
-    )
-    .bind(geofence_id)
-    .fetch_all(pool)
-    .await?;
+           AND cp.end_date IS NOT NULL{manual_clause}
+         ORDER BY cp.id DESC"
+    );
+    let ids: Vec<i32> = sqlx::query_scalar(&ids_sql)
+        .bind(geofence_id)
+        .fetch_all(pool)
+        .await?;
 
     let mut updated = 0u64;
     for id in ids {

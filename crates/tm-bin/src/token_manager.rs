@@ -120,7 +120,13 @@ impl AppState {
         Ok(path)
     }
 
-    async fn try_replay_emergency_journal(&self, account_id: i32) -> Option<CachedTokenPair> {
+    pub(crate) fn remove_emergency_journal(&self, account_id: i32) {
+        if let Some(jpath) = self.emergency_journal_path(account_id) {
+            let _ = fs::remove_file(jpath);
+        }
+    }
+
+    async fn try_replay_emergency_journal_unlocked(&self, account_id: i32) -> Option<CachedTokenPair> {
         let vault = self.vault.as_ref()?;
         let path = self.emergency_journal_path(account_id)?;
         if !path.is_file() {
@@ -129,6 +135,15 @@ impl AppState {
         let raw = fs::read(&path).ok()?;
         let json_str = vault.decrypt(&raw).ok()?;
         let entry: EmergencyTokenJournal = serde_json::from_str(&json_str).ok()?;
+        // Never overwrite a newer DB row with a stale emergency journal!
+        if !entry.is_legacy
+            && let Ok(Some(acc_row)) = get_account(&self.pool, account_id).await
+            && acc_row.updated_at.and_utc().timestamp() > entry.saved_at_unix
+        {
+            let _ = fs::remove_file(&path);
+            info!(account_id, "discarded stale emergency OAuth token journal older than DB row");
+            return None;
+        }
         let enc_acc = vault.encrypt(&entry.access).ok()?;
         let enc_ref = vault.encrypt(&entry.refresh).ok()?;
 
@@ -153,9 +168,6 @@ impl AppState {
     }
 
     pub async fn decrypt_account_tokens(&self, account_id: i32) -> Option<CachedTokenPair> {
-        if let Some(replayed) = self.try_replay_emergency_journal(account_id).await {
-            return Some(replayed);
-        }
         let vault = self.vault.as_ref()?;
         let acc_row = get_account(&self.pool, account_id).await.ok()??;
         let access = acc_row
@@ -230,16 +242,13 @@ impl AppState {
         let mut is_legacy_account = false;
         let mut pair = match cached {
             Some(c) => c,
-            None => match get_account(&self.pool, account_id).await {
-                Ok(Some(_)) => match self.decrypt_account_tokens(account_id).await {
-                    Some(p) => p,
-                    None => return Err(ApiError::Unauthorized),
-                },
-                Ok(None) => {
+            None => {
+                if let Some(replayed) = self.try_replay_emergency_journal_unlocked(account_id).await {
+                    is_legacy_account = account_id <= 0;
+                    replayed
+                } else if account_id <= 0 {
                     is_legacy_account = true;
-                    if let Some(replayed) = self.try_replay_emergency_journal(account_id).await {
-                        replayed
-                    } else if let Some((a, r)) = self.load_decrypted_tokens().await {
+                    if let Some((a, r)) = self.load_decrypted_tokens().await {
                         CachedTokenPair {
                             region: token_region(&a, &r).to_owned(),
                             exp_unix: jwt_expiry_unix(&a),
@@ -250,13 +259,27 @@ impl AppState {
                     } else {
                         return Err(ApiError::Unauthorized);
                     }
+                } else {
+                    match get_account(&self.pool, account_id).await {
+                        Ok(Some(_)) => match self.decrypt_account_tokens(account_id).await {
+                            Some(p) => p,
+                            None => return Err(ApiError::Unauthorized),
+                        },
+                        Ok(None) => {
+                            // Never silently fall back to legacy `private.tokens` for a deleted account ID!
+                            warn!(account_id, "account no longer exists in tm_accounts; refusing legacy token fallback");
+                            self.token_cache.write().await.remove(&account_id);
+                            self.remove_emergency_journal(account_id);
+                            return Err(ApiError::Unauthorized);
+                        }
+                        Err(e) => {
+                            return Err(ApiError::Vault(format!(
+                                "transient DB error reading account {account_id}: {e}"
+                            )));
+                        }
+                    }
                 }
-                Err(e) => {
-                    return Err(ApiError::Vault(format!(
-                        "transient DB error reading account {account_id}: {e}"
-                    )));
-                }
-            },
+            }
         };
 
         let now = Utc::now().timestamp();
@@ -277,10 +300,14 @@ impl AppState {
             .ok_or_else(|| ApiError::Vault("ENCRYPTION_KEY missing".to_owned()))?;
 
         // Resolve target table cleanly BEFORE rotating single-use refresh_token if we came from cache
-        if !is_legacy_account {
+        if !is_legacy_account && account_id > 0 {
             match get_account(&self.pool, account_id).await {
                 Ok(Some(_)) => is_legacy_account = false,
-                Ok(None) => is_legacy_account = true,
+                Ok(None) => {
+                    self.token_cache.write().await.remove(&account_id);
+                    self.remove_emergency_journal(account_id);
+                    return Err(ApiError::Unauthorized);
+                }
                 Err(e) => {
                     return Err(ApiError::Vault(format!(
                         "aborting token rotation due to DB check error for account {account_id}: {e}"

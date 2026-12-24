@@ -300,7 +300,20 @@ export function TimeSeriesPanel({
           hideOverlap: true,
           formatter: (v: number) =>
             sampleFc?.unit
-              ? formatGrafanaValue(v, sampleFc.unit, sampleFc.decimals ?? 0, settings, undefined, lang)
+              ? formatGrafanaValue(
+                  v,
+                  sampleFc.unit,
+                  sampleFc.decimals != null
+                    ? sampleFc.decimals
+                    : Number.isInteger(v)
+                      ? 0
+                      : sampleFc.unit === 'pressurebar'
+                        ? 2
+                        : 1,
+                  settings,
+                  undefined,
+                  lang
+                )
               : String(v),
         },
         splitLine:
