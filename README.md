@@ -46,7 +46,7 @@ Verified against a production PostgreSQL database (`11.27M+` rows in `positions`
 | Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.9.3`) |
 | --- | --- | --- |
 | **Runtime & Binary** | Elixir BEAM VM + Phoenix + external Grafana container | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** static Linux binary (`rustls`, zero OpenSSL, 2-worker Tokio w/ `512 KiB` stack) |
-| **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9** SPA (**`448.9 KiB`**, `459,696 bytes`, lazy-loaded ECharts 6 + Leaflet 1.9) |
+| **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9** SPA (**`448.9 KiB`**, `459,644 bytes`, lazy-loaded ECharts 6 + Leaflet 1.9) |
 | **Memory Footprint** | `~550–650 MB` RSS across containers | **`4.1 MB`** idle / **`11.0 MB`** under heavy 1y dashboard load (`vmmap` measured) |
 | **Idle DB Connections** | Persistent BEAM/Grafana connection pools | **Scale-to-zero** PG pool (`min_connections = 0`, `idle_timeout = 60s` → **`0`** active connections while sleeping) |
 | **Disk Write IOPS** | Per-frame `positions` inserts | `PositionBatcher` **`UNNEST` micro-batches** (15 frames / 5s / state change / `SIGTERM` → **`85%+` fewer write txns**) |

@@ -648,6 +648,15 @@ mod tests {
         assert!(manual.is_file(), "manual backup must never be pruned");
         assert!(!gz_path.is_file(), "oldest managed backup should be pruned");
 
+        // Zero-byte and corrupt gzip backups must fail verification cleanly
+        let zero_path = dir.join("zero.sql.gz");
+        fs::write(&zero_path, b"").unwrap();
+        assert!(!verify_backup_blocking(&dir, "zero.sql.gz").unwrap().ok);
+
+        let corrupt_path = dir.join("corrupt.sql.gz");
+        fs::write(&corrupt_path, b"\x1f\x8b\x08\x00not-real-gzip").unwrap();
+        assert!(!verify_backup_blocking(&dir, "corrupt.sql.gz").unwrap().ok);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

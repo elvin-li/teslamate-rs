@@ -14,6 +14,7 @@ export function ShareCardModal({ data, filename, lang, onClose }: Props) {
   const [blob, setBlob] = useState<Blob | null>(null);
   const [canShare, setCanShare] = useState(false);
 
+  const dataKey = JSON.stringify(data);
   useEffect(() => {
     let alive = true;
     let url: string | null = null;
@@ -42,7 +43,7 @@ export function ShareCardModal({ data, filename, lang, onClose }: Props) {
         url = null;
       }
     };
-  }, [data, filename]);
+  }, [dataKey, filename]);
 
   function doDownload() {
     if (!previewUrl) return;

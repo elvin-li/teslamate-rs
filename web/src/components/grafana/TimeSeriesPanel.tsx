@@ -275,7 +275,18 @@ export function TimeSeriesPanel({
       sampleCand?: SeriesCandidate
     ) => {
       const sampleFc = sampleCand?.fc;
-      const unsignedNonNeg = sampleCand ? !seriesHasNegative(sampleCand.points) : false;
+      const sameAxisCands = sampleCand
+        ? visibleCandidates.filter((c) =>
+            position === 'right'
+              ? c.fc.axisPlacement === 'right'
+              : c.fc.axisPlacement !== 'right' &&
+                (!hasRightAxis ||
+                  c.fc.unit === sampleFc?.unit ||
+                  (!c.fc.unit && !sampleFc?.unit))
+          )
+        : [];
+      const unsignedNonNeg =
+        sameAxisCands.length > 0 && sameAxisCands.every((c) => !seriesHasNegative(c.points));
       const rawAxisTitle = show && sampleFc?.axisLabel ? translateGrafanaLabel(lang, sampleFc.axisLabel) : undefined;
       const normTitle = (s: string) => s.trim().toLowerCase();
       const axisName =

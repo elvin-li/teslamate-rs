@@ -4319,4 +4319,28 @@ mod tests {
         let res2 = app.oneshot(req2).await.unwrap();
         assert_eq!(res2.status(), StatusCode::FORBIDDEN);
     }
+
+    #[tokio::test]
+    async fn csrf_guard_blocks_sec_fetch_site_cross_site_and_ws_cross_origin() {
+        let app = make_test_router_with_opts(None, false);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/features")
+            .header(header::HOST, "teslamate.example.com")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let req_ws = Request::builder()
+            .method(Method::GET)
+            .uri("/ws/live")
+            .header(header::HOST, "teslamate.example.com")
+            .header(header::ORIGIN, "http://teslamate.example.com:9999")
+            .body(Body::empty())
+            .unwrap();
+        let res_ws = app.oneshot(req_ws).await.unwrap();
+        assert_eq!(res_ws.status(), StatusCode::FORBIDDEN);
+    }
 }

@@ -313,4 +313,18 @@ mod tests {
         // Legitimate client on a different IP is NOT locked out!
         assert!(rl.allow_for_client("legit_phone_ip"));
     }
+
+    #[test]
+    fn verified_token_cache_respects_ttl_and_clear() {
+        let cache = VerifiedTokenCache::new(Duration::from_millis(20));
+        cache.insert("hash_a".to_owned(), 42, "readonly".to_owned());
+        assert_eq!(cache.get("hash_a"), Some((42, "readonly".to_owned())));
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(cache.get("hash_a"), None);
+
+        cache.insert("hash_b".to_owned(), 7, "mcp".to_owned());
+        assert_eq!(cache.get("hash_b"), Some((7, "mcp".to_owned())));
+        cache.clear();
+        assert_eq!(cache.get("hash_b"), None);
+    }
 }

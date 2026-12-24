@@ -484,5 +484,49 @@ mod tests {
             fresh_exp,
             now
         ));
+
+        // Near-expiry token (<= 5 min remaining) rotates in Normal mode
+        assert!(should_rotate_token(
+            TokenRefreshMode::Normal,
+            "tok_v2",
+            Some(now + 60),
+            now
+        ));
+        // Empty access token always rotates in Normal mode
+        assert!(should_rotate_token(
+            TokenRefreshMode::Normal,
+            "",
+            None,
+            now
+        ));
+        // Fresh access token (> 5 min remaining) does NOT rotate in Normal mode
+        assert!(!should_rotate_token(
+            TokenRefreshMode::Normal,
+            "tok_v2",
+            Some(now + 3600),
+            now
+        ));
+    }
+
+    #[test]
+    fn emergency_token_journal_encrypts_and_roundtrips() {
+        let vault = Vault::new("test-encryption-key-0123456789abcdef");
+        let entry = EmergencyTokenJournal {
+            account_id: 7,
+            is_legacy: false,
+            region: "cn".to_owned(),
+            access: "acc_secret_token".to_owned(),
+            refresh: "ref_secret_token".to_owned(),
+            saved_at_unix: 1_800_000_000,
+        };
+        let raw_json = serde_json::to_string(&entry).unwrap();
+        let ct = vault.encrypt(&raw_json).unwrap();
+        assert!(!String::from_utf8_lossy(&ct).contains("acc_secret_token"));
+        let pt = vault.decrypt(&ct).unwrap();
+        let decoded: EmergencyTokenJournal = serde_json::from_str(&pt).unwrap();
+        assert_eq!(decoded.account_id, 7);
+        assert_eq!(decoded.region, "cn");
+        assert_eq!(decoded.access, "acc_secret_token");
+        assert_eq!(decoded.refresh, "ref_secret_token");
     }
 }

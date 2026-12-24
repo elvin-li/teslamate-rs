@@ -924,4 +924,34 @@ mod tests {
         assert!(upd.payload.contains("\"installed_version\":\"2026.26.300.12\""));
         assert!(upd.payload.contains("\"latest_version\":\"2026.26.300.12\""));
     }
+
+    #[test]
+    fn clears_retained_geofence_and_active_route_and_rejects_malformed_commands() {
+        let mut dirty = DirtyTracker::default();
+        let summary = VehicleSummary {
+            car_id: 1,
+            latitude: Some(31.2),
+            longitude: Some(121.4),
+            geofence: None,
+            active_route_destination: None,
+            ..Default::default()
+        };
+        let msgs = summary_to_messages(&summary, None, None, &mut dirty);
+        assert!(
+            msgs.iter()
+                .any(|m| m.topic == "teslamate/cars/1/geofence" && m.payload.is_empty() && m.retain)
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| m.topic == "teslamate/cars/1/active_route_destination" && m.payload == "nil" && m.retain)
+        );
+        assert_eq!(
+            parse_command_topic(None, "teslamate/cars/1/command/logging", &[0xff, 0xfe]),
+            None
+        );
+        assert_eq!(
+            parse_command_topic(None, "teslamate/cars/notanint/command/logging", b"suspend"),
+            None
+        );
+    }
 }

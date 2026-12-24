@@ -6,11 +6,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PARENT_DIR="$(cd "$REPO_DIR/.." && pwd)"
-PARENT_ENV="$PARENT_DIR/.env"
+ENV_FILE="$PARENT_DIR/.env"
+if [[ ! -f "$ENV_FILE" && -f "$REPO_DIR/.env" ]]; then
+  ENV_FILE="$REPO_DIR/.env"
+fi
 
 export PATH="/opt/homebrew/opt/postgresql@19/bin:/opt/homebrew/opt/postgresql@18/bin:/opt/homebrew/opt/postgresql@17/bin:/usr/local/opt/postgresql@19/bin:/usr/local/opt/postgresql@18/bin:/usr/local/opt/postgresql@17/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
-if [[ -f "$PARENT_ENV" ]]; then
+if [[ -f "$ENV_FILE" ]]; then
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
@@ -30,7 +33,7 @@ if [[ -f "$PARENT_ENV" ]]; then
       val="${val:1:${#val}-2}"
     fi
     export "${key}=${val}"
-  done < "$PARENT_ENV"
+  done < "$ENV_FILE"
 fi
 
 export DATABASE_USER="${DATABASE_USER:-${POSTGRES_USER:-teslamate}}"
@@ -55,8 +58,13 @@ export SRTM_CACHE_DIR="${SRTM_CACHE_DIR:-$HOME/Library/Caches/teslamate-srtm}"
 mkdir -p "$SRTM_CACHE_DIR"
 
 BIN="$REPO_DIR/target/release/teslamate-rs"
+if [[ ! -x "$BIN" && -x "$REPO_DIR/teslamate-rs" ]]; then
+  BIN="$REPO_DIR/teslamate-rs"
+elif [[ ! -x "$BIN" ]] && command -v teslamate-rs >/dev/null 2>&1; then
+  BIN="$(command -v teslamate-rs)"
+fi
 if [[ ! -x "$BIN" ]]; then
-  echo "Release binary not found at $BIN; run 'cargo build --release' first." >&2
+  echo "teslamate-rs binary not found at $REPO_DIR/target/release/teslamate-rs or in PATH." >&2
   exit 1
 fi
 

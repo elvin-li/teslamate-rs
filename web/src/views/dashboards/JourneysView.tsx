@@ -57,6 +57,14 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
   const uLen = settings.unit_of_length;
   const uTemp = settings.unit_of_temperature;
   const prevCarIdRef = useRef(carId);
+  const carEpochRef = useRef(0);
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   async function loadAll(signal?: AbortSignal) {
     setLoading(true);
@@ -82,6 +90,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
   useEffect(() => {
     if (prevCarIdRef.current !== carId) {
       prevCarIdRef.current = carId;
+      carEpochRef.current += 1;
       setExpandedId(null);
       setRoutes({});
       setWeatherMap({});
@@ -100,10 +109,15 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
       return;
     }
     setExpandedId(j.id);
+    const reqEpoch = carEpochRef.current;
     if (!routes[j.id]) {
       journeysApi
         .route(j.id)
-        .then((r) => setRoutes((prev) => ({ ...prev, [j.id]: r })))
+        .then((r) => {
+          if (aliveRef.current && carEpochRef.current === reqEpoch) {
+            setRoutes((prev) => ({ ...prev, [j.id]: r }));
+          }
+        })
         .catch(() => {});
     }
     if (
@@ -115,7 +129,11 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
     ) {
       weatherApi
         .lookup(j.start_lat, j.start_lon, j.start_date_ts_ms)
-        .then((w) => setWeatherMap((prev) => ({ ...prev, [j.id]: w })))
+        .then((w) => {
+          if (aliveRef.current && carEpochRef.current === reqEpoch) {
+            setWeatherMap((prev) => ({ ...prev, [j.id]: w }));
+          }
+        })
         .catch(() => {});
     }
   }
