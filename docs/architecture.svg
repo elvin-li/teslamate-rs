@@ -26,7 +26,7 @@
 
   <!-- Hero Banner -->
   <rect x="24" y="20" width="1112" height="76" rx="12" fill="url(#heroGrad)" />
-  <text x="44" y="53" class="sans hero-title">TeslaMate-RS — Single-Binary Rust Telemetry Engine (v0.9.4)</text>
+  <text x="44" y="53" class="sans hero-title">TeslaMate-RS — Single-Binary Rust Telemetry Engine (v0.9.5)</text>
   <text x="44" y="77" class="sans hero-sub">Zero Elixir/BEAM · Zero Grafana · 2-Worker Tokio · Pure-Rust rustls / ring P-256 · PostgreSQL 15–19 Compatible</text>
 
   <!-- Right Emerald Stat Badge -->

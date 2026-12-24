@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.5
+
+- **Reverse-Proxy, Unix-Socket & Home Assistant Ingress CSRF Hotfix**:
+  - Fixed `403 Cross-origin request blocked` on `POST /api/grafana/dashboards/*/query` and `/ws/live` behind Nginx (`proxy_set_header Host $host` on non-default ports), Unix-socket proxies, Cloudflare Tunnel, and Home Assistant Ingress.
+  - Updated `same_origin_csrf_guard` to trust browser-enforced `Sec-Fetch-Site: same-origin` (while rejecting `same-site` and invalid tokens), automatically honor `X-Forwarded-*` (including `X-Forwarded-Port` with `Host` fallback) when `HTTP_UNIX_SOCKET` is set, and default `TRUST_PROXY_HEADERS=true` in the Home Assistant Add-on (`teslamate-rs/rootfs/run.sh`).
+  - Kept `pairing_redeem` rate-limit client IP keying strictly gated on explicit `TRUST_PROXY_HEADERS`.
+  - Updated Nginx FAQ snippets (`docs/FAQ.md`, `docs/FAQ.zh-CN.md`) to use `Host $http_host` alongside `X-Forwarded-Host $http_host` and `X-Forwarded-Port $server_port`, and clarified `TRUST_PROXY_HEADERS` defaults in both READMEs.
+
 ## 0.9.4
 
 - **PostgreSQL 19 1-Year Dashboard Speedups & Zero-Wear Idle Tuning**:

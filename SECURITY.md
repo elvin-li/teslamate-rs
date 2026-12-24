@@ -50,7 +50,7 @@ grep -rnE "https?://|wss?://" crates/ web/src/ web/public/ web/index.html
 
 ### 3. Generate & Inspect the SBOM (CycloneDX 1.5)
 ```bash
-python3 scripts/generate-sbom.py --version 0.9.4 --output sbom.cdx.json
+python3 scripts/generate-sbom.py --version 0.9.5 --output sbom.cdx.json
 ```
 
 ### 4. Try Read-Only Mode First (Zero Tesla Token Required)
