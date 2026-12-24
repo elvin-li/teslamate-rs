@@ -1,6 +1,6 @@
 # TeslaMate-RS Home Assistant Add-on
 
-Ultra-lean single-binary Rust drop-in implementation of TeslaMate (`~7.8 MB` macOS / `~8.4–10.0 MiB` Linux static binary, `4.1 MB` idle / `11.0 MB` active physical footprint) with compile-time Brotli-11 embedded Web Cockpit (`448.9 KiB` + lazy-loaded ECharts 6 & Leaflet 1.9), optional **embedded ultra-lean PostgreSQL 17**, full Ecto schema compatibility (`public.schema_migrations`), Cloak `AES.GCM.V1` token decryption, Time-of-Use geofence tariffs, live MQTT/HA connection status, GPX/CSV exports, automated backup & FastCDC incremental cloud backup, and historical drive/charge merge tools.
+Ultra-lean single-binary Rust drop-in implementation of TeslaMate (`~7.8 MB` macOS / `~8.4–10.0 MiB` Linux static binary, `4.1 MB` idle / `11.0 MB` active physical footprint) with compile-time Brotli-11 embedded Web Cockpit (`449.0 KiB` + lazy-loaded ECharts 6 & Leaflet 1.9), optional **embedded ultra-lean PostgreSQL 17**, full Ecto schema compatibility (`public.schema_migrations`), Cloak `AES.GCM.V1` token decryption, Time-of-Use geofence tariffs, live MQTT/HA connection status, GPX/CSV exports, automated backup & FastCDC incremental cloud backup, and historical drive/charge merge tools.
 
 ## Database Modes (`database_mode`)
 

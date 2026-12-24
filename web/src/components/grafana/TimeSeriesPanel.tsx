@@ -269,24 +269,32 @@ export function TimeSeriesPanel({
     const hasRightAxis =
       explicitRight || (anyTimeX && (distinctVisibleUnits.length > 1 || distinctAxisLabels.length > 1));
 
+    const isRightAxisCand = (c: SeriesCandidate) =>
+      c.fc.axisPlacement === 'right' ||
+      (!explicitRight &&
+        hasRightAxis &&
+        ((c.fc.axisLabel && c.fc.axisLabel !== primaryAxisLabel) ||
+          (c.fc.unit && c.fc.unit !== primaryUnit)));
+
     const makeYAxis = (
       show: boolean,
       position: 'left' | 'right',
-      sampleCand?: SeriesCandidate
+      sampleCand?: SeriesCandidate,
+      groupCands?: SeriesCandidate[]
     ) => {
       const sampleFc = sampleCand?.fc;
-      const sameAxisCands = sampleCand
-        ? visibleCandidates.filter((c) =>
-            position === 'right'
-              ? c.fc.axisPlacement === 'right'
-              : c.fc.axisPlacement !== 'right' &&
-                (!hasRightAxis ||
-                  c.fc.unit === sampleFc?.unit ||
-                  (!c.fc.unit && !sampleFc?.unit))
-          )
-        : [];
+      const axisCands =
+        groupCands ??
+        (sampleCand
+          ? show
+            ? visibleCandidates.filter((c) =>
+                c.fc.axisPlacement !== 'hidden' &&
+                (position === 'right' ? isRightAxisCand(c) : !isRightAxisCand(c))
+              )
+            : [sampleCand]
+          : []);
       const unsignedNonNeg =
-        sameAxisCands.length > 0 && sameAxisCands.every((c) => !seriesHasNegative(c.points));
+        axisCands.length > 0 && axisCands.every((c) => !seriesHasNegative(c.points));
       const rawAxisTitle = show && sampleFc?.axisLabel ? translateGrafanaLabel(lang, sampleFc.axisLabel) : undefined;
       const normTitle = (s: string) => s.trim().toLowerCase();
       const axisName =

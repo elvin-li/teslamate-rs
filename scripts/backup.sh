@@ -248,8 +248,9 @@ if u.password is not None:
     with open(os.environ["PGPASS_OUT"], "w") as f:
         f.write(f"{host}:{port}:{db}:{user}:{pw}\n")
     netloc = f"{urllib.parse.quote(user, safe='')}@" if u.username else ""
-    h_fmt = f"[{host}]" if ":" in host else host
-    netloc += h_fmt + (f":{u.port}" if u.port else "")
+    if u.hostname:
+        h_fmt = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+        netloc += h_fmt + (f":{u.port}" if u.port else "")
     print(urllib.parse.urlunsplit((u.scheme, netloc, u.path, u.query, u.fragment)))
 else:
     print(os.environ["PG_DUMP_URI"])

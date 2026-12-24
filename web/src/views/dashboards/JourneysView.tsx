@@ -139,15 +139,19 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
   }
 
   async function openShare(j: JourneySummary) {
+    const reqEpoch = carEpochRef.current;
     let route = routes[j.id];
     if (!route) {
       try {
         route = await journeysApi.route(j.id);
+        if (!aliveRef.current || carEpochRef.current !== reqEpoch) return;
         setRoutes((prev) => ({ ...prev, [j.id]: route }));
       } catch {
+        if (!aliveRef.current || carEpochRef.current !== reqEpoch) return;
         // Optional route silhouette
       }
     }
+    if (!aliveRef.current || carEpochRef.current !== reqEpoch) return;
     const w = weatherMap[j.id];
     const data: ShareCardData = {
       eyebrow: lang === 'zh' ? '多段旅程战报' : 'Journey Recap',
