@@ -373,48 +373,44 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                 />
               </div>
             )}
-            <div class="field has-addons mt-3">
-              <div class="control is-expanded">
-                <input
-                  type="text"
-                  class="input is-small"
-                  placeholder={lang === 'zh' ? '设备名称（可选）' : 'Device label (optional)'}
-                  value={pushLabel}
-                  onInput={(e) => setPushLabel((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="control">
-                <button type="button" disabled={busy} class="button is-small is-link" onClick={subscribeBrowserPush}>
-                  {lang === 'zh' ? '订阅当前浏览器' : 'Subscribe Browser'}
-                </button>
-              </div>
-              <div class="control">
-                <button
-                  type="button"
-                  disabled={busy || pushSubs.length === 0}
-                  class="button is-small is-light"
-                  onClick={async () => {
-                    setBusy(true);
-                    setMsg(null);
-                    try {
-                      const res = await pushApi.sendTest();
-                      const okCount = res.results.filter((r) => r.ok).length;
-                      setMsg(
-                        lang === 'zh'
-                          ? `测试推送已发送：${okCount}/${res.results.length} 成功`
-                          : `Test push sent: ${okCount}/${res.results.length} succeeded`
-                      );
-                      await refreshSecurityLists();
-                    } catch (e: any) {
-                      setMsg(e?.message || String(e));
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  {lang === 'zh' ? '发送测试' : 'Send Test'}
-                </button>
-              </div>
+            <div class="is-flex is-flex-wrap-wrap is-align-items-center mt-3" style={{ gap: '0.5rem' }}>
+              <input
+                type="text"
+                class="input is-small"
+                style={{ flex: '1 1 180px', minWidth: '0' }}
+                placeholder={lang === 'zh' ? '设备名称（可选）' : 'Device label (optional)'}
+                aria-label={lang === 'zh' ? '设备名称' : 'Device label'}
+                value={pushLabel}
+                onInput={(e) => setPushLabel((e.target as HTMLInputElement).value)}
+              />
+              <button type="button" disabled={busy} class="button is-small is-link mb-0" onClick={subscribeBrowserPush}>
+                {lang === 'zh' ? '订阅当前浏览器' : 'Subscribe Browser'}
+              </button>
+              <button
+                type="button"
+                disabled={busy || pushSubs.length === 0}
+                class="button is-small is-light mb-0"
+                onClick={async () => {
+                  setBusy(true);
+                  setMsg(null);
+                  try {
+                    const res = await pushApi.sendTest();
+                    const okCount = res.results.filter((r) => r.ok).length;
+                    setMsg(
+                      lang === 'zh'
+                        ? `测试推送已发送：${okCount}/${res.results.length} 成功`
+                        : `Test push sent: ${okCount}/${res.results.length} succeeded`
+                    );
+                    await refreshSecurityLists();
+                  } catch (e: any) {
+                    setMsg(e?.message || String(e));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                {lang === 'zh' ? '发送测试' : 'Send Test'}
+              </button>
             </div>
             {pushSubs.length > 0 && (
               <div class="mt-2">

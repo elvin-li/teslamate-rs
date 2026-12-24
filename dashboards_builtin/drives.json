@@ -1380,7 +1380,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT id AS \"Drive ID\", start_date, end_date, distance, duration_min \nFROM drives \nWHERE car_id = $car_id AND end_date is null\nORDER BY start_date DESC",
+          "rawSql": "SELECT id AS \"Drive ID\", start_date, end_date, convert_km(distance::numeric, '$length_unit') AS distance_$length_unit, duration_min \nFROM drives \nWHERE car_id = $car_id AND end_date is null\nORDER BY start_date DESC",
           "refId": "A",
           "sql": {
             "columns": [

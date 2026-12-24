@@ -208,7 +208,31 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), String> {
     }
 
     let upper = trimmed.to_ascii_uppercase();
-    let valid_start = ["SELECT", "WITH", "SHOW"]
+    let is_show = upper.starts_with("SHOW")
+        && trimmed
+            .as_bytes()
+            .get(4)
+            .is_none_or(|b| !is_ident_continue(*b));
+    if is_show {
+        let arg = trimmed[4..]
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_ascii_lowercase();
+        const ALLOWED_SHOW_VARS: &[&str] = &[
+            "server_version",
+            "server_version_num",
+            "timezone",
+            "default_transaction_read_only",
+            "transaction_read_only",
+            "standard_conforming_strings",
+        ];
+        if !ALLOWED_SHOW_VARS.contains(&arg.as_str()) {
+            return Err("SHOW is restricted to safe non-secret server parameters".to_owned());
+        }
+        return Ok(());
+    }
+    let valid_start = ["SELECT", "WITH"]
         .iter()
         .any(|kw| {
             upper.starts_with(kw)
@@ -333,22 +357,42 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), String> {
             continue;
         }
 
-        // 5. Dollar-quoted string `$tag$...$tag$`
-        if b == b'$'
-            && let Some(tag) = match_dollar_quote_tag(bytes, i)
-        {
-            if saw_semicolon {
-                return Err("multi-statement SQL is not allowed".to_owned());
-            }
-            let after_open = i + tag.len();
-            if let Some(rel_end) = bytes[after_open..]
-                .windows(tag.len())
-                .position(|w| w == tag)
+        // 5. Dollar-quoted string `$tag$...$tag$` (reject non-ASCII tags so PostgreSQL's
+        // Unicode identifier lexer cannot desynchronize from this ASCII scanner).
+        if b == b'$' {
+            if let Some(next_b) = bytes.get(i + 1).copied()
+                && !next_b.is_ascii()
             {
-                i = after_open + rel_end + tag.len();
-                continue;
-            } else {
-                return Err("unclosed dollar-quoted string in SQL".to_owned());
+                return Err("non-ASCII dollar-quoted tags are not permitted".to_owned());
+            }
+            if let Some(tag) = match_dollar_quote_tag(bytes, i) {
+                if saw_semicolon {
+                    return Err("multi-statement SQL is not allowed".to_owned());
+                }
+                let after_open = i + tag.len();
+                if let Some(rel_end) = bytes[after_open..]
+                    .windows(tag.len())
+                    .position(|w| w == tag)
+                {
+                    i = after_open + rel_end + tag.len();
+                    continue;
+                } else {
+                    return Err("unclosed dollar-quoted string in SQL".to_owned());
+                }
+            }
+            // Reject `$ascii_ident<non-ascii>` before it could form a Unicode dollar-quote tag
+            if let Some(first) = bytes.get(i + 1).copied()
+                && is_ident_start(first)
+            {
+                let mut k = i + 2;
+                while k < bytes.len() && is_ident_continue(bytes[k]) {
+                    k += 1;
+                }
+                if let Some(after) = bytes.get(k).copied()
+                    && !after.is_ascii()
+                {
+                    return Err("non-ASCII dollar-quoted tags are not permitted".to_owned());
+                }
             }
         }
 
@@ -677,5 +721,14 @@ mod tests {
         assert!(validate_read_only_sql("SELECT 1 -- note\r; DROP TABLE cars").is_err());
         assert!(validate_read_only_sql("SELECT * FROM pg_file_settings").is_err());
         assert!(validate_read_only_sql("SELECT * FROM pg_hba_file_rules").is_err());
+        assert!(validate_read_only_sql("SELECT $é$; DROP TABLE cars; $é$").is_err());
+        assert!(validate_read_only_sql("SELECT $aé$; DROP TABLE cars; $aé$").is_err());
+        assert!(validate_read_only_sql("SELECT dblink_connect('host=evil')").is_err());
+        assert!(validate_read_only_sql("SELECT lo_import('/etc/passwd')").is_err());
+        assert!(validate_read_only_sql("SELECT E'\\\\'; DROP TABLE cars; --").is_err());
+        assert!(validate_read_only_sql("SELECT E'\\'; DROP TABLE cars --'").is_ok());
+        assert!(validate_read_only_sql("SHOW ALL").is_err());
+        assert!(validate_read_only_sql("SHOW hba_file").is_err());
+        assert!(validate_read_only_sql("SHOW server_version").is_ok());
     }
 }

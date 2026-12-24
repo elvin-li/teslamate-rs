@@ -125,8 +125,8 @@ impl SrtmReader {
     }
 
     pub fn tile_stem(lat: f64, lon: f64) -> String {
-        let lat_floor = lat.floor() as i32;
-        let lon_floor = lon.floor() as i32;
+        let lat_floor = (lat.floor() as i32).clamp(-90, 89);
+        let lon_floor = (lon.floor() as i32).clamp(-180, 179);
         let ns = if lat_floor >= 0 { 'N' } else { 'S' };
         let ew = if lon_floor >= 0 { 'E' } else { 'W' };
         format!("{ns}{:02}{ew}{:03}", lat_floor.abs(), lon_floor.abs())
@@ -348,14 +348,27 @@ async fn stream_gunzip_to_file(
         Ok(capped.inner.get_ref().metadata()?.len())
     });
 
-    while let Some(chunk) = resp.chunk().await? {
-        if tx.send(chunk.to_vec()).await.is_err() {
-            break;
+    let mut chunk_err = None;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if tx.send(chunk.to_vec()).await.is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                chunk_err = Some(e);
+                break;
+            }
         }
     }
     drop(tx);
-    let len = writer
-        .await
+    let writer_res = writer.await;
+    if let Some(e) = chunk_err {
+        return Err(SrtmError::Http(e));
+    }
+    let len = writer_res
         .map_err(|e| SrtmError::Io(std::io::Error::other(e.to_string())))??;
     Ok(len)
 }

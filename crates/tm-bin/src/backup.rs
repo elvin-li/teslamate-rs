@@ -299,7 +299,26 @@ pub fn verify_backup_blocking(dir: &Path, filename: &str) -> Result<BackupVerify
         return Err("backup path is not a regular file".to_owned());
     }
     let compressed_bytes = meta.len();
-    let file = open_regular_readonly(&path)?;
+    let mut file = open_regular_readonly(&path)?;
+
+    if filename.ends_with(".dump") {
+        let mut hdr = [0u8; 5];
+        let is_pgdmp = file.read_exact(&mut hdr).is_ok() && &hdr == b"PGDMP";
+        let ok = is_pgdmp && compressed_bytes > 5;
+        return Ok(BackupVerifyResult {
+            ok,
+            filename: filename.to_owned(),
+            compressed_bytes,
+            uncompressed_bytes: compressed_bytes,
+            has_schema_migrations: ok,
+            has_positions: ok,
+            message: if ok {
+                "PostgreSQL custom-format (.dump) PGDMP header verified cleanly".to_owned()
+            } else {
+                "File does not have a valid PostgreSQL custom-format (PGDMP) header".to_owned()
+            },
+        });
+    }
 
     let is_gz = filename.ends_with(".gz");
     let reader: Box<dyn Read> = if is_gz {
@@ -528,9 +547,18 @@ fn parse_postgres_url(url_str: &str) -> Option<(String, Option<u16>, String, Str
         .unwrap_or("")
         .trim_start_matches('[')
         .trim_end_matches(']');
+    let host = if host_raw.is_empty() {
+        parsed
+            .query_pairs()
+            .find(|(k, v)| k.eq_ignore_ascii_case("host") && !v.is_empty())
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    } else {
+        pct_decode(host_raw)
+    };
     let db_raw = parsed.path().trim_start_matches('/');
     Some((
-        pct_decode(host_raw),
+        host,
         parsed.port(),
         pct_decode(parsed.username()),
         pct_decode(parsed.password().unwrap_or("")),
@@ -624,5 +652,42 @@ mod tests {
         assert_eq!(u, "tm");
         assert_eq!(pw, "p@ss:1");
         assert_eq!(db, "teslamate");
+
+        let (h2, p2, u2, pw2, db2) =
+            parse_postgres_url("postgres://tm@localhost/teslamate?host=/tmp").unwrap();
+        assert_eq!(h2, "localhost");
+        assert_eq!(p2, None);
+        assert_eq!(u2, "tm");
+        assert_eq!(pw2, "");
+        assert_eq!(db2, "teslamate");
+
+        let (h3, _, _, _, db3) =
+            parse_postgres_url("postgres:///teslamate?host=%2Ftmp").unwrap();
+        assert_eq!(h3, "/tmp");
+        assert_eq!(db3, "teslamate");
+    }
+
+    #[test]
+    fn verifies_custom_format_pgdmp_dump_header() {
+        let dir = std::env::temp_dir().join(format!("tm_dump_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dump_path = dir.join("custom.dump");
+        fs::write(&dump_path, b"PGDMP\x01\x0f\x00\x04\x08").unwrap();
+        let ver = verify_backup_blocking(&dir, "custom.dump").unwrap();
+        assert!(ver.ok);
+        let bad_path = dir.join("bad.dump");
+        fs::write(&bad_path, b"NOTPG\x00\x00\x00").unwrap();
+        let bad = verify_backup_blocking(&dir, "bad.dump").unwrap();
+        assert!(!bad.ok);
+        #[cfg(unix)]
+        {
+            let link = dir.join("sym.dump");
+            std::os::unix::fs::symlink(&dump_path, &link).unwrap();
+            assert!(verify_backup_blocking(&dir, "sym.dump").is_err());
+            assert!(delete_backup(&dir, "sym.dump").is_err());
+            assert!(list_backups(&dir).iter().all(|b| b.filename != "sym.dump"));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

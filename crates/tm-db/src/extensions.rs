@@ -376,6 +376,13 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
 }
 
 pub async fn get_feature_prefs(pool: &PgPool) -> Result<FeaturePrefs> {
+    let has_table: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.tm_feature_prefs') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if !has_table {
+        return Ok(FeaturePrefs::default());
+    }
     let row: Option<(serde_json::Value,)> =
         sqlx::query_as("SELECT prefs FROM public.tm_feature_prefs WHERE id = 1")
             .fetch_optional(pool)
@@ -391,7 +398,20 @@ pub async fn patch_feature_prefs(
     pool: &PgPool,
     patch: &FeaturePrefsPatch,
 ) -> Result<FeaturePrefs> {
-    let mut cur = get_feature_prefs(pool).await?;
+    let mut tx = pool.begin().await?;
+    let existing: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT prefs FROM public.tm_feature_prefs WHERE id = 1 FOR UPDATE",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let mut cur = match existing {
+        Some(v) => {
+            let mut p: FeaturePrefs = serde_json::from_value(v).unwrap_or_default();
+            p.sanitize();
+            p
+        }
+        None => FeaturePrefs::default(),
+    };
     if let Some(v) = patch.repark_collapse_enabled {
         cur.repark_collapse_enabled = v;
     }
@@ -465,8 +485,9 @@ pub async fn patch_feature_prefs(
          SET prefs = EXCLUDED.prefs, updated_at = NOW() AT TIME ZONE 'UTC'",
     )
     .bind(json)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     Ok(cur)
 }

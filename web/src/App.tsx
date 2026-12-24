@@ -362,12 +362,15 @@ export function App() {
     }
   }
 
+  const bootSeqRef = useRef(0);
   async function refreshBootstrap() {
+    const seq = ++bootSeqRef.current;
     try {
       const [data, list] = await Promise.all([
         api.bootstrap(),
         grafanaApi.list().catch(() => []),
       ]);
+      if (seq !== bootSeqRef.current) return;
       setBootErr(null);
       setBoot(data);
       setDashList(list);
@@ -380,6 +383,7 @@ export function App() {
         );
       }
     } catch (e: any) {
+      if (seq !== bootSeqRef.current) return;
       setBootErr(e?.message || String(e));
     }
   }

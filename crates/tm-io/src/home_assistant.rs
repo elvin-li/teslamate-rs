@@ -82,15 +82,29 @@ fn clean_namespace(cfg: &MqttConfig) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+fn sanitize_id_segment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_owned()
+}
+
 fn node_id(cfg: &MqttConfig, car_id: i16) -> String {
-    match clean_namespace(cfg) {
+    match clean_namespace(cfg).map(sanitize_id_segment).filter(|s| !s.is_empty()) {
         Some(ns) => format!("teslamate_{ns}_{car_id}"),
         None => format!("teslamate_{car_id}"),
     }
 }
 
 fn device_identifier(cfg: &MqttConfig, car_id: i16) -> String {
-    match clean_namespace(cfg) {
+    match clean_namespace(cfg).map(sanitize_id_segment).filter(|s| !s.is_empty()) {
         Some(ns) => format!("teslamate_{ns}_car_{car_id}"),
         None => format!("teslamate_car_{car_id}"),
     }
@@ -1220,5 +1234,20 @@ mod tests {
         assert_eq!(cmps["tpms_pressure_rr"]["unit_of_measurement"], "psi");
         assert!(cmps["tpms_pressure_rr"]["value_template"].as_str().unwrap().contains("14.5038"));
         assert_eq!(cmps["active_route_distance_to_arrival"]["unit_of_measurement"], "mi");
+    }
+
+    #[test]
+    fn update_available_is_binary_sensor_and_namespace_slashes_are_sanitized() {
+        let cfg = MqttConfig {
+            namespace: Some("home/garage".to_owned()),
+            discovery_prefix: "homeassistant".to_owned(),
+            ..Default::default()
+        };
+        let summary = sample_summary();
+        let (topic, payload) = build_device_discovery_message(&cfg, &summary);
+        assert_eq!(topic, "homeassistant/device/teslamate_home_garage_1/config");
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["dev"]["ids"], json!(["teslamate_home_garage_car_1"]));
+        assert_eq!(v["cmps"]["update_available"]["p"], "binary_sensor");
     }
 }

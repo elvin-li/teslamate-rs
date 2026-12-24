@@ -2982,89 +2982,89 @@ async fn accounts_update(
     Path(id): Path<i32>,
     Json(body): Json<UpdateAccountBody>,
 ) -> ApiRes<AccountSummary> {
-    let existing = get_account(&state.pool, id)
-        .await
-        .map_err(db_err)?
-        .ok_or((StatusCode::NOT_FOUND, format!("account {id} not found")))?;
-
-    let (enc_acc, enc_ref, computed_region) =
-        if body.access_token.is_some() || body.refresh_token.is_some() {
-            let vault = state.vault.as_ref().ok_or((
-                StatusCode::BAD_REQUEST,
-                "ENCRYPTION_KEY is not configured".to_owned(),
-            ))?;
-            if body
-                .refresh_token
-                .as_deref()
-                .is_some_and(|s| s.trim().is_empty())
-            {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "refresh_token cannot be empty".to_owned(),
-                ));
-            }
-            let req_acc = body
-                .access_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let req_ref = body
-                .refresh_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let cur_dec = if req_acc.is_none() || req_ref.is_none() {
-                state.decrypt_account_tokens(id).await
-            } else {
-                None
-            };
-            let new_acc = match req_acc {
-                Some(v) => v,
-                None => cur_dec
-                    .as_ref()
-                    .map(|c| c.access.clone())
-                    .filter(|s| !s.is_empty())
-                    .ok_or((
-                        StatusCode::BAD_REQUEST,
-                        "existing access_token unavailable; provide access_token explicitly"
-                            .to_owned(),
-                    ))?,
-            };
-            let new_ref = match req_ref {
-                Some(v) => v,
-                None => cur_dec
-                    .as_ref()
-                    .map(|c| c.refresh.clone())
-                    .filter(|s| !s.is_empty())
-                    .ok_or((
-                        StatusCode::BAD_REQUEST,
-                        "existing refresh_token unavailable; provide refresh_token explicitly"
-                            .to_owned(),
-                    ))?,
-            };
-            let reg = normalize_region_input(
-                body.region.as_deref().or(Some(existing.region.as_str())),
-                &new_acc,
-                &new_ref,
-            );
-            let ea = vault.encrypt(&new_acc).map_err(db_err)?;
-            let er = vault.encrypt(&new_ref).map_err(db_err)?;
-            (Some(ea), Some(er), Some(reg))
-        } else {
-            let reg = body.region.as_deref().map(|r| match r.trim() {
-                "cn" => "cn".to_owned(),
-                "global" => "global".to_owned(),
-                _ => existing.region.clone(),
-            });
-            (None, None, reg)
-        };
-
     let clean_label = body.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let acct_lock = state.lock_for_account(id).await;
     {
         let _guard = acct_lock.lock().await;
+        let existing = get_account(&state.pool, id)
+            .await
+            .map_err(db_err)?
+            .ok_or((StatusCode::NOT_FOUND, format!("account {id} not found")))?;
+
+        let (enc_acc, enc_ref, computed_region) =
+            if body.access_token.is_some() || body.refresh_token.is_some() {
+                let vault = state.vault.as_ref().ok_or((
+                    StatusCode::BAD_REQUEST,
+                    "ENCRYPTION_KEY is not configured".to_owned(),
+                ))?;
+                if body
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|s| s.trim().is_empty())
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "refresh_token cannot be empty".to_owned(),
+                    ));
+                }
+                let req_acc = body
+                    .access_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let req_ref = body
+                    .refresh_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let cur_dec = if req_acc.is_none() || req_ref.is_none() {
+                    state.decrypt_account_tokens(id).await
+                } else {
+                    None
+                };
+                let new_acc = match req_acc {
+                    Some(v) => v,
+                    None => cur_dec
+                        .as_ref()
+                        .map(|c| c.access.clone())
+                        .filter(|s| !s.is_empty())
+                        .ok_or((
+                            StatusCode::BAD_REQUEST,
+                            "existing access_token unavailable; provide access_token explicitly"
+                                .to_owned(),
+                        ))?,
+                };
+                let new_ref = match req_ref {
+                    Some(v) => v,
+                    None => cur_dec
+                        .as_ref()
+                        .map(|c| c.refresh.clone())
+                        .filter(|s| !s.is_empty())
+                        .ok_or((
+                            StatusCode::BAD_REQUEST,
+                            "existing refresh_token unavailable; provide refresh_token explicitly"
+                                .to_owned(),
+                        ))?,
+                };
+                let reg = normalize_region_input(
+                    body.region.as_deref().or(Some(existing.region.as_str())),
+                    &new_acc,
+                    &new_ref,
+                );
+                let ea = vault.encrypt(&new_acc).map_err(db_err)?;
+                let er = vault.encrypt(&new_ref).map_err(db_err)?;
+                (Some(ea), Some(er), Some(reg))
+            } else {
+                let reg = body.region.as_deref().map(|r| match r.trim() {
+                    "cn" => "cn".to_owned(),
+                    "global" => "global".to_owned(),
+                    _ => existing.region.clone(),
+                });
+                (None, None, reg)
+            };
+
         update_account(
             &state.pool,
             id,
@@ -3782,8 +3782,13 @@ mod tests {
     }
 
     fn make_test_router_with_auth(auth_password: Option<&str>) -> Router {
+        make_test_router_with_opts(auth_password, false)
+    }
+
+    fn make_test_state(auth_password: Option<&str>, trust_proxy: bool) -> Arc<AppState> {
         let mut cfg = AppConfig::parse_from(["teslamate-rs"]);
         cfg.auth_password = auth_password.map(str::to_owned);
+        cfg.trust_proxy_headers = trust_proxy;
         let pool = PgPoolOptions::new()
             .acquire_timeout(Duration::from_millis(200))
             .connect_lazy("postgres://127.0.0.1:1/teslamate")
@@ -3797,7 +3802,7 @@ mod tests {
         let (mqtt_units_tx, _) = watch::channel(("km".to_owned(), "C".to_owned(), "bar".to_owned()));
 
         let analytics_pool = pool.clone();
-        let state = Arc::new(AppState {
+        Arc::new(AppState {
             config: cfg,
             pool,
             analytics_pool,
@@ -3834,9 +3839,11 @@ mod tests {
             )),
             verified_tokens: crate::device_auth::VerifiedTokenCache::default(),
             weather_inflight: std::sync::Mutex::new(HashSet::new()),
-        });
+        })
+    }
 
-        build_router(state)
+    fn make_test_router_with_opts(auth_password: Option<&str>, trust_proxy: bool) -> Router {
+        build_router(make_test_state(auth_password, trust_proxy))
     }
 
     #[test]
@@ -4212,5 +4219,55 @@ mod tests {
             .unwrap();
         let ok_res = app.oneshot(ok_req).await.unwrap();
         assert_eq!(ok_res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn csrf_guard_blocks_cross_scheme_when_trust_proxy_headers_enabled() {
+        let app = make_test_router_with_opts(None, true);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "teslamate.example.com")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "teslamate.example.com")
+            .header(header::ORIGIN, "http://teslamate.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn mcp_handler_fails_closed_and_respects_device_tokens_enabled() {
+        let state = make_test_state(None, false);
+        {
+            let mut prefs = state.feature_prefs.write().await;
+            prefs.mcp_enabled = true;
+            prefs.mcp_require_token = true;
+            prefs.device_tokens_enabled = false;
+        }
+        let app = build_router(state.clone());
+
+        // device_tokens_enabled=false must reject Bearer tokens with 403
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, "Bearer tmrs_fake_token_123456")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // mcp_require_token=false with no AUTH_PASSWORD must fail closed (401)
+        state.feature_prefs.write().await.mcp_require_token = false;
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .unwrap();
+        let res2 = app.oneshot(req2).await.unwrap();
+        assert_eq!(res2.status(), StatusCode::UNAUTHORIZED);
     }
 }

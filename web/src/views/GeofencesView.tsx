@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, Geofence, TariffRule, TariffRuleInput } from '../lib/api';
 import { getLiveSummariesSnapshot } from '../lib/liveStore';
 import { OsmMap } from '../components/GrafanaWidgets';
@@ -277,12 +277,18 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
     ]);
   }
 
+  const handledRouteNonceRef = useRef<number | null>(null);
   useEffect(() => {
     if (!initialRoute) return;
+    if (handledRouteNonceRef.current === initialRoute.nonce) return;
     if (initialRoute.editId != null) {
       const target = normalizedGeofences.find((g) => g.id === initialRoute.editId);
-      if (target) startEdit(target);
+      if (target) {
+        handledRouteNonceRef.current = initialRoute.nonce;
+        startEdit(target);
+      }
     } else if (initialRoute.lat != null && initialRoute.lon != null) {
+      handledRouteNonceRef.current = initialRoute.nonce;
       setEditId(null);
       setName('');
       setLatDraft(initialRoute.lat.toFixed(6));

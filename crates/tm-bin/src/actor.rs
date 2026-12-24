@@ -621,6 +621,7 @@ async fn run_vehicle_actor(
     let mut parked_baseline_soc: Option<(i16, NaiveDateTime)> = None;
     let (stream_tx, mut stream_rx) = mpsc::channel::<(u64, StreamEvent)>(64);
     let mut stream_gen: u64 = 0;
+    let mut stream_account_id: Option<i32> = None;
     let mut stream_task: Option<(watch::Sender<bool>, JoinHandle<()>)> = None;
     let mut shutdown_rx = app.shutdown_tx.subscribe();
 
@@ -926,6 +927,7 @@ async fn run_vehicle_actor(
                         if was_streaming && !settings.use_streaming_api {
                             stream_gen = stream_gen.wrapping_add(1);
                             stop_stream_handle(stream_task.take());
+                            stream_account_id = None;
                             pending_events.push(InputEvent::StreamStopped);
                         } else if !was_streaming
                             && settings.use_streaming_api
@@ -957,6 +959,7 @@ async fn run_vehicle_actor(
                             if machine_state.stream_heard_at_ms.is_none() {
                                 machine_state.stream_heard_at_ms = Some(now_ms());
                             }
+                            stream_account_id = Some(binding.account_id);
                             stream_task = Some((stop_tx, jh));
                         }
                     }
@@ -965,6 +968,40 @@ async fn run_vehicle_actor(
                         if !machine_state.healthy {
                             machine_state.healthy = true;
                             summary.healthy = true;
+                        }
+                        if stream_task.is_some() {
+                            let new_binding = app.car_bindings.read().await.get(&car.id).cloned();
+                            match new_binding {
+                                Some(b) if stream_account_id != Some(b.account_id) => {
+                                    stream_gen = stream_gen.wrapping_add(1);
+                                    stop_stream_handle(stream_task.take());
+                                    let tag = if app.config.tesla_wss_use_vin {
+                                        car.vin.clone()
+                                    } else {
+                                        car.vid.to_string()
+                                    };
+                                    machine_state.stream_connected = false;
+                                    let (stop_tx, stop_rx) = watch::channel(false);
+                                    let jh = tokio::spawn(run_stream_supervisor(
+                                        Arc::clone(&app),
+                                        car.id,
+                                        b.account_id,
+                                        tag,
+                                        stream_gen,
+                                        stream_tx.clone(),
+                                        stop_rx,
+                                    ));
+                                    stream_account_id = Some(b.account_id);
+                                    stream_task = Some((stop_tx, jh));
+                                }
+                                None => {
+                                    stream_gen = stream_gen.wrapping_add(1);
+                                    stop_stream_handle(stream_task.take());
+                                    stream_account_id = None;
+                                    pending_events.push(InputEvent::StreamStopped);
+                                }
+                                _ => {}
+                            }
                         }
                         next_fetch_at = tokio::time::Instant::now();
                     }
@@ -1279,6 +1316,7 @@ async fn run_vehicle_actor(
                                     stream_tx.clone(),
                                     stop_rx,
                                 ));
+                                stream_account_id = Some(binding.account_id);
                                 stream_task = Some((stop_tx, jh));
                             } else {
                                 machine_state.stream_active = false;
@@ -1290,6 +1328,7 @@ async fn run_vehicle_actor(
                     }
                     Effect::DisconnectStream => {
                         stream_gen = stream_gen.wrapping_add(1);
+                        stream_account_id = None;
                         stop_stream_handle(stream_task.take());
                         machine_state.stream_connected = false;
                     }

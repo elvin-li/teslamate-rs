@@ -261,10 +261,16 @@ impl AppState {
                     }
                 } else {
                     match get_account(&self.pool, account_id).await {
-                        Ok(Some(_)) => match self.decrypt_account_tokens(account_id).await {
-                            Some(p) => p,
-                            None => return Err(ApiError::Unauthorized),
-                        },
+                        Ok(Some(acc)) => {
+                            if !acc.enabled {
+                                self.token_cache.write().await.remove(&account_id);
+                                return Err(ApiError::Unauthorized);
+                            }
+                            match self.decrypt_account_tokens(account_id).await {
+                                Some(p) => p,
+                                None => return Err(ApiError::Unauthorized),
+                            }
+                        }
                         Ok(None) => {
                             // Never silently fall back to legacy `private.tokens` for a deleted account ID!
                             warn!(account_id, "account no longer exists in tm_accounts; refusing legacy token fallback");
@@ -302,7 +308,13 @@ impl AppState {
         // Resolve target table cleanly BEFORE rotating single-use refresh_token if we came from cache
         if !is_legacy_account && account_id > 0 {
             match get_account(&self.pool, account_id).await {
-                Ok(Some(_)) => is_legacy_account = false,
+                Ok(Some(acc)) => {
+                    if !acc.enabled {
+                        self.token_cache.write().await.remove(&account_id);
+                        return Err(ApiError::Unauthorized);
+                    }
+                    is_legacy_account = false;
+                }
                 Ok(None) => {
                     self.token_cache.write().await.remove(&account_id);
                     self.remove_emergency_journal(account_id);

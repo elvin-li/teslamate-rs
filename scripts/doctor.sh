@@ -578,6 +578,18 @@ if [ "$IN_DOCKER" -eq 1 ]; then
   check_dir_writable "Backups" "${TARGET_DIR}/backups"
   check_dir_writable "Import" "${TARGET_DIR}/import"
   check_dir_writable "SRTM cache" "${TARGET_DIR}/srtm"
+  for _d in "${TARGET_DIR}/backups" "${TARGET_DIR}/import" "${TARGET_DIR}/srtm"; do
+    if [ -d "$_d" ]; then
+      _uid=$(stat -c '%u' "$_d" 2>/dev/null || stat -f '%u' "$_d" 2>/dev/null || echo "")
+      if [ -n "$_uid" ] && [ "$_uid" != "10001" ]; then
+        _perm=$(stat -c '%a' "$_d" 2>/dev/null || stat -f '%Lp' "$_d" 2>/dev/null || echo "")
+        case "$_perm" in
+          *7|*6) ;;
+          *) warn "Container runs as UID 10001, but ${_d} is owned by UID ${_uid} (mode ${_perm}); run: chown -R 10001:10001 ${_d}" ;;
+        esac
+      fi
+    fi
+  done
   if [ -d "${TARGET_DIR}/srtm" ]; then
     hgt_cnt=$(find "${TARGET_DIR}/srtm" -maxdepth 1 -type f -name '*.hgt' 2>/dev/null | wc -l | tr -d ' ')
     info "Cached SRTM .hgt tiles in ${TARGET_DIR}/srtm: ${hgt_cnt}"

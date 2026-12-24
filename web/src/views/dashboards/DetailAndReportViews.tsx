@@ -212,7 +212,7 @@ export function DriveDetailPanel({
         {
           type: 'value',
           gridIndex: 2,
-          name: 'm',
+          name: uLen === 'mi' ? 'ft' : 'm',
           scale: true,
           nameTextStyle: { color: c.muted, fontSize: 10 },
           axisLabel: { color: c.muted, fontSize: 10 },
@@ -248,13 +248,23 @@ export function DriveDetailPanel({
           data: detail.ts.map((ts, i) => [ts, detail.soc[i] ?? null]),
         },
         {
-          name: lang === 'zh' ? '海拔 (m)' : 'Elevation (m)',
+          name:
+            lang === 'zh'
+              ? `海拔 (${uLen === 'mi' ? 'ft' : 'm'})`
+              : `Elevation (${uLen === 'mi' ? 'ft' : 'm'})`,
           type: 'line',
           xAxisIndex: 2,
           yAxisIndex: 3,
           showSymbol: false,
           lineStyle: { color: c.palette[3], width: 1.4 },
-          data: detail.ts.map((ts, i) => [ts, detail.elev[i] ?? null]),
+          data: detail.ts.map((ts, i) => [
+            ts,
+            detail.elev[i] != null
+              ? uLen === 'mi'
+                ? Math.round(detail.elev[i]! * 3.28084)
+                : detail.elev[i]
+              : null,
+          ]),
         },
       ],
     };
@@ -427,7 +437,13 @@ export function DriveDetailPanel({
           {new Date(detail.ts[hoverIdx]).toLocaleTimeString()} · {lang === 'zh' ? '车速' : 'Speed'}:{' '}
           {toLen(detail.speed[hoverIdx], uLen) ?? '—'} {uLen}/h · {lang === 'zh' ? '功率' : 'Power'}:{' '}
           {detail.power[hoverIdx] ?? '—'} kW · {lang === 'zh' ? '电量' : 'SoC'}: {detail.soc[hoverIdx] ?? '—'}% ·{' '}
-          {lang === 'zh' ? '海拔' : 'Elev'}: {detail.elev[hoverIdx] ?? '—'} m · {lang === 'zh' ? '车外' : 'Outside'}:{' '}
+          {lang === 'zh' ? '海拔' : 'Elev'}:{' '}
+          {detail.elev[hoverIdx] != null
+            ? uLen === 'mi'
+              ? `${Math.round(detail.elev[hoverIdx]! * 3.28084)} ft`
+              : `${detail.elev[hoverIdx]} m`
+            : '—'}{' '}
+          · {lang === 'zh' ? '车外' : 'Outside'}:{' '}
           {fmtTemp(detail.outside_temp[hoverIdx], uTemp)}
         </div>
       )}
@@ -525,7 +541,10 @@ export function DriveDetailPanel({
         </div>
         <div class="has-text-grey">
           {lang === 'zh' ? '峰值功率 / 动能回收' : 'Peak / Regen'}: {detail.power_max ?? '—'}/{detail.power_min ?? '—'} kW ·{' '}
-          {lang === 'zh' ? '累计爬升 / 下降' : 'Elevation'}: ↑{detail.ascent ?? 0}m ↓{detail.descent ?? 0}m
+          {lang === 'zh' ? '累计爬升 / 下降' : 'Elevation'}:{' '}
+          {uLen === 'mi'
+            ? `↑${Math.round((detail.ascent ?? 0) * 3.28084)}ft ↓${Math.round((detail.descent ?? 0) * 3.28084)}ft`
+            : `↑${detail.ascent ?? 0}m ↓${detail.descent ?? 0}m`}
         </div>
       </div>
 
@@ -896,55 +915,50 @@ export function ChargeDetailPanel({
             <h3 class="title is-6 mb-2">
               {t(lang, 'detail.edit_cost')} ({curve.cost != null ? curve.cost.toFixed(2) : '—'})
             </h3>
-            <div class="field has-addons mb-2">
-              <div class="control">
-                <div class="select is-small">
-                  <select
-                    value={costMode}
-                    onChange={(e) => {
-                      setMsg(null);
-                      setMsgIsErr(false);
-                      setCostMode((e.target as HTMLSelectElement).value as 'total' | 'per_kwh');
-                    }}
-                  >
-                    <option value="total">{t(lang, 'detail.cost_total')}</option>
-                    <option value="per_kwh">{lang === 'zh' ? '度电单价' : 'Per kWh Rate'}</option>
-                  </select>
-                </div>
-              </div>
-              <div class="control is-expanded">
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  class="input is-small is-tabular"
-                  placeholder={costMode === 'total' ? '0.00' : '0.0000'}
-                  value={activeDraft}
-                  onInput={(e) => {
-                    const v = (e.target as HTMLInputElement).value.replace(/[。，]/g, '.');
-                    if (costMode === 'total') {
-                      setTotalDraft(v);
-                    } else {
-                      setRateDraft(v);
-                    }
+            <div class="is-flex is-flex-wrap-wrap is-align-items-center mb-2" style={{ gap: '0.45rem' }}>
+              <div class="select is-small">
+                <select
+                  aria-label={lang === 'zh' ? '计费模式' : 'Cost mode'}
+                  value={costMode}
+                  onChange={(e) => {
+                    setMsg(null);
+                    setMsgIsErr(false);
+                    setCostMode((e.target as HTMLSelectElement).value as 'total' | 'per_kwh');
                   }}
-                />
+                >
+                  <option value="total">{t(lang, 'detail.cost_total')}</option>
+                  <option value="per_kwh">{lang === 'zh' ? '度电单价' : 'Per kWh Rate'}</option>
+                </select>
               </div>
-              <div class="control">
-                <button type="submit" disabled={saving || !isDraftValid} class="button is-small is-link">
-                  {t(lang, 'detail.save_cost')}
-                </button>
-              </div>
+              <input
+                type="text"
+                inputMode="decimal"
+                class="input is-small is-tabular"
+                style={{ flex: '1 1 110px', minWidth: '0' }}
+                placeholder={costMode === 'total' ? '0.00' : '0.0000'}
+                aria-label={costMode === 'total' ? t(lang, 'detail.cost_total') : lang === 'zh' ? '度电单价' : 'Per kWh Rate'}
+                value={activeDraft}
+                onInput={(e) => {
+                  const v = (e.target as HTMLInputElement).value.replace(/[。，]/g, '.');
+                  if (costMode === 'total') {
+                    setTotalDraft(v);
+                  } else {
+                    setRateDraft(v);
+                  }
+                }}
+              />
+              <button type="submit" disabled={saving || !isDraftValid} class="button is-small is-link mb-0">
+                {t(lang, 'detail.save_cost')}
+              </button>
               {curve.cost != null && (
-                <div class="control">
-                  <button
-                    type="button"
-                    disabled={saving}
-                    class="button is-small is-light"
-                    onClick={clearManualCost}
-                  >
-                    {t(lang, 'detail.clear_cost')}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  disabled={saving}
+                  class="button is-small is-light mb-0"
+                  onClick={clearManualCost}
+                >
+                  {t(lang, 'detail.clear_cost')}
+                </button>
               )}
             </div>
             <p class="is-size-7 has-text-grey mt-1">

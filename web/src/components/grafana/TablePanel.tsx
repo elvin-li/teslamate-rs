@@ -108,7 +108,7 @@ export function TablePanel({
       onOpenGeofenceLink?.(href);
       return;
     }
-    const dashMatch = /\/d\/([a-zA-Z0-9_-]+)/.exec(href);
+    const dashMatch = /(?:^|\/)d\/([a-zA-Z0-9_-]+)/.exec(href);
     if (dashMatch && onOpenDashboard) {
       const [, qs] = href.split('?');
       const params = new URLSearchParams(qs || '');

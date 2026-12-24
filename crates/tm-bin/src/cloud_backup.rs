@@ -952,6 +952,30 @@ fn s3_url_parts(cfg: &CloudBackupConfig, key: &str, query: &str) -> Result<(Stri
     Ok((host, path, full_url))
 }
 
+const MAX_CLOUD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CLOUD_LIST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CLOUD_LIST_PAGES: usize = 256;
+
+async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    ctx: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(format!("{ctx} response exceeds {max_bytes}-byte safety cap"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{ctx} read failed: {e}"))? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{ctx} response exceeds {max_bytes}-byte safety cap"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 fn trunc_err_body(s: &str) -> &str {
     const MAX: usize = 512;
     if s.len() <= MAX {
@@ -1384,7 +1408,8 @@ impl RemoteStorage {
             CloudProvider::Gcs => {
                 let tok = self.gcs_token.as_deref().ok_or("no gcs token")?;
                 let mut page_token: Option<String> = None;
-                loop {
+                let mut seen_tokens: HashSet<String> = HashSet::new();
+                for page in 0..MAX_CLOUD_LIST_PAGES {
                     let mut url = format!(
                         "https://storage.googleapis.com/storage/v1/b/{}/o?prefix={}&fields=nextPageToken,items(name)",
                         percent_encode_component(&self.cfg.gcs_bucket),
@@ -1403,10 +1428,16 @@ impl RemoteStorage {
                         .map_err(|e| format!("GCS list failed: {e}"))?;
                     if !resp.status().is_success() {
                         let st = resp.status();
-                        let t = resp.text().await.unwrap_or_default();
+                        let t = String::from_utf8_lossy(
+                            &read_response_bytes_capped(resp, 64 * 1024, "GCS list error")
+                                .await
+                                .unwrap_or_default(),
+                        )
+                        .into_owned();
                         return Err(format!("GCS list error {st}: {}", trunc_err_body(&t)));
                     }
-                    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                    let raw = read_response_bytes_capped(resp, MAX_CLOUD_LIST_BYTES, "GCS list").await?;
+                    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
                     if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
                         for it in items {
                             if let Some(name) = it.get("name").and_then(|s| s.as_str())
@@ -1418,7 +1449,12 @@ impl RemoteStorage {
                         }
                     }
                     match v.get("nextPageToken").and_then(|s| s.as_str()) {
-                        Some(nt) if !nt.is_empty() => page_token = Some(nt.to_owned()),
+                        Some(nt) if !nt.is_empty() => {
+                            if !seen_tokens.insert(nt.to_owned()) || page + 1 == MAX_CLOUD_LIST_PAGES {
+                                return Err("GCS list pagination cycle or limit exceeded".to_owned());
+                            }
+                            page_token = Some(nt.to_owned());
+                        }
                         _ => break,
                     }
                 }
@@ -1436,7 +1472,8 @@ impl RemoteStorage {
             }
             CloudProvider::S3 => {
                 let mut cont: Option<String> = None;
-                loop {
+                let mut seen_tokens: HashSet<String> = HashSet::new();
+                for page in 0..MAX_CLOUD_LIST_PAGES {
                     let query = if let Some(ct) = cont.as_deref() {
                         format!(
                             "continuation-token={}&list-type=2&prefix={}",
@@ -1464,7 +1501,8 @@ impl RemoteStorage {
                     }
                     let resp = req.send().await.map_err(|e| format!("S3 list failed: {e}"))?;
                     let st = resp.status();
-                    let xml = resp.text().await.unwrap_or_default();
+                    let raw = read_response_bytes_capped(resp, MAX_CLOUD_LIST_BYTES, "S3 list").await?;
+                    let xml = String::from_utf8_lossy(&raw);
                     if !st.is_success() {
                         return Err(format!("S3 list error {st}: {}", trunc_err_body(&xml)));
                     }
@@ -1480,8 +1518,13 @@ impl RemoteStorage {
                         .is_some_and(|s| s == "true");
                     if truncated {
                         cont = extract_xml_tags(&xml, "NextContinuationToken").into_iter().next();
-                        if cont.is_none() {
-                            break;
+                        match cont.as_deref() {
+                            Some(ct) if !ct.is_empty() => {
+                                if !seen_tokens.insert(ct.to_owned()) || page + 1 == MAX_CLOUD_LIST_PAGES {
+                                    return Err("S3 list pagination cycle or limit exceeded".to_owned());
+                                }
+                            }
+                            _ => break,
                         }
                     } else {
                         break;
@@ -1507,7 +1550,8 @@ impl RemoteStorage {
                     .await
                     .map_err(|e| format!("WebDAV PROPFIND failed: {e}"))?;
                 let st = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let raw = read_response_bytes_capped(resp, MAX_CLOUD_LIST_BYTES, "WebDAV PROPFIND").await?;
+                let body = String::from_utf8_lossy(&raw);
                 if st.is_success() || st.as_u16() == 207 {
                     for href in extract_xml_tags(&body, "href") {
                         if let Some(stem) = href.rsplit('/').next().and_then(|f| f.strip_suffix(".bin"))
@@ -1641,10 +1685,7 @@ impl RemoteStorage {
                 if !resp.status().is_success() {
                     return Err(format!("GCS GET error {}", resp.status()));
                 }
-                resp.bytes()
-                    .await
-                    .map(|b| b.to_vec())
-                    .map_err(|e| e.to_string())
+                read_response_bytes_capped(resp, MAX_CLOUD_CHUNK_BYTES, "GCS GET").await
             }
             CloudProvider::Gdrive => {
                 let tok = self.gdrive_token.as_deref().ok_or("no gdrive token")?;
@@ -1660,10 +1701,7 @@ impl RemoteStorage {
                 if !resp.status().is_success() {
                     return Err(format!("Drive GET error {}", resp.status()));
                 }
-                resp.bytes()
-                    .await
-                    .map(|b| b.to_vec())
-                    .map_err(|e| e.to_string())
+                read_response_bytes_capped(resp, MAX_CLOUD_CHUNK_BYTES, "Drive GET").await
             }
             CloudProvider::S3 => {
                 let (host, path, full_url) = s3_url_parts(&self.cfg, rel_path, "")?;
@@ -1686,10 +1724,7 @@ impl RemoteStorage {
                 if !resp.status().is_success() {
                     return Err(format!("S3 GET error {}", resp.status()));
                 }
-                resp.bytes()
-                    .await
-                    .map(|b| b.to_vec())
-                    .map_err(|e| e.to_string())
+                read_response_bytes_capped(resp, MAX_CLOUD_CHUNK_BYTES, "S3 GET").await
             }
             CloudProvider::Webdav => {
                 let full_url = format!("{}/{}", self.cfg.webdav_url, rel_path);
@@ -1703,10 +1738,7 @@ impl RemoteStorage {
                 if !resp.status().is_success() {
                     return Err(format!("WebDAV GET error {}", resp.status()));
                 }
-                resp.bytes()
-                    .await
-                    .map(|b| b.to_vec())
-                    .map_err(|e| e.to_string())
+                read_response_bytes_capped(resp, MAX_CLOUD_CHUNK_BYTES, "WebDAV GET").await
             }
         }
     }
@@ -1792,7 +1824,8 @@ impl RemoteStorage {
             CloudProvider::Gcs => {
                 let tok = self.gcs_token.as_deref().ok_or("no gcs token")?;
                 let mut page_token: Option<String> = None;
-                loop {
+                let mut seen_tokens: HashSet<String> = HashSet::new();
+                for page in 0..MAX_CLOUD_LIST_PAGES {
                     let mut url = format!(
                         "https://storage.googleapis.com/storage/v1/b/{}/o?prefix={}&fields=nextPageToken,items(name)",
                         percent_encode_component(&self.cfg.gcs_bucket),
@@ -1811,10 +1844,16 @@ impl RemoteStorage {
                         .map_err(|e| format!("GCS list snapshots failed: {e}"))?;
                     if !resp.status().is_success() {
                         let st = resp.status();
-                        let t = resp.text().await.unwrap_or_default();
+                        let t = String::from_utf8_lossy(
+                            &read_response_bytes_capped(resp, 64 * 1024, "GCS snapshots error")
+                                .await
+                                .unwrap_or_default(),
+                        )
+                        .into_owned();
                         return Err(format!("GCS snapshots list error {st}: {}", trunc_err_body(&t)));
                     }
-                    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                    let raw = read_response_bytes_capped(resp, MAX_CLOUD_LIST_BYTES, "GCS snapshots").await?;
+                    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
                     if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
                         for it in items {
                             if let Some(name) = it.get("name").and_then(|s| s.as_str())
@@ -1825,7 +1864,12 @@ impl RemoteStorage {
                         }
                     }
                     match v.get("nextPageToken").and_then(|s| s.as_str()) {
-                        Some(nt) if !nt.is_empty() => page_token = Some(nt.to_owned()),
+                        Some(nt) if !nt.is_empty() => {
+                            if !seen_tokens.insert(nt.to_owned()) || page + 1 == MAX_CLOUD_LIST_PAGES {
+                                return Err("GCS snapshots pagination cycle or limit exceeded".to_owned());
+                            }
+                            page_token = Some(nt.to_owned());
+                        }
                         _ => break,
                     }
                 }
@@ -1841,7 +1885,8 @@ impl RemoteStorage {
             }
             CloudProvider::S3 => {
                 let mut cont: Option<String> = None;
-                loop {
+                let mut seen_tokens: HashSet<String> = HashSet::new();
+                for page in 0..MAX_CLOUD_LIST_PAGES {
                     let query = if let Some(ct) = cont.as_deref() {
                         format!(
                             "continuation-token={}&list-type=2&prefix={}",
@@ -1869,7 +1914,8 @@ impl RemoteStorage {
                     }
                     let resp = req.send().await.map_err(|e| format!("S3 list failed: {e}"))?;
                     let st = resp.status();
-                    let xml = resp.text().await.unwrap_or_default();
+                    let raw = read_response_bytes_capped(resp, MAX_CLOUD_LIST_BYTES, "S3 snapshots").await?;
+                    let xml = String::from_utf8_lossy(&raw);
                     if !st.is_success() {
                         return Err(format!("S3 snapshots list error {st}: {}", trunc_err_body(&xml)));
                     }
@@ -1883,8 +1929,13 @@ impl RemoteStorage {
                         .is_some_and(|s| s == "true");
                     if truncated {
                         cont = extract_xml_tags(&xml, "NextContinuationToken").into_iter().next();
-                        if cont.is_none() {
-                            break;
+                        match cont.as_deref() {
+                            Some(ct) if !ct.is_empty() => {
+                                if !seen_tokens.insert(ct.to_owned()) || page + 1 == MAX_CLOUD_LIST_PAGES {
+                                    return Err("S3 snapshots pagination cycle or limit exceeded".to_owned());
+                                }
+                            }
+                            _ => break,
                         }
                     } else {
                         break;
@@ -1910,7 +1961,8 @@ impl RemoteStorage {
                     .await
                     .map_err(|e| format!("WebDAV PROPFIND failed: {e}"))?;
                 let st = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let raw = read_response_bytes_capped(resp, MAX_CLOUD_LIST_BYTES, "WebDAV PROPFIND").await?;
+                let body = String::from_utf8_lossy(&raw);
                 if st.is_success() || st.as_u16() == 207 {
                     let mut seen = HashSet::new();
                     for href in extract_xml_tags(&body, "href") {

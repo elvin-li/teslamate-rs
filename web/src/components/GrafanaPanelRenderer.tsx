@@ -359,23 +359,25 @@ export function GrafanaPanelRenderer({
           value: Number(table.rows[0][ci] ?? 0),
           ...(colConfigs[ci]?.color ? { itemStyle: { color: colConfigs[ci].color! } } : {}),
         }))
-        .filter((x) => !Number.isNaN(x.value));
+        .filter((x) => Number.isFinite(x.value));
     } else {
-      pieData = table.rows.map((r, i) => {
-        const rawSlice = strIdx >= 0 ? String(r[strIdx] ?? `#${i + 1}`) : `#${i + 1}`;
-        const sliceFc = resolveFieldConfig(
-          panel,
-          { name: rawSlice, kind: 'number' },
-          vars,
-          dynamicConfig,
-          varTexts
-        );
-        return {
-          name: trimTrailingComma(translateGrafanaLabel(lang, rawSlice)),
-          value: Number(r[numIdx >= 0 ? numIdx : 0] ?? 0),
-          ...(sliceFc.color ? { itemStyle: { color: sliceFc.color } } : {}),
-        };
-      });
+      pieData = table.rows
+        .map((r, i) => {
+          const rawSlice = strIdx >= 0 ? String(r[strIdx] ?? `#${i + 1}`) : `#${i + 1}`;
+          const sliceFc = resolveFieldConfig(
+            panel,
+            { name: rawSlice, kind: 'number' },
+            vars,
+            dynamicConfig,
+            varTexts
+          );
+          return {
+            name: trimTrailingComma(translateGrafanaLabel(lang, rawSlice)),
+            value: Number(r[numIdx >= 0 ? numIdx : 0] ?? 0),
+            ...(sliceFc.color ? { itemStyle: { color: sliceFc.color } } : {}),
+          };
+        })
+        .filter((x) => Number.isFinite(x.value));
     }
     const pieFc = numIdx >= 0 ? colConfigs[numIdx] : colConfigs[0];
     const pieTotal = pieData.reduce((s, d) => s + (d.value > 0 ? d.value : 0), 0);
@@ -615,11 +617,16 @@ export function GrafanaPanelRenderer({
         ? new Date(v).toLocaleDateString()
         : String(v ?? '');
     });
+    const toOptNum = (v: unknown) => {
+      if (v == null || v === '') return NaN;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : NaN;
+    };
     const seriesData = table.rows.map((r) => [
-      Number(r[openIdx] ?? 0),
-      Number(r[closeIdx] ?? 0),
-      Number(r[lowIdx] ?? 0),
-      Number(r[highIdx] ?? 0),
+      toOptNum(r[openIdx]),
+      toOptNum(r[closeIdx]),
+      toOptNum(r[lowIdx]),
+      toOptNum(r[highIdx]),
     ]);
     return (
       <div class={panelCls} style={gridStyle}>

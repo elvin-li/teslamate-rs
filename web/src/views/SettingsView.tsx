@@ -242,15 +242,16 @@ export function SettingsView({
 
   async function saveCar(patch: Partial<CarSettings>) {
     if (!currentCar || !cs) return;
+    const targetCarId = currentCar.car.id;
     const prev = cs;
     setCs({ ...cs, ...patch });
     setMsg(null);
     try {
-      await api.updateCarSettings(currentCar.car.id, patch);
+      await api.updateCarSettings(targetCarId, patch);
       await onUpdated();
       setMsg('Vehicle settings updated.');
     } catch (e: any) {
-      setCs(prev);
+      setCs((cur) => (cur && cur.id === prev.id ? prev : cur));
       setMsg(e?.message || String(e));
     }
   }

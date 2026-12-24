@@ -485,8 +485,8 @@ pub fn spawn_mqtt_client_with_units(
     opts.set_keep_alive(Duration::from_secs(30));
     opts.set_max_packet_size(1024 * 1024, 1024 * 1024);
 
-    if let (Some(u), Some(p)) = (&cfg.username, &cfg.password) {
-        opts.set_credentials(u, p);
+    if let Some(u) = cfg.username.as_deref().filter(|s| !s.is_empty()) {
+        opts.set_credentials(u, cfg.password.as_deref().unwrap_or(""));
     }
     if cfg.tls {
         if cfg.tls_accept_invalid_certs {
@@ -904,5 +904,24 @@ mod tests {
     fn mqtt_tls_default_config_builds_with_ring_provider() {
         let _ = build_verified_tls_transport();
         let _ = build_insecure_tls_transport();
+    }
+
+    #[test]
+    fn software_update_clears_stale_latest_version_when_no_update_available() {
+        let mut dirty = DirtyTracker::default();
+        let summary = VehicleSummary {
+            car_id: 1,
+            version: Some("2026.26.300.12".to_owned()),
+            update_available: Some(false),
+            update_version: Some("2026.30.1".to_owned()),
+            ..Default::default()
+        };
+        let msgs = summary_to_messages(&summary, None, None, &mut dirty);
+        let upd = msgs
+            .iter()
+            .find(|m| m.topic == "teslamate/cars/1/software_update")
+            .expect("software_update topic should be published");
+        assert!(upd.payload.contains("\"installed_version\":\"2026.26.300.12\""));
+        assert!(upd.payload.contains("\"latest_version\":\"2026.26.300.12\""));
     }
 }

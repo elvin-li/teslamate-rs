@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use tm_core::{
-    CarSettings, ChargeSnapshot, DriveSnapshot, Effect, InputEvent, PreOnlineCheck, StreamSnapshot,
-    VehicleDataSnapshot, VehiclePhase, VehicleState, transition,
+    CarSettings, ChargeSnapshot, DriveSnapshot, Effect, InputEvent, PreOnlineCheck, StreamBlindReason,
+    StreamSnapshot, VehicleDataSnapshot, VehiclePhase, VehicleState, transition,
 };
 
 #[derive(Deserialize)]
@@ -1188,4 +1188,80 @@ fn parked_poll_with_missing_timestamp_closes_drive_instead_of_looping() {
     let (s1, eff1) = transition(state, InputEvent::VehicleData(Box::new(parked)), 12_000, &settings);
     assert_eq!(s1.phase, VehiclePhase::Online);
     assert!(eff1.contains(&Effect::CloseDrive { drive_id: 77 }));
+}
+
+#[test]
+fn probing_falls_back_to_fetch_vehicle_data_on_stream_blind() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let mut state = VehicleState::new(1_000);
+    state.phase = VehiclePhase::Start;
+    let (s1, eff1) = transition(
+        state,
+        InputEvent::VehicleSummary {
+            api_state: "online".to_owned(),
+            display_name: None,
+        },
+        2_000,
+        &settings,
+    );
+    assert_eq!(s1.phase, VehiclePhase::Offline);
+    assert!(eff1.contains(&Effect::ConnectStream));
+
+    let (s2, _) = transition(s1, InputEvent::StreamBlind(StreamBlindReason::Connection), 3_000, &settings);
+    let (_, eff3) = transition(
+        s2,
+        InputEvent::VehicleSummary {
+            api_state: "online".to_owned(),
+            display_name: None,
+        },
+        4_000,
+        &settings,
+    );
+    assert!(eff3.contains(&Effect::FetchVehicleData));
+}
+
+#[test]
+fn startup_adopted_active_drive_skips_probing_and_fetches_data() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let mut state = VehicleState::new(1_000);
+    state.phase = VehiclePhase::Start;
+    state.active_drive_id = Some(42);
+    let (_, eff) = transition(
+        state,
+        InputEvent::VehicleSummary {
+            api_state: "online".to_owned(),
+            display_name: None,
+        },
+        2_000,
+        &settings,
+    );
+    assert!(eff.contains(&Effect::FetchVehicleData));
+}
+
+#[test]
+fn stale_stream_frame_does_not_clear_stream_blind_or_update_ts() {
+    let settings = CarSettings {
+        use_streaming_api: true,
+        ..Default::default()
+    };
+    let mut state = VehicleState::new(1_000);
+    state.phase = VehiclePhase::Driving;
+    state.last_stream_ts_ms = Some(50_000);
+    state.stream_blind = Some(StreamBlindReason::Connection);
+
+    let stale = StreamSnapshot {
+        timestamp_ms: 40_000,
+        speed_kmh: Some(80),
+        ..Default::default()
+    };
+    let (s1, eff) = transition(state, InputEvent::StreamFrame(stale), 60_000, &settings);
+    assert_eq!(s1.last_stream_ts_ms, Some(50_000));
+    assert_eq!(s1.stream_blind, Some(StreamBlindReason::Connection));
+    assert!(eff.is_empty());
 }
