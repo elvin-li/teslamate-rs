@@ -121,7 +121,7 @@ pub struct NewAddress {
     pub osm_type: Option<String>,
 }
 
-pub async fn get_global_settings(pool: &PgPool) -> Result<GlobalSettings> {
+pub async fn get_global_settings_conn(conn: &mut sqlx::PgConnection) -> Result<GlobalSettings> {
     let existing: Option<GlobalSettings> = sqlx::query_as(
         "SELECT id, unit_of_length, unit_of_temperature, unit_of_pressure,
                 preferred_range, base_url, grafana_url, language, theme_mode,
@@ -130,7 +130,7 @@ pub async fn get_global_settings(pool: &PgPool) -> Result<GlobalSettings> {
          ORDER BY id ASC
          LIMIT 1",
     )
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some(s) = existing {
@@ -144,9 +144,14 @@ pub async fn get_global_settings(pool: &PgPool) -> Result<GlobalSettings> {
                    preferred_range, base_url, grafana_url, language, theme_mode,
                    inserted_at, updated_at",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(created)
+}
+
+pub async fn get_global_settings(pool: &PgPool) -> Result<GlobalSettings> {
+    let mut conn = pool.acquire().await?;
+    get_global_settings_conn(&mut conn).await
 }
 
 pub async fn update_global_settings(
@@ -182,31 +187,95 @@ pub async fn update_global_settings(
     Ok(row)
 }
 
-pub async fn list_cars_with_settings(pool: &PgPool) -> Result<Vec<CarWithSettings>> {
-    let cars: Vec<CarRow> = sqlx::query_as(
-        "SELECT id, eid, vid, vin, name, model, efficiency, trim_badging,
-                marketing_name, exterior_color, spoiler_type, wheel_type,
-                display_priority, settings_id, inserted_at, updated_at
-         FROM public.cars
-         ORDER BY display_priority ASC, id ASC",
-    )
-    .fetch_all(pool)
-    .await?;
+#[derive(sqlx::FromRow)]
+struct JoinedCarWithSettingsRow {
+    id: i16,
+    eid: i64,
+    vid: i64,
+    vin: String,
+    name: Option<String>,
+    model: Option<String>,
+    efficiency: Option<f64>,
+    trim_badging: Option<String>,
+    marketing_name: Option<String>,
+    exterior_color: Option<String>,
+    spoiler_type: Option<String>,
+    wheel_type: Option<String>,
+    display_priority: i16,
+    settings_id: i64,
+    inserted_at: NaiveDateTime,
+    updated_at: NaiveDateTime,
+    cs_id: i64,
+    suspend_min: i32,
+    suspend_after_idle_min: i32,
+    req_not_unlocked: bool,
+    free_supercharging: bool,
+    use_streaming_api: bool,
+    enabled: bool,
+    lfp_battery: bool,
+    usable_kwh_new: Option<Decimal>,
+}
 
-    let mut result = Vec::with_capacity(cars.len());
-    for car in cars {
-        let settings: CarSettingsRow = sqlx::query_as(
-            "SELECT id, suspend_min, suspend_after_idle_min, req_not_unlocked,
-                    free_supercharging, use_streaming_api, enabled, lfp_battery, usable_kwh_new
-             FROM public.car_settings
-             WHERE id = $1",
-        )
-        .bind(car.settings_id)
-        .fetch_one(pool)
-        .await?;
-        result.push(CarWithSettings { car, settings });
+impl From<JoinedCarWithSettingsRow> for CarWithSettings {
+    fn from(r: JoinedCarWithSettingsRow) -> Self {
+        Self {
+            car: CarRow {
+                id: r.id,
+                eid: r.eid,
+                vid: r.vid,
+                vin: r.vin,
+                name: r.name,
+                model: r.model,
+                efficiency: r.efficiency,
+                trim_badging: r.trim_badging,
+                marketing_name: r.marketing_name,
+                exterior_color: r.exterior_color,
+                spoiler_type: r.spoiler_type,
+                wheel_type: r.wheel_type,
+                display_priority: r.display_priority,
+                settings_id: r.settings_id,
+                inserted_at: r.inserted_at,
+                updated_at: r.updated_at,
+            },
+            settings: CarSettingsRow {
+                id: r.cs_id,
+                suspend_min: r.suspend_min,
+                suspend_after_idle_min: r.suspend_after_idle_min,
+                req_not_unlocked: r.req_not_unlocked,
+                free_supercharging: r.free_supercharging,
+                use_streaming_api: r.use_streaming_api,
+                enabled: r.enabled,
+                lfp_battery: r.lfp_battery,
+                usable_kwh_new: r.usable_kwh_new,
+            },
+        }
     }
-    Ok(result)
+}
+
+const LIST_CARS_WITH_SETTINGS_SQL: &str =
+    "SELECT c.id, c.eid, c.vid, c.vin, c.name, c.model, c.efficiency, c.trim_badging,
+            c.marketing_name, c.exterior_color, c.spoiler_type, c.wheel_type,
+            c.display_priority, c.settings_id, c.inserted_at, c.updated_at,
+            cs.id AS cs_id, cs.suspend_min, cs.suspend_after_idle_min, cs.req_not_unlocked,
+            cs.free_supercharging, cs.use_streaming_api, cs.enabled, cs.lfp_battery, cs.usable_kwh_new
+     FROM public.cars c
+     JOIN public.car_settings cs ON cs.id = c.settings_id
+     ORDER BY c.display_priority ASC, c.id ASC";
+
+pub async fn list_cars_with_settings_conn(
+    conn: &mut sqlx::PgConnection,
+) -> Result<Vec<CarWithSettings>> {
+    let rows: Vec<JoinedCarWithSettingsRow> = sqlx::query_as(LIST_CARS_WITH_SETTINGS_SQL)
+        .fetch_all(conn)
+        .await?;
+    Ok(rows.into_iter().map(CarWithSettings::from).collect())
+}
+
+pub async fn list_cars_with_settings(pool: &PgPool) -> Result<Vec<CarWithSettings>> {
+    let rows: Vec<JoinedCarWithSettingsRow> = sqlx::query_as(LIST_CARS_WITH_SETTINGS_SQL)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(CarWithSettings::from).collect())
 }
 
 pub async fn upsert_car(pool: &PgPool, input: &CarUpsert) -> Result<CarWithSettings> {
@@ -378,16 +447,18 @@ pub async fn update_car_settings(
     Ok(row)
 }
 
+const LIST_GEOFENCES_SQL: &str =
+    "SELECT id, name, latitude, longitude, radius, cost_per_unit,
+            session_fee, billing_type, inserted_at, updated_at
+     FROM public.geofences
+     ORDER BY name ASC, id ASC";
+
+pub async fn list_geofences_conn(conn: &mut sqlx::PgConnection) -> Result<Vec<GeofenceRow>> {
+    Ok(sqlx::query_as(LIST_GEOFENCES_SQL).fetch_all(conn).await?)
+}
+
 pub async fn list_geofences(pool: &PgPool) -> Result<Vec<GeofenceRow>> {
-    let rows: Vec<GeofenceRow> = sqlx::query_as(
-        "SELECT id, name, latitude, longitude, radius, cost_per_unit,
-                session_fee, billing_type, inserted_at, updated_at
-         FROM public.geofences
-         ORDER BY name ASC, id ASC",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    Ok(sqlx::query_as(LIST_GEOFENCES_SQL).fetch_all(pool).await?)
 }
 
 /// Synchronizes `drives.start_geofence_id`, `drives.end_geofence_id`, and
@@ -1255,16 +1326,18 @@ pub async fn cancel_update(pool: &PgPool, update_id: i32) -> Result<()> {
     Ok(())
 }
 
+const GET_TOKENS_SQL: &str =
+    "SELECT id, refresh, access, inserted_at, updated_at
+     FROM private.tokens
+     ORDER BY id ASC
+     LIMIT 1";
+
+pub async fn get_tokens_conn(conn: &mut sqlx::PgConnection) -> Result<Option<TokenRow>> {
+    Ok(sqlx::query_as(GET_TOKENS_SQL).fetch_optional(conn).await?)
+}
+
 pub async fn get_tokens(pool: &PgPool) -> Result<Option<TokenRow>> {
-    let row: Option<TokenRow> = sqlx::query_as(
-        "SELECT id, refresh, access, inserted_at, updated_at
-         FROM private.tokens
-         ORDER BY id ASC
-         LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    Ok(sqlx::query_as(GET_TOKENS_SQL).fetch_optional(pool).await?)
 }
 
 pub async fn upsert_tokens(
@@ -1391,6 +1464,9 @@ pub async fn get_latest_vehicle_snapshot(
     pool: &PgPool,
     car_id: i16,
 ) -> Result<Option<LatestVehicleSnapshot>> {
+    // Reuse a single pooled connection across all sub- millisecond index probes so
+    // multi-car startup never fans out 3*N connections on low-RAM DATABASE_POOL_SIZE=3 setups.
+    let mut conn = pool.acquire().await?;
     let pos: Option<LatestPositionSnapshotRow> = sqlx::query_as(
         "SELECT
             date,
@@ -1413,18 +1489,44 @@ pub async fn get_latest_vehicle_snapshot(
          LIMIT 1",
     )
     .bind(car_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
 
     let Some(pos) = pos else {
         return Ok(None);
     };
 
-    let tpms_fut = async {
-        // 1. Check narrow 1-hour tail window `[pos.date, pos.date + 1h]` (at most 1 BRIN range even on
-        // multi-car tables where another car kept logging for months) so newer streaming TPMS frames win.
-        let tpms_tail_end = pos.date + chrono::Duration::hours(1);
-        let mut tpms: Option<LatestTpmsRow> = sqlx::query_as(
+    // 1. Check narrow 1-hour tail window `[pos.date, pos.date + 1h]` (at most 1 BRIN range even on
+    // multi-car tables where another car kept logging for months) so newer streaming TPMS frames win.
+    let tpms_tail_end = pos.date + chrono::Duration::hours(1);
+    let mut tpms: Option<LatestTpmsRow> = sqlx::query_as(
+        "SELECT
+            tpms_pressure_fl::float8 AS tpms_pressure_fl,
+            tpms_pressure_fr::float8 AS tpms_pressure_fr,
+            tpms_pressure_rl::float8 AS tpms_pressure_rl,
+            tpms_pressure_rr::float8 AS tpms_pressure_rr
+         FROM public.positions
+         WHERE car_id = $1
+           AND date >= $2
+           AND date <= $3
+           AND (tpms_pressure_fl IS NOT NULL
+                OR tpms_pressure_fr IS NOT NULL
+                OR tpms_pressure_rl IS NOT NULL
+                OR tpms_pressure_rr IS NOT NULL)
+         ORDER BY date DESC, id DESC
+         LIMIT 1",
+    )
+    .bind(car_id)
+    .bind(pos.date)
+    .bind(tpms_tail_end)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    // 2. Fast Index-Only Backward Scan via `positions_car_date_tpms_idx` (`Heap Fetches: 0`) over 30d,
+    // with partial B-Tree fallback if `tpms_pressure_fl` alone happened to be NULL.
+    if tpms.is_none() {
+        let tpms_since = pos.date - chrono::Duration::days(30);
+        tpms = sqlx::query_as(
             "SELECT
                 tpms_pressure_fl::float8 AS tpms_pressure_fl,
                 tpms_pressure_fr::float8 AS tpms_pressure_fr,
@@ -1433,24 +1535,17 @@ pub async fn get_latest_vehicle_snapshot(
              FROM public.positions
              WHERE car_id = $1
                AND date >= $2
-               AND date <= $3
-               AND (tpms_pressure_fl IS NOT NULL
-                    OR tpms_pressure_fr IS NOT NULL
-                    OR tpms_pressure_rl IS NOT NULL
-                    OR tpms_pressure_rr IS NOT NULL)
-             ORDER BY date DESC, id DESC
+               AND ideal_battery_range_km IS NOT NULL
+               AND tpms_pressure_fl IS NOT NULL
+             ORDER BY date DESC
              LIMIT 1",
         )
         .bind(car_id)
-        .bind(pos.date)
-        .bind(tpms_tail_end)
-        .fetch_optional(pool)
+        .bind(tpms_since)
+        .fetch_optional(&mut *conn)
         .await?;
 
-        // 2. Fast Index-Only Backward Scan via `positions_car_date_tpms_idx` (`Heap Fetches: 0`) over 30d,
-        // with partial B-Tree fallback if `tpms_pressure_fl` alone happened to be NULL.
         if tpms.is_none() {
-            let tpms_since = pos.date - chrono::Duration::days(30);
             tpms = sqlx::query_as(
                 "SELECT
                     tpms_pressure_fl::float8 AS tpms_pressure_fl,
@@ -1461,77 +1556,48 @@ pub async fn get_latest_vehicle_snapshot(
                  WHERE car_id = $1
                    AND date >= $2
                    AND ideal_battery_range_km IS NOT NULL
-                   AND tpms_pressure_fl IS NOT NULL
+                   AND (tpms_pressure_fr IS NOT NULL
+                        OR tpms_pressure_rl IS NOT NULL
+                        OR tpms_pressure_rr IS NOT NULL)
                  ORDER BY date DESC
                  LIMIT 1",
             )
             .bind(car_id)
             .bind(tpms_since)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await?;
-
-            if tpms.is_none() {
-                tpms = sqlx::query_as(
-                    "SELECT
-                        tpms_pressure_fl::float8 AS tpms_pressure_fl,
-                        tpms_pressure_fr::float8 AS tpms_pressure_fr,
-                        tpms_pressure_rl::float8 AS tpms_pressure_rl,
-                        tpms_pressure_rr::float8 AS tpms_pressure_rr
-                     FROM public.positions
-                     WHERE car_id = $1
-                       AND date >= $2
-                       AND ideal_battery_range_km IS NOT NULL
-                       AND (tpms_pressure_fr IS NOT NULL
-                            OR tpms_pressure_rl IS NOT NULL
-                            OR tpms_pressure_rr IS NOT NULL)
-                     ORDER BY date DESC
-                     LIMIT 1",
-                )
-                .bind(car_id)
-                .bind(tpms_since)
-                .fetch_optional(pool)
-                .await?;
-            }
         }
-        Ok::<_, DbError>(tpms)
-    };
+    }
 
-    let state_fut = async {
-        sqlx::query_as::<_, (String, NaiveDateTime)>(
-            "(SELECT state::text, start_date
-              FROM public.states
-              WHERE car_id = $1 AND end_date IS NULL
-              ORDER BY start_date DESC
-              LIMIT 1)
-             UNION ALL
-             (SELECT state::text, start_date
-              FROM public.states
-              WHERE car_id = $1
-              ORDER BY start_date DESC
-              LIMIT 1)
-             LIMIT 1",
-        )
-        .bind(car_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(DbError::from)
-    };
+    let state_row: Option<(String, NaiveDateTime)> = sqlx::query_as(
+        "(SELECT state::text, start_date
+          FROM public.states
+          WHERE car_id = $1 AND end_date IS NULL
+          ORDER BY start_date DESC
+          LIMIT 1)
+         UNION ALL
+         (SELECT state::text, start_date
+          FROM public.states
+          WHERE car_id = $1
+          ORDER BY start_date DESC
+          LIMIT 1)
+         LIMIT 1",
+    )
+    .bind(car_id)
+    .fetch_optional(&mut *conn)
+    .await?;
 
-    let sw_fut = async {
-        sqlx::query_as::<_, (String,)>(
-            "SELECT version
-             FROM public.updates
-             WHERE car_id = $1 AND version IS NOT NULL
-             ORDER BY start_date DESC
-             LIMIT 1",
-        )
-        .bind(car_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(DbError::from)
-    };
-
-    let (tpms, state_row, sw_row) = tokio::try_join!(tpms_fut, state_fut, sw_fut)?;
+    let sw_row: Option<(String,)> = sqlx::query_as(
+        "SELECT version
+         FROM public.updates
+         WHERE car_id = $1 AND version IS NOT NULL
+         ORDER BY start_date DESC
+         LIMIT 1",
+    )
+    .bind(car_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    drop(conn);
 
     let (tpms_fl, tpms_fr, tpms_rl, tpms_rr) = match tpms {
         Some(t) => (

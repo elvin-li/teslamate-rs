@@ -1454,6 +1454,13 @@ export interface GrafanaQueryResponse {
 
 const dashDefCache = new Map<string, NormalizedDashboard>();
 const dashDefInflight = new Map<string, Promise<NormalizedDashboard>>();
+let dashDefCacheEpoch = 0;
+
+function invalidateDashDefCache(): void {
+  dashDefCacheEpoch += 1;
+  dashDefCache.clear();
+  dashDefInflight.clear();
+}
 
 function withAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
@@ -1483,15 +1490,21 @@ export const grafanaApi = {
     if (cached) return Promise.resolve(cached);
     let inflight = dashDefInflight.get(uid);
     if (!inflight) {
-      inflight = req<NormalizedDashboard>(`/api/grafana/dashboards/${encodeURIComponent(uid)}`)
+      const epoch = dashDefCacheEpoch;
+      const p = req<NormalizedDashboard>(`/api/grafana/dashboards/${encodeURIComponent(uid)}`)
         .then((d) => {
-          dashDefCache.set(uid, d);
+          if (epoch === dashDefCacheEpoch) {
+            dashDefCache.set(uid, d);
+          }
           return d;
         })
         .finally(() => {
-          dashDefInflight.delete(uid);
+          if (dashDefInflight.get(uid) === p) {
+            dashDefInflight.delete(uid);
+          }
         });
-      dashDefInflight.set(uid, inflight);
+      dashDefInflight.set(uid, p);
+      inflight = p;
     }
     return withAbortSignal(inflight, signal);
   },
@@ -1516,7 +1529,7 @@ export const grafanaApi = {
     }),
   syncUpstream: async () => {
     const res = await req<{ synced: number }>('/api/grafana/sync-upstream', { method: 'POST' });
-    dashDefCache.clear();
+    invalidateDashDefCache();
     return res;
   },
   importJson: async (raw: any) => {
@@ -1524,14 +1537,14 @@ export const grafanaApi = {
       method: 'POST',
       body: JSON.stringify(raw),
     });
-    dashDefCache.clear();
+    invalidateDashDefCache();
     return res;
   },
   deleteCustom: async (uid: string) => {
     const res = await req<{ ok: boolean }>(`/api/grafana/dashboards/${encodeURIComponent(uid)}`, {
       method: 'DELETE',
     });
-    dashDefCache.clear();
+    invalidateDashDefCache();
     return res;
   },
 };

@@ -644,7 +644,15 @@ if $NEED_ENV_SUDO test -f "$ENV_FILE"; then
   fi
   if grep -Eq '^[[:space:]]*(export[[:space:]]+)?DATABASE_URL=' "$TMP_NEW_ENV"; then
     tmp_url="$(mktemp)"
-    sed -E 's/^([[:space:]]*(export[[:space:]]+)?DATABASE_URL=)/# Commented out by setup-postgres.sh so updated DATABASE_* vars take effect:\n# \1/' "$TMP_NEW_ENV" > "$tmp_url"
+    chmod 600 "$tmp_url"
+    awk '
+      /^[[:space:]]*(export[[:space:]]+)?DATABASE_URL=/ {
+        print "# Commented out by setup-postgres.sh so updated DATABASE_* vars take effect:"
+        print "# " $0
+        next
+      }
+      { print }
+    ' "$TMP_NEW_ENV" > "$tmp_url"
     mv "$tmp_url" "$TMP_NEW_ENV"
     chmod 600 "$TMP_NEW_ENV"
     log "Commented out stale DATABASE_URL in ${ENV_FILE} so updated DATABASE_* settings take effect"

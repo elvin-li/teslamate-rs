@@ -22,8 +22,8 @@ use tracing::warn;
 use tm_core::CarSettings;
 use tm_crypto_api::oauth::{jwt_expiry_unix, token_region};
 use tm_db::accounts::{
-    create_account, delete_account, get_account, list_accounts, list_car_account_bindings,
-    set_car_account_override, update_account,
+    create_account, delete_account, get_account, list_accounts_conn,
+    list_car_account_bindings_conn, set_car_account_override, update_account,
 };
 use tm_db::analytics::{
     DrivesFilter, HomeSummaryResponse, fetch_drive_gpx_page, get_battery_health_v2,
@@ -47,10 +47,10 @@ use tm_db::maintenance::{
 };
 use tm_db::queries::{
     CarSettingsPatch, GeofenceInput, SettingsPatch, create_geofence, create_or_resume_import_run,
-    delete_geofence, finish_import_run, get_global_settings, get_latest_import_run, get_tokens,
-    list_cars_with_settings, list_completed_import_files, list_geofences,
-    mark_import_file_checkpoint, record_import_rejection, update_car_settings, update_geofence,
-    update_global_settings,
+    delete_geofence, finish_import_run, get_global_settings, get_global_settings_conn,
+    get_latest_import_run, get_tokens_conn, list_cars_with_settings, list_cars_with_settings_conn,
+    list_completed_import_files, list_geofences_conn, mark_import_file_checkpoint,
+    record_import_rejection, update_car_settings, update_geofence, update_global_settings,
 };
 use tm_db::{NewPosition, PositionBatcher};
 use tm_io::{list_importable_csv_files, parse_teslafi_csv_streaming};
@@ -652,17 +652,6 @@ struct TokenStatusResp {
     updated_at: Option<String>,
 }
 
-async fn build_token_status(state: &AppState) -> TokenStatusResp {
-    let row = get_tokens(&state.pool).await.ok().flatten();
-    let dec = state.load_decrypted_tokens().await;
-    TokenStatusResp {
-        has_tokens: row.as_ref().is_some_and(|r| r.refresh.is_some()),
-        encryption_configured: state.vault.is_some(),
-        access_expires_unix: dec.as_ref().and_then(|(a, _)| jwt_expiry_unix(a)),
-        updated_at: row.map(|r| r.updated_at.to_string()),
-    }
-}
-
 #[derive(Serialize)]
 struct AccountCarLink {
     car_id: i16,
@@ -689,20 +678,26 @@ struct AccountSummary {
     cars: Vec<AccountCarLink>,
 }
 
-async fn build_account_summaries(state: &AppState) -> Vec<AccountSummary> {
-    let accounts = list_accounts(&state.pool).await.unwrap_or_default();
-    let bindings = list_car_account_bindings(&state.pool).await.unwrap_or_default();
-    let cars = list_cars_with_settings(&state.pool).await.unwrap_or_default();
-    let active_map = state.car_bindings.read().await.clone();
-
+fn assemble_account_summaries(
+    state: &AppState,
+    accounts: Vec<tm_db::types::AccountRow>,
+    bindings: &[tm_db::types::CarAccountRow],
+    cars: &[tm_db::types::CarWithSettings],
+    active_map: &HashMap<i16, crate::actor::CarBinding>,
+) -> (Vec<AccountSummary>, Option<i64>) {
     let car_info: HashMap<i16, (Option<String>, Option<String>)> = cars
-        .into_iter()
-        .map(|c| (c.car.id, (c.car.name, Some(c.car.vin))))
+        .iter()
+        .map(|c| (c.car.id, (c.car.name.clone(), Some(c.car.vin.clone()))))
         .collect();
 
     let mut out = Vec::with_capacity(accounts.len());
-    for acc in accounts {
-        let dec = state.decrypt_account_tokens(acc.id).await;
+    let mut primary_exp_unix: Option<i64> = None;
+    for (idx, acc) in accounts.into_iter().enumerate() {
+        let dec = state.decrypt_account_row(&acc);
+        let exp_unix = dec.and_then(|p| p.exp_unix);
+        if idx == 0 {
+            primary_exp_unix = exp_unix;
+        }
         let cars_for_acc = bindings
             .iter()
             .filter(|b| b.account_id == acc.id)
@@ -731,7 +726,7 @@ async fn build_account_summaries(state: &AppState) -> Vec<AccountSummary> {
             enabled: acc.enabled,
             is_primary: acc.is_primary,
             has_tokens: acc.refresh.is_some(),
-            access_expires_unix: dec.and_then(|p| p.exp_unix),
+            access_expires_unix: exp_unix,
             last_synced_at: acc
                 .last_synced_at
                 .map(|t| format!("{}Z", t.format("%Y-%m-%dT%H:%M:%S"))),
@@ -740,7 +735,24 @@ async fn build_account_summaries(state: &AppState) -> Vec<AccountSummary> {
             cars: cars_for_acc,
         });
     }
-    out
+    (out, primary_exp_unix)
+}
+
+async fn build_account_summaries(state: &AppState) -> Vec<AccountSummary> {
+    let (accounts, bindings, cars) = match state.pool.acquire().await {
+        Ok(mut conn) => (
+            list_accounts_conn(&mut conn).await.unwrap_or_default(),
+            list_car_account_bindings_conn(&mut conn)
+                .await
+                .unwrap_or_default(),
+            list_cars_with_settings_conn(&mut conn)
+                .await
+                .unwrap_or_default(),
+        ),
+        Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    let active_map = state.car_bindings.read().await.clone();
+    assemble_account_summaries(state, accounts, &bindings, &cars, &active_map).0
 }
 
 async fn bootstrap(
@@ -751,26 +763,50 @@ async fn bootstrap(
         req.extensions().get::<crate::device_auth::AuthPrincipal>(),
         Some(crate::device_auth::AuthPrincipal::ReadOnlyToken { .. })
     );
-    let (settings_res, cars_res, geofences_res, mqtt_status, tok_acct_opt) = tokio::join!(
-        get_global_settings(&state.pool),
-        list_cars_with_settings(&state.pool),
-        list_geofences(&state.pool),
-        state.mqtt_status.snapshot(),
+    // Reuse a single pooled connection for all bootstrap metadata reads (3 queries for readonly,
+    // 6 single-pass queries for admin) instead of fanning out 5 concurrent pool connections.
+    let (db_res, mqtt_status) = tokio::join!(
         async {
-            if is_readonly {
+            let mut conn = state.pool.acquire().await?;
+            let settings = get_global_settings_conn(&mut conn).await?;
+            let cars = list_cars_with_settings_conn(&mut conn).await?;
+            let geofences = list_geofences_conn(&mut conn).await?;
+            let admin_rows = if is_readonly {
                 None
             } else {
-                let (tok, accts) = tokio::join!(
-                    build_token_status(&state),
-                    build_account_summaries(&state),
-                );
-                Some((tok, accts))
-            }
-        }
+                let tok_row = get_tokens_conn(&mut conn).await.ok().flatten();
+                let accounts = list_accounts_conn(&mut conn).await.unwrap_or_default();
+                let bindings = list_car_account_bindings_conn(&mut conn)
+                    .await
+                    .unwrap_or_default();
+                Some((tok_row, accounts, bindings))
+            };
+            Ok::<_, tm_db::DbError>((settings, cars, geofences, admin_rows))
+        },
+        state.mqtt_status.snapshot(),
     );
-    let settings = settings_res.map_err(db_err)?;
-    let cars = cars_res.map_err(db_err)?;
-    let geofences = geofences_res.map_err(db_err)?;
+    let (settings, cars, geofences, admin_rows) = db_res.map_err(db_err)?;
+    let tok_acct_opt = if let Some((tok_row, account_rows, bindings)) = admin_rows {
+        let active_map = state.car_bindings.read().await.clone();
+        let (accts, primary_exp_unix) =
+            assemble_account_summaries(&state, account_rows, &bindings, &cars, &active_map);
+        let access_expires_unix = primary_exp_unix.or_else(|| {
+            tok_row
+                .as_ref()
+                .and_then(|r| state.decrypt_legacy_token_row(r))
+                .and_then(|(a, _)| jwt_expiry_unix(&a))
+        });
+        let tok = TokenStatusResp {
+            has_tokens: tok_row.as_ref().is_some_and(|r| r.refresh.is_some())
+                || accts.iter().any(|a| a.has_tokens),
+            encryption_configured: state.vault.is_some(),
+            access_expires_unix,
+            updated_at: tok_row.map(|r| r.updated_at.to_string()),
+        };
+        Some((tok, accts))
+    } else {
+        None
+    };
     let summaries_map = state.summaries.read().await.clone();
     let summaries: HashMap<String, _> = summaries_map
         .into_iter()

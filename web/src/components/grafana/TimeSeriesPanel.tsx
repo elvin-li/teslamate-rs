@@ -383,6 +383,17 @@ export function TimeSeriesPanel({
     if (hasRightAxis) {
       yAxes.push(makeYAxis(true, 'right', rightCand));
     }
+    const hiddenGroups = new Map<string, SeriesCandidate[]>();
+    for (let i = 0; i < candidates.length; i++) {
+      if (i === promotedLeftIdx) continue;
+      const c = candidates[i];
+      if (c.fc.axisPlacement === 'hidden') {
+        const key = `${c.fc.unit || c.name}:${c.fc.min ?? ''}:${c.fc.max ?? ''}`;
+        const list = hiddenGroups.get(key);
+        if (list) list.push(c);
+        else hiddenGroups.set(key, [c]);
+      }
+    }
     const hiddenAxisIdx = new Map<string, number>();
 
     const hideAlignedThresholdLabel = (val: unknown) =>
@@ -409,7 +420,7 @@ export function TimeSeriesPanel({
         const key = `${cand.fc.unit || cand.name}:${cand.fc.min ?? ''}:${cand.fc.max ?? ''}`;
         if (!hiddenAxisIdx.has(key)) {
           hiddenAxisIdx.set(key, yAxes.length);
-          yAxes.push(makeYAxis(false, 'left', cand));
+          yAxes.push(makeYAxis(false, 'left', cand, hiddenGroups.get(key)));
         }
         yAxisIndex = hiddenAxisIdx.get(key)!;
       } else if (

@@ -2038,13 +2038,13 @@ fn optimize_panel_raw_sql<'a>(
         }
     }
     if uid == "teslamate-temperatures" {
-        if panel_id == 5 {
+        if panel_id == 5 && !raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
             return std::borrow::Cow::Owned(raw_sql.replace(
                 "WHERE car_id = $car_id",
                 "WHERE car_id = $car_id\n  AND ideal_battery_range_km IS NOT NULL",
             ));
         }
-        if panel_id == 8 {
+        if panel_id == 8 && !raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
             return std::borrow::Cow::Owned(raw_sql.replace(
                 "WHERE car_id = $car_id AND outside_temp IS NOT NULL",
                 "WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL AND outside_temp IS NOT NULL",
@@ -2053,10 +2053,14 @@ fn optimize_panel_raw_sql<'a>(
     }
     if uid == "FkUpJpQZk" {
         if panel_id == 42 {
-            let mut sql = raw_sql.replace(
-                "AND car_id = $car_id\n",
-                "AND car_id = $car_id AND ideal_battery_range_km IS NOT NULL\n",
-            );
+            let mut sql = if raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
+                raw_sql.to_owned()
+            } else {
+                raw_sql.replace(
+                    "AND car_id = $car_id\n",
+                    "AND car_id = $car_id AND ideal_battery_range_km IS NOT NULL\n",
+                )
+            };
             if span_ms >= 14 * 86_400_000 {
                 sql = sql.replace("$__timeGroup(date, '5s')", "$__timeGroup(date, $__interval)");
             }
@@ -2065,23 +2069,47 @@ fn optimize_panel_raw_sql<'a>(
         if span_ms >= 14 * 86_400_000 {
             if panel_id == 6 && ref_id == "A" {
                 return std::borrow::Cow::Borrowed(if span_ms >= 90 * 86_400_000 {
-                    "SELECT DISTINCT ON (floor(extract(epoch FROM date) / 180)) \
-                        date AS time, drive_id, latitude, longitude \
-                    FROM positions \
-                    WHERE car_id = $car_id \
-                      AND ideal_battery_range_km IS NOT NULL \
-                      AND drive_id IS NOT NULL \
-                      AND $__timeFilter(date) \
-                    ORDER BY floor(extract(epoch FROM date) / 180), date ASC"
+                    "SELECT time, drive_id, latitude, longitude \
+                    FROM ( \
+                        SELECT date AS time, \
+                               drive_id, \
+                               latitude, \
+                               longitude, \
+                               drive_id IS DISTINCT FROM lag(drive_id) OVER (ORDER BY date ASC) \
+                                 OR floor(extract(epoch FROM date) / 180) \
+                                      IS DISTINCT FROM floor(extract(epoch FROM lag(date) OVER (ORDER BY date ASC)) / 180) \
+                                 AS keep_pt \
+                        FROM positions \
+                        WHERE car_id = $car_id \
+                          AND ideal_battery_range_km IS NOT NULL \
+                          AND drive_id IS NOT NULL \
+                          AND latitude IS NOT NULL \
+                          AND longitude IS NOT NULL \
+                          AND $__timeFilter(date) \
+                    ) s \
+                    WHERE keep_pt \
+                    ORDER BY time ASC"
                 } else {
-                    "SELECT DISTINCT ON (floor(extract(epoch FROM date) / 30)) \
-                        date AS time, drive_id, latitude, longitude \
-                    FROM positions \
-                    WHERE car_id = $car_id \
-                      AND ideal_battery_range_km IS NOT NULL \
-                      AND drive_id IS NOT NULL \
-                      AND $__timeFilter(date) \
-                    ORDER BY floor(extract(epoch FROM date) / 30), date ASC"
+                    "SELECT time, drive_id, latitude, longitude \
+                    FROM ( \
+                        SELECT date AS time, \
+                               drive_id, \
+                               latitude, \
+                               longitude, \
+                               drive_id IS DISTINCT FROM lag(drive_id) OVER (ORDER BY date ASC) \
+                                 OR floor(extract(epoch FROM date) / 30) \
+                                      IS DISTINCT FROM floor(extract(epoch FROM lag(date) OVER (ORDER BY date ASC)) / 30) \
+                                 AS keep_pt \
+                        FROM positions \
+                        WHERE car_id = $car_id \
+                          AND ideal_battery_range_km IS NOT NULL \
+                          AND drive_id IS NOT NULL \
+                          AND latitude IS NOT NULL \
+                          AND longitude IS NOT NULL \
+                          AND $__timeFilter(date) \
+                    ) s \
+                    WHERE keep_pt \
+                    ORDER BY time ASC"
                 });
             }
             if panel_id == 8 && ref_id == "A" {
@@ -3333,13 +3361,19 @@ pub async fn query_grafana_dashboard(
         }
     }
 
-    // Phase 1: execute standalone SQL source panels (max 2 concurrent workers) with batched tx per panel
+    // Phase 1: execute standalone SQL source panels (adaptive 2..=3 workers reserving >=1 fast-lane connection)
     let vars_arc = Arc::new(vars);
     let texts_arc = Arc::new(var_texts);
     let trusted_arc = Arc::new(trusted_raw);
     let hidden_err_arc = Arc::new(hidden_var_err);
     let dash_uid = uid.to_owned();
-    let sem = Arc::new(Semaphore::new(3));
+    let max_conns = pool.options().get_max_connections() as usize;
+    let worker_cap = if max_conns >= 4 {
+        3
+    } else {
+        2.min(max_conns.max(1))
+    };
+    let sem = Arc::new(Semaphore::new(worker_cap));
     let mut handles = Vec::new();
     let user_has_from = req.from_ms.is_some();
     let shared_src_ids: std::collections::HashSet<i64> = norm
@@ -3890,5 +3924,38 @@ mod tests {
         assert_eq!(format_tz_offset(0), "UTC");
         assert_eq!(format_tz_offset(480), "UTC-08:00");
         assert_eq!(format_tz_offset(-480), "UTC+08:00");
+    }
+
+    #[test]
+    fn optimize_panel_raw_sql_uses_streaming_window_and_avoids_duplicate_predicates() {
+        let mut vars = HashMap::new();
+        vars.insert("car_id".to_owned(), "2".to_owned());
+
+        for (days, expected_bucket) in [(30_i64, "/ 30"), (365_i64, "/ 180")] {
+            let span_ms = days * 86_400_000;
+            let rewritten = optimize_panel_raw_sql("FkUpJpQZk", 6, "A", span_ms, "SELECT 1");
+            assert!(rewritten.contains("lag(drive_id) OVER (ORDER BY date ASC)"));
+            assert!(rewritten.contains(expected_bucket));
+            assert!(!rewritten.contains("DISTINCT ON"));
+            let compiled = compile_grafana_sql(
+                &rewritten,
+                1_700_000_000_000,
+                1_700_000_000_000 + span_ms,
+                0,
+                &vars,
+                &HashSet::new(),
+            );
+            validate_read_only_sql(&compiled)
+                .unwrap_or_else(|e| panic!("Trip P6 ({days}d) failed read-only check: {e}; sql={compiled}"));
+        }
+
+        let temp_p5 = "SELECT outside_temp FROM positions WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL";
+        let rewritten_temp = optimize_panel_raw_sql("teslamate-temperatures", 5, "A", 86_400_000, temp_p5);
+        assert_eq!(rewritten_temp.matches("ideal_battery_range_km IS NOT NULL").count(), 1);
+
+        let trip_p42 = "SELECT $__timeGroup(date, '5s') AS time FROM positions WHERE $__timeFilter(date) AND car_id = $car_id AND ideal_battery_range_km IS NOT NULL\nGROUP BY 1";
+        let rewritten_p42 = optimize_panel_raw_sql("FkUpJpQZk", 42, "A", 30 * 86_400_000, trip_p42);
+        assert_eq!(rewritten_p42.matches("ideal_battery_range_km IS NOT NULL").count(), 1);
+        assert!(rewritten_p42.contains("$__timeGroup(date, $__interval)"));
     }
 }

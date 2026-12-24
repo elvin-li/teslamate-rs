@@ -33,23 +33,26 @@ pub async fn serve_static(uri: Uri, req_headers: HeaderMap) -> Response {
             .unwrap();
     };
 
-    if let Some(inm) = req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
-        && etag_matches(inm, asset.etag)
-    {
-        return Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, HeaderValue::from_static(asset.etag))
-            .body(Body::empty())
-            .unwrap();
-    }
-
-    let accepts_br = header_accepts_encoding(&req_headers, "br");
-
     let cache_ctrl = if asset.immutable {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
     };
+
+    if let Some(inm) = req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+        && etag_matches(inm, asset.etag)
+    {
+        let mut not_mod = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl))
+            .header(header::ETAG, HeaderValue::from_static(asset.etag));
+        if asset.compressed {
+            not_mod = not_mod.header(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        return not_mod.body(Body::empty()).unwrap();
+    }
+
+    let accepts_br = header_accepts_encoding(&req_headers, "br");
 
     let builder = Response::builder()
         .status(StatusCode::OK)
@@ -163,5 +166,43 @@ mod tests {
         assert!(accept_encoding_allows("*;q=0.5", "br"));
         assert!(!accept_encoding_allows("br;q=0, *;q=0.5", "br"));
         assert!(etag_matches(r#"W/"abc", "def""#, r#""abc""#));
+    }
+
+    #[tokio::test]
+    async fn not_modified_304_includes_rfc9110_cache_and_vary_headers() {
+        let index = ASSETS
+            .iter()
+            .find(|a| a.path == "/index.html")
+            .expect("/index.html asset");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static(index.etag));
+        let resp = serve_static(Uri::from_static("/"), headers).await;
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        assert_eq!(
+            resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(index.etag)
+        );
+        if index.compressed {
+            assert_eq!(
+                resp.headers().get(header::VARY).and_then(|v| v.to_str().ok()),
+                Some("Accept-Encoding")
+            );
+        }
+
+        if let Some(imm) = ASSETS.iter().find(|a| a.immutable) {
+            let mut h2 = HeaderMap::new();
+            h2.insert(header::IF_NONE_MATCH, HeaderValue::from_static(imm.etag));
+            let uri: Uri = imm.path.parse().expect("valid asset uri");
+            let r2 = serve_static(uri, h2).await;
+            assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(
+                r2.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+                Some("public, max-age=31536000, immutable")
+            );
+        }
     }
 }

@@ -184,9 +184,8 @@ impl AppState {
         })
     }
 
-    pub async fn decrypt_account_tokens(&self, account_id: i32) -> Option<CachedTokenPair> {
+    pub fn decrypt_account_row(&self, acc_row: &tm_db::types::AccountRow) -> Option<CachedTokenPair> {
         let vault = self.vault.as_ref()?;
-        let acc_row = get_account(&self.pool, account_id).await.ok()??;
         let access = acc_row
             .access
             .as_deref()
@@ -215,14 +214,11 @@ impl AppState {
         })
     }
 
-    pub async fn load_decrypted_tokens(&self) -> Option<(String, String)> {
-        if let Ok(Some(primary)) = get_primary_account(&self.pool).await
-            && let Some(pair) = self.decrypt_account_tokens(primary.id).await
-        {
-            return Some((pair.access, pair.refresh));
-        }
+    pub fn decrypt_legacy_token_row(
+        &self,
+        row: &tm_db::types::TokenRow,
+    ) -> Option<(String, String)> {
         let vault = self.vault.as_ref()?;
-        let row = get_tokens(&self.pool).await.ok()??;
         let access = row
             .access
             .as_deref()
@@ -238,6 +234,23 @@ impl AppState {
         } else {
             Some((access, refresh))
         }
+    }
+
+    pub async fn decrypt_account_tokens(&self, account_id: i32) -> Option<CachedTokenPair> {
+        let _ = self.vault.as_ref()?;
+        let acc_row = get_account(&self.pool, account_id).await.ok()??;
+        self.decrypt_account_row(&acc_row)
+    }
+
+    pub async fn load_decrypted_tokens(&self) -> Option<(String, String)> {
+        if let Ok(Some(primary)) = get_primary_account(&self.pool).await
+            && let Some(pair) = self.decrypt_account_row(&primary)
+        {
+            return Some((pair.access, pair.refresh));
+        }
+        let _ = self.vault.as_ref()?;
+        let row = get_tokens(&self.pool).await.ok()??;
+        self.decrypt_legacy_token_row(&row)
     }
 
     pub async fn get_access_token_with_mode(
@@ -283,7 +296,7 @@ impl AppState {
                                 self.token_cache.write().await.remove(&account_id);
                                 return Err(ApiError::Unauthorized);
                             }
-                            match self.decrypt_account_tokens(account_id).await {
+                            match self.decrypt_account_row(&acc) {
                                 Some(p) => p,
                                 None => return Err(ApiError::Unauthorized),
                             }

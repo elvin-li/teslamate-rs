@@ -153,6 +153,11 @@ pub async fn ensure_multi_account_schema(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+pub async fn list_accounts_conn(conn: &mut sqlx::PgConnection) -> Result<Vec<AccountRow>> {
+    let sql = format!("SELECT {ACCOUNT_COLS} FROM private.tm_accounts ORDER BY is_primary DESC, id ASC");
+    Ok(sqlx::query_as(&sql).fetch_all(conn).await?)
+}
+
 pub async fn list_accounts(pool: &PgPool) -> Result<Vec<AccountRow>> {
     let sql = format!("SELECT {ACCOUNT_COLS} FROM private.tm_accounts ORDER BY is_primary DESC, id ASC");
     Ok(sqlx::query_as(&sql).fetch_all(pool).await?)
@@ -377,6 +382,19 @@ pub async fn upsert_car_account_binding(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+pub async fn list_car_account_bindings_conn(
+    conn: &mut sqlx::PgConnection,
+) -> Result<Vec<CarAccountRow>> {
+    let rows: Vec<CarAccountRow> = sqlx::query_as(
+        "SELECT car_id, account_id, remote_eid, manual_override, last_seen_at
+         FROM private.tm_car_accounts
+         ORDER BY car_id ASC, manual_override DESC, account_id ASC",
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows)
 }
 
 pub async fn list_car_account_bindings(pool: &PgPool) -> Result<Vec<CarAccountRow>> {

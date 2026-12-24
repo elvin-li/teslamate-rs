@@ -46,7 +46,7 @@
 | 对比维度 | 官方原版 (Elixir + Grafana) | TeslaMate-RS（`v0.9.5`） |
 | --- | --- | --- |
 | **二进制与技术栈** | Elixir BEAM + Phoenix + 独立 Grafana 容器 | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** 静态 Linux 单文件（纯 `rustls` 零 OpenSSL，2 线程 Tokio 运行时，`512 KiB` 栈） |
-| **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9**（**`449.3 KiB`**，`460,073 bytes`，ECharts 6 与 Leaflet 1.9 均按需异步加载） |
+| **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9**（**`449.5 KiB`**，`460,299 bytes`，ECharts 6 与 Leaflet 1.9 均按需异步加载） |
 | **内存占用** | 多容器常驻 `~550–650 MB` RSS | `vmmap` 实测空闲仅 **`4.1 MB`** / 重负载 1 年多表查询后 **`11.0 MB`** |
 | **车辆休眠 DB 连接** | BEAM / Grafana 长连接池常驻 | **归零连接池**（`min_connections = 0`、`idle_timeout = 60s`，车辆休眠后 PG 活跃连接自动归 **`0`**） |
 | **磁盘写事务次数** | 逐帧写入 `positions` | `PositionBatcher` **`UNNEST` 微批原子写入**（满 15 帧 / 5 秒 / 状态切换 / `SIGTERM` 强制落盘，减少 **`85%+`** 写事务） |
@@ -73,12 +73,12 @@
 
 前端资源体量（预压缩）
   Grafana + Phoenix 前端        ████████████████████  ~300 MB+
-  TeslaMate-RS Brotli-11 SPA    ▏                     449.3 KiB  （ECharts 6 与 Leaflet 1.9 Canvas 均按需懒加载）
+  TeslaMate-RS Brotli-11 SPA    ▏                     449.5 KiB  （ECharts 6 与 Leaflet 1.9 Canvas 均按需懒加载）
 ```
 
 没有任何玄学——核心在于消除了每一层的无效开销：
 - **零跨进程序列化跳转**：看板 SQL 直接在进程内通过 `BEGIN TRANSACTION READ ONLY` 与服务端降采样执行，告别 Phoenix → HTTP → Grafana → 浏览器多跳转发。
-- **毫秒级缓存与极简前端**：单调 `ETag` + `304` + 实时 `gzip` 让二次打开低至 **`1.1 ms`**；内嵌 **`449.3 KiB`** Brotli-11 SPA 严格按需异步加载 ECharts 与 Leaflet，首屏秒开。
+- **毫秒级缓存与极简前端**：单调 `ETag` + `304` + 实时 `gzip` 让二次打开低至 **`1.1 ms`**；内嵌 **`449.5 KiB`** Brotli-11 SPA 严格按需异步加载 ECharts 与 Leaflet，首屏秒开。
 - **`UNNEST` 批量原子落盘（写事务 `-85%+`）**：`PositionBatcher` 把高频坐标打包为数组一次写入，显著减少 WAL 写入放大，延长树莓派 SD 卡与 SSD 寿命。
 - **连接池休眠归零与受限运行时**：2-Worker Tokio（`512 KiB` 栈）搭配 `rustls`（零 OpenSSL），车辆休眠 60 秒后连接池自动缩容至 **`0`**。
 - **零堆内存地形直读**：SRTM `.hgt` 瓦片通过 `8 字节` `read_exact_at` 偏移直读，不把整块高程网格加载进内存。

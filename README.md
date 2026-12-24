@@ -46,7 +46,7 @@ Verified against a production PostgreSQL database (`11.27M+` rows in `positions`
 | Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.9.5`) |
 | --- | --- | --- |
 | **Runtime & Binary** | Elixir BEAM VM + Phoenix + external Grafana container | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** static Linux binary (`rustls`, zero OpenSSL, 2-worker Tokio w/ `512 KiB` stack) |
-| **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9** SPA (**`449.3 KiB`**, `460,073 bytes`, lazy-loaded ECharts 6 + Leaflet 1.9) |
+| **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9** SPA (**`449.5 KiB`**, `460,299 bytes`, lazy-loaded ECharts 6 + Leaflet 1.9) |
 | **Memory Footprint** | `~550–650 MB` RSS across containers | **`4.1 MB`** idle / **`11.0 MB`** under heavy 1y dashboard load (`vmmap` measured) |
 | **Idle DB Connections** | Persistent BEAM/Grafana connection pools | **Scale-to-zero** PG pool (`min_connections = 0`, `idle_timeout = 60s` → **`0`** active connections while sleeping) |
 | **Disk Write IOPS** | Per-frame `positions` inserts | `PositionBatcher` **`UNNEST` micro-batches** (15 frames / 5s / state change / `SIGTERM` → **`85%+` fewer write txns**) |
@@ -73,12 +73,12 @@ Application Resident Memory (excluding PostgreSQL)
 
 Frontend Payload (compressed)
   Grafana + Phoenix Assets      ████████████████████  ~300 MB+
-  TeslaMate-RS Brotli-11 SPA    ▏                     449.3 KiB  (lazy-loaded ECharts 6 + Leaflet 1.9 Canvas)
+  TeslaMate-RS Brotli-11 SPA    ▏                     449.5 KiB  (lazy-loaded ECharts 6 + Leaflet 1.9 Canvas)
 ```
 
 Why there is no magic — just less overhead on every path:
 - **Zero IPC & Serialization Hops**: Queries run in-process inside `BEGIN TRANSACTION READ ONLY` with server-side downsampling instead of passing JSON across Phoenix → HTTP → Grafana → Browser.
-- **Zero-Copy Streaming & Caching**: Monotonic `ETag` + `304 Not Modified` + on-the-fly `gzip` serve repeated dashboard opens in **`1.1 ms`**, while the `449.3 KiB` Brotli-11 frontend skips parsing heavy ECharts and Leaflet bundles until a chart or map view opens.
+- **Zero-Copy Streaming & Caching**: Monotonic `ETag` + `304 Not Modified` + on-the-fly `gzip` serve repeated dashboard opens in **`1.1 ms`**, while the `449.5 KiB` Brotli-11 frontend skips parsing heavy ECharts and Leaflet bundles until a chart or map view opens.
 - **Batched Writes (`85%+` Fewer TXNs)**: `PositionBatcher` merges high-frequency frames into single `UNNEST` array inserts instead of one PostgreSQL transaction per second, preserving SD cards and SSD endurance.
 - **Scale-to-Zero & Bounded Runtime**: A fixed 2-worker Tokio runtime (`512 KiB` stack) and `rustls` (zero OpenSSL) let `min_connections = 0` drop database connections to `0` whenever the car sleeps.
 - **Zero-Heap SRTM Elevation**: `8-byte` `read_exact_at` file offsets read cached `.hgt` elevation tiles directly from disk without loading multi-megabyte terrain grids into RAM.
