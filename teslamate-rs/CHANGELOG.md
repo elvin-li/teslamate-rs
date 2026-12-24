@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.4
+
+- **PostgreSQL 19 1-Year Dashboard Speedups & Zero-Wear Idle Tuning**:
+  - `overview.json` panel 4 (`Battery Level`): `123.09 ms / 1,912 reads` → **`0.03 ms / 0 reads`** (`UNION ALL` + bounded subqueries).
+  - `overview.json` panel 22 (`Ø Consumption (gross)`): `1,342.03 ms / 120,977 reads` → **`65.34 ms / 588 reads`** (**20.5× faster, 206× less SSD read**).
+  - `trip.json` panels 10 & 43 (Distance & Cost/Mileage): `273–290 ms / ~55k reads` → **`~4.6 ms / 0 reads`** (**~59× faster**, closed-drive endpoints + open-drive fallback).
+  - `trip.json` panel 42 (`Battery Level & Range`): `2,956.32 ms / 61,142 reads` (`89 MB` disk sort) → **`254.11 ms / 46,278 reads`** (**11.6× faster, 0 MB disk sort**).
+  - `trip.json` panel 6 (Trip Map): `1,084.72 ms / 125,802 reads` → **`324.20 ms / 57,880 reads`** (full streaming GPS preserved on `<14d` spans).
+  - `temperatures.json` panel 5: `535.97 ms / 58,329 reads` → **`281.16 ms / 46,766 reads`** (**1.9× faster**).
+  - `battery-health.json` `MaxCapacity` CTE: `48.88 ms / 3,852 reads` → **`6.58 ms / 36 reads`** (**7.4× faster**).
+  - `get_latest_vehicle_snapshot` `state_row`: `2.71 ms` → **`0.50 ms / 0 reads`**; parallelized `tpms_fut`, `state_fut`, `sw_fut` via `tokio::try_join!`.
+  - Conditional `batcher` wakeup (eliminates idle 1s ticks), exponential terrain backoff (`6h–24h`), relaxed idle WAL writes on `tm_accounts`, and `COALESCE(efficiency, 0.15)` guards for new vehicles.
+- **Frontend Bundle & Runtime Performance (`web`)**:
+  - PurgeCSS `variables: true` cut `style-*.css` from `396.81 kB` (`54.96 kB` gz) to **`222.99 kB` (`37.49 kB` gz)** (**-43.8% raw / -31.8% gz**).
+  - Lazy-loaded Leaflet 1.9 (`OsmMapImpl` `8.10 kB` chunk → `leaflet` `149.72 kB`) with chunk-load retry UI and restored `jumpThresh = 0.05` live-pan behavior.
+  - Eliminated per-point tooltip closure allocations in `XyChartPanel.tsx`, memoized `ShareCardModal`, added race/unmount guards to `JourneysView` & `SettingsView`, fixed shared Y-axis negative value clipping in `TimeSeriesPanel`, preserved TOU drafts on geofence creation errors, formatted `JourneysView` timestamps in local timezone, and displayed imperial `ft` elevation on `HomeView`.
+- **Security, Auth, Backup & Concurrency Hardening**:
+  - `grafana_security.rs`: fixed `\r` line-comment smuggling, non-ASCII dollar-quote tags, non-ASCII-prefixed `E'...'` literals, `SHOW` safe allowlist, and expanded system catalog/function blocklist.
+  - `mcp.rs` & `web.rs`: enforced MCP authentication and `device_tokens_enabled` **before** JSON body deserialization (`401`/`403` instead of `422`), hardened CSRF against non-UTF-8 `Origin`/`Sec-Fetch-Site` and spoofed leftmost `X-Forwarded-*`, refused to overwrite unreadable cloud backup configs on `PUT`, and verified `pairing_redeem` uses rightmost `X-Forwarded-For` across multiple headers.
+  - `actor.rs`, `token_manager.rs`, `machine.rs`: added `reconcile_lock`, exponential `batch_flush_backoff_until` (eliminates 0ms busy-spin on transient DB errors), unified `spawn_stream_for_account` helper, rejected disabled/deleted accounts during emergency token journal replay while preserving `updated_at` on metadata-only updates, and emitted `CancelUpdate` on `Updating` → `Asleep`/`Offline`.
+  - `backup.rs`, `cloud_backup.rs`, `analytics.rs`, `extensions.rs`, `tariffs.rs`, `srtm.rs`: TOCTOU-safe `open_regular_readonly`, `create_new(true)` temp backups, `.dump` (`PGDMP`) verify, Google Drive pagination cycle/page/byte caps, DoS year bounds, `to_regclass` guards on optional `tm_*` tables, 732-day TOU loop cap, checked `Decimal` arithmetic, and `+90/+180` SRTM floor clamp.
+  - Deployment scripts: `scripts/backup.sh` & `scripts/doctor.sh` switched to mode-`0600` `PGPASSFILE` with password-stripped URIs (IPv6, Unix socket, SSL params, zero `ps` argv leak); `teslamate-rs/rootfs/run.sh` tracks temporary `SUPERUSER` until exit; read-only container default dashboards path moved to `/backups/dashboards`; `setup-postgres.sh` preserves existing `ENCRYPTION_KEY` unless `--encryption-key` is explicitly passed and comments out stale `DATABASE_URL`; `install-binary.sh` adapts `ProtectHome` & `WorkingDirectory`; `run-macos.sh` supports repo-local `.env` and `PATH` binary fallback.
+- **Docs & Test Coverage**:
+  - Updated `README.md`, `README.zh-CN.md`, `docs/FAQ.md`, `docs/FAQ.zh-CN.md`, and `teslamate-rs/DOCS.md` (`14` `tm_*` tables, `DATABASE_POOL_SIZE` default `6`, `HTTP_UNIX_SOCKET` / `TRUST_PROXY_HEADERS`, HA Add-on SSL/auth options, exact `460,073 B` / `449.3 KiB` Brotli-11 size).
+  - Added regression tests covering SQL sandbox bypasses, MCP auth-before-parse, CSRF/WS origin guards, `VerifiedTokenCache` TTL/clear, token expiry & emergency journal roundtrip, MQTT clearing & malformed payloads, backup zero-byte/corrupt-gzip/symlink/PGDMP checks, delayed stream frames, year/TOU/SRTM bounds.
+
 ## 0.9.3
 
 - **Upstream TeslaMate `v4.6.0` Full Parity (`UPSTREAM_COMMIT` @ `4599ea59`, 109 Ecto Migrations)**:
