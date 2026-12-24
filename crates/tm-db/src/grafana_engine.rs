@@ -2280,7 +2280,7 @@ async fn execute_drive_details_all_fast(
             "SELECT count(*)::bigint, min(d.start_km)::float8, max(d.end_km)::float8, \
              COALESCE(sum(d.distance), 0)::float8, \
              COALESCE(sum(extract(epoch FROM d.end_date - d.start_date)), 0)::float8, \
-             COALESCE(sum({range_expr} * c.efficiency), 0)::float8, \
+             COALESCE(sum({range_expr} * COALESCE(c.efficiency, 0.15)), 0)::float8, \
              COALESCE(sum(d.ascent), 0)::bigint, \
              COALESCE(sum(d.descent), 0)::bigint, \
              COALESCE(sum(GREATEST(COALESCE(d.end_position_id, 0)::bigint - COALESCE(d.start_position_id, 0)::bigint, 0)), 0)::bigint \
@@ -2832,13 +2832,13 @@ fn drive_details_all_sql(panel_id: i64) -> Option<&'static str> {
             "SELECT convert_km(sum(distance)::numeric, '$length_unit') AS \"$length_unit\" FROM drives d WHERE d.car_id = $car_id AND $__timeFilter(d.start_date) AND d.end_date IS NOT NULL",
         ),
         12 => Some(
-            "SELECT sum((start_${preferred_range}_range_km - end_${preferred_range}_range_km) * car.efficiency) FROM drives d JOIN cars car ON car.id = d.car_id WHERE d.car_id = $car_id AND $__timeFilter(d.start_date) AND d.end_date IS NOT NULL",
+            "SELECT sum((start_${preferred_range}_range_km - end_${preferred_range}_range_km) * COALESCE(car.efficiency, 0.15)) FROM drives d JOIN cars car ON car.id = d.car_id WHERE d.car_id = $car_id AND $__timeFilter(d.start_date) AND d.end_date IS NOT NULL",
         ),
         40 => Some(
             "WITH data AS (SELECT p.power, extract(epoch FROM p.date - lag(p.date) OVER (PARTITION BY p.drive_id ORDER BY p.date)) AS seconds FROM positions p WHERE p.car_id = $car_id AND p.drive_id IS NOT NULL AND $__timeFilter(p.date) AND p.power < 0) SELECT COALESCE(sum(power * (seconds / 3600.0)) * -1, 0) FROM data WHERE seconds IS NOT NULL AND seconds > 0 AND seconds < 5",
         ),
         18 => Some(
-            "SELECT sum((start_${preferred_range}_range_km - end_${preferred_range}_range_km) * car.efficiency * 1000) / NULLIF(convert_km(sum(distance)::numeric, '$length_unit'), 0) AS \"$length_unit\" FROM drives d JOIN cars car ON car.id = d.car_id WHERE d.car_id = $car_id AND $__timeFilter(d.start_date) AND d.end_date IS NOT NULL",
+            "SELECT sum((start_${preferred_range}_range_km - end_${preferred_range}_range_km) * COALESCE(car.efficiency, 0.15) * 1000) / NULLIF(convert_km(sum(distance)::numeric, '$length_unit'), 0) AS \"$length_unit\" FROM drives d JOIN cars car ON car.id = d.car_id WHERE d.car_id = $car_id AND $__timeFilter(d.start_date) AND d.end_date IS NOT NULL",
         ),
         _ => None,
     }

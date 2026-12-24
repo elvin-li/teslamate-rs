@@ -747,6 +747,37 @@ async fn run_vehicle_actor(
     let mut last_broadcast_summary = Some(summary.clone());
     let mut batch_flush_failures: u32 = 0;
     let mut batch_flush_backoff_until: Option<tokio::time::Instant> = None;
+    let stream_tag = if app.config.tesla_wss_use_vin {
+        car.vin.clone()
+    } else {
+        car.vid.to_string()
+    };
+    let spawn_stream_for_account = |account_id: i32,
+                                    stream_gen: &mut u64,
+                                    stream_task: &mut Option<(watch::Sender<bool>, JoinHandle<()>)>,
+                                    stream_account_id: &mut Option<i32>,
+                                    machine_state: &mut VehicleState,
+                                    reset_blind: bool| {
+        *stream_gen = stream_gen.wrapping_add(1);
+        stop_stream_handle(stream_task.take());
+        machine_state.stream_connected = false;
+        if reset_blind {
+            machine_state.stream_blind = None;
+            machine_state.stream_heard_at_ms = Some(now_ms());
+        }
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let jh = tokio::spawn(run_stream_supervisor(
+            Arc::clone(&app),
+            car.id,
+            account_id,
+            stream_tag.clone(),
+            *stream_gen,
+            stream_tx.clone(),
+            stop_rx,
+        ));
+        *stream_account_id = Some(account_id);
+        *stream_task = Some((stop_tx, jh));
+    };
     app.summaries
         .write()
         .await
@@ -979,28 +1010,18 @@ async fn run_vehicle_actor(
                             )
                             && let Some(binding) = app.car_bindings.read().await.get(&car.id).cloned()
                         {
-                            let tag = if app.config.tesla_wss_use_vin {
-                                car.vin.clone()
-                            } else {
-                                car.vid.to_string()
-                            };
-                            stream_gen = stream_gen.wrapping_add(1);
-                            let (stop_tx, stop_rx) = watch::channel(false);
-                            let jh = tokio::spawn(run_stream_supervisor(
-                                Arc::clone(&app),
-                                car.id,
+                            spawn_stream_for_account(
                                 binding.account_id,
-                                tag,
-                                stream_gen,
-                                stream_tx.clone(),
-                                stop_rx,
-                            ));
+                                &mut stream_gen,
+                                &mut stream_task,
+                                &mut stream_account_id,
+                                &mut machine_state,
+                                false,
+                            );
                             machine_state.stream_active = true;
                             if machine_state.stream_heard_at_ms.is_none() {
                                 machine_state.stream_heard_at_ms = Some(now_ms());
                             }
-                            stream_account_id = Some(binding.account_id);
-                            stream_task = Some((stop_tx, jh));
                         }
                     }
                     CarActorCmd::AccountUpdated => {
@@ -1012,56 +1033,19 @@ async fn run_vehicle_actor(
                         if stream_task.is_some() {
                             let new_binding = app.car_bindings.read().await.get(&car.id).cloned();
                             match new_binding {
-                                Some(b) if stream_account_id != Some(b.account_id) => {
-                                    stream_gen = stream_gen.wrapping_add(1);
-                                    stop_stream_handle(stream_task.take());
-                                    let tag = if app.config.tesla_wss_use_vin {
-                                        car.vin.clone()
-                                    } else {
-                                        car.vid.to_string()
-                                    };
-                                    machine_state.stream_connected = false;
-                                    machine_state.stream_blind = None;
-                                    machine_state.stream_heard_at_ms = Some(now_ms());
-                                    let (stop_tx, stop_rx) = watch::channel(false);
-                                    let jh = tokio::spawn(run_stream_supervisor(
-                                        Arc::clone(&app),
-                                        car.id,
-                                        b.account_id,
-                                        tag,
-                                        stream_gen,
-                                        stream_tx.clone(),
-                                        stop_rx,
-                                    ));
-                                    stream_account_id = Some(b.account_id);
-                                    stream_task = Some((stop_tx, jh));
-                                }
                                 Some(b)
-                                    if machine_state.stream_blind
-                                        == Some(StreamBlindReason::TokensExpired) =>
+                                    if stream_account_id != Some(b.account_id)
+                                        || machine_state.stream_blind
+                                            == Some(StreamBlindReason::TokensExpired) =>
                                 {
-                                    stream_gen = stream_gen.wrapping_add(1);
-                                    stop_stream_handle(stream_task.take());
-                                    let tag = if app.config.tesla_wss_use_vin {
-                                        car.vin.clone()
-                                    } else {
-                                        car.vid.to_string()
-                                    };
-                                    machine_state.stream_connected = false;
-                                    machine_state.stream_blind = None;
-                                    machine_state.stream_heard_at_ms = Some(now_ms());
-                                    let (stop_tx, stop_rx) = watch::channel(false);
-                                    let jh = tokio::spawn(run_stream_supervisor(
-                                        Arc::clone(&app),
-                                        car.id,
+                                    spawn_stream_for_account(
                                         b.account_id,
-                                        tag,
-                                        stream_gen,
-                                        stream_tx.clone(),
-                                        stop_rx,
-                                    ));
-                                    stream_account_id = Some(b.account_id);
-                                    stream_task = Some((stop_tx, jh));
+                                        &mut stream_gen,
+                                        &mut stream_task,
+                                        &mut stream_account_id,
+                                        &mut machine_state,
+                                        true,
+                                    );
                                 }
                                 None => {
                                     stream_gen = stream_gen.wrapping_add(1);
@@ -1368,25 +1352,14 @@ async fn run_vehicle_actor(
                             machine_state.stream_heard_at_ms = None;
                         } else if stream_task.is_none() {
                             if let Some(binding) = app.car_bindings.read().await.get(&car.id).cloned() {
-                                let tag = if app.config.tesla_wss_use_vin {
-                                    car.vin.clone()
-                                } else {
-                                    car.vid.to_string()
-                                };
-                                stream_gen = stream_gen.wrapping_add(1);
-                                machine_state.stream_connected = false;
-                                let (stop_tx, stop_rx) = watch::channel(false);
-                                let jh = tokio::spawn(run_stream_supervisor(
-                                    Arc::clone(&app),
-                                    car.id,
+                                spawn_stream_for_account(
                                     binding.account_id,
-                                    tag,
-                                    stream_gen,
-                                    stream_tx.clone(),
-                                    stop_rx,
-                                ));
-                                stream_account_id = Some(binding.account_id);
-                                stream_task = Some((stop_tx, jh));
+                                    &mut stream_gen,
+                                    &mut stream_task,
+                                    &mut stream_account_id,
+                                    &mut machine_state,
+                                    false,
+                                );
                             } else {
                                 machine_state.stream_active = false;
                                 machine_state.stream_connected = false;

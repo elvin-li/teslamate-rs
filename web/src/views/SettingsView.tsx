@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   accountsApi,
   api,
@@ -168,12 +168,21 @@ export function SettingsView({
     fetchImportStatus().then(setImp).catch(() => {});
   }, []);
 
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
   async function refreshAdvanced() {
     const [gl, cc, csStatus] = await Promise.all([
       grafanaApi.list().catch(() => []),
       cloudBackupApi.getConfig().catch(() => null),
       cloudBackupApi.status().catch(() => null),
     ]);
+    if (!aliveRef.current) return;
     setGfList(gl);
     if (cc) {
       setCloudCfg(cc);
@@ -200,7 +209,9 @@ export function SettingsView({
       });
     }
     if (csStatus) setCloudProg(csStatus);
-    cloudBackupApi.snapshots().then(setCloudSnaps).catch(() => {});
+    cloudBackupApi.snapshots().then((s) => {
+      if (aliveRef.current) setCloudSnaps(s);
+    }).catch(() => {});
   }
 
   useEffect(() => {
@@ -211,32 +222,40 @@ export function SettingsView({
 
   useEffect(() => {
     if (!cloudProg?.running) return;
+    let alive = true;
     const t = window.setInterval(() => {
       cloudBackupApi
         .status()
         .then((st) => {
+          if (!alive) return;
           setCloudProg(st);
           if (!st.running) {
-            cloudBackupApi.snapshots().then(setCloudSnaps).catch(() => {});
+            cloudBackupApi.snapshots().then((s) => {
+              if (alive) setCloudSnaps(s);
+            }).catch(() => {});
           }
         })
         .catch(() => {});
     }, 1500);
-    return () => clearInterval(t);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
   }, [cloudProg?.running]);
 
   async function saveGlobal(patch: Partial<GlobalSettings>) {
     const prev = gs;
-    const next = { ...gs, ...patch };
-    setGs(next);
+    setGs((cur) => ({ ...cur, ...patch }));
     setMsg(null);
     try {
       await api.updateSettings(patch);
       await onUpdated();
-      setMsg('Settings updated.');
+      if (aliveRef.current) setMsg('Settings updated.');
     } catch (e: any) {
-      setGs(prev);
-      setMsg(e?.message || String(e));
+      if (aliveRef.current) {
+        setGs((cur) => ({ ...cur, ...prev }));
+        setMsg(e?.message || String(e));
+      }
     }
   }
 

@@ -3445,7 +3445,17 @@ async fn cloud_config_put(
     Json(patch): Json<CloudBackupConfigPatch>,
 ) -> ApiRes<MaskedCloudBackupConfig> {
     let dir = cloud_cfg_dir(&state)?;
-    let mut cfg = load_cloud_config(dir, state.vault.as_ref()).unwrap_or_default();
+    let cfg_path = dir.join(".cloud_backup_config.enc");
+    let mut cfg = if cfg_path.exists() {
+        load_cloud_config(dir, state.vault.as_ref()).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("refusing to overwrite unreadable existing cloud config: {e}"),
+            )
+        })?
+    } else {
+        load_cloud_config(dir, state.vault.as_ref()).unwrap_or_default()
+    };
     cfg.apply_patch(patch);
     save_cloud_config(dir, state.vault.as_ref(), &cfg)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;

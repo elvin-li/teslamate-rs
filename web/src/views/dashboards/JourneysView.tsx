@@ -29,6 +29,18 @@ interface Props {
   onOpenDrive: (driveId: number) => void;
 }
 
+function fmtLocalIso(raw: string | null | undefined, dateOnly = false): string {
+  if (!raw) return '';
+  const hasTz = /[zZ]|[+-]\d{2}:\d{2}$/.test(raw);
+  const d = new Date(hasTz ? raw : `${raw.replace(' ', 'T')}Z`);
+  if (!Number.isFinite(d.getTime())) {
+    return dateOnly ? raw.slice(0, 10) : raw.slice(0, 16).replace('T', ' ');
+  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const ymd = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return dateOnly ? ymd : `${ymd} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function fmtDur(min: number, lang: Lang): string {
   const h = Math.floor(min / 60);
   const m = min % 60;
@@ -168,7 +180,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
         { label: lang === 'zh' ? '行程段数' : 'Legs', value: String(j.drive_count) },
       ],
       footerLeft: `TeslaMate-RS · ${carName}`,
-      footerRight: (j.start_date || '').slice(0, 10),
+      footerRight: fmtLocalIso(j.start_date, true),
     };
     setShareState({ data, filename: `journey-${j.id}.png` });
   }
@@ -288,7 +300,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                           )}
                         </div>
                         <div class="is-size-7 has-text-grey mt-1">
-                          {(j.start_date || '').slice(0, 16).replace('T', ' ')} · {j.start_address || '—'} → {j.end_address || '—'}
+                          {fmtLocalIso(j.start_date)} · {j.start_address || '—'} → {j.end_address || '—'}
                         </div>
                       </div>
                       <div class="is-flex is-align-items-center is-flex-wrap-wrap" style={{ gap: '0.6rem' }}>
@@ -360,7 +372,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                                   {leg.start_address || '—'} → {leg.end_address || '—'}
                                 </span>
                                 <span class="tm-activity-meta is-tabular">
-                                  #{leg.drive_id} · {leg.start_date.slice(0, 16).replace('T', ' ')} · {leg.duration_min} min
+                                  #{leg.drive_id} · {fmtLocalIso(leg.start_date)} · {leg.duration_min} min
                                 </span>
                               </div>
                               <div class="tm-activity-right is-tabular">
@@ -528,7 +540,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                           }
                         />
                         <span class="is-tabular">
-                          #{d.drive_id} · {d.start_date.slice(0, 16).replace('T', ' ')} · {d.distance != null ? `${Number(d.distance).toFixed(1)} ${uLen}` : '—'} · {d.start_address || '—'} → {d.end_address || '—'}
+                          #{d.drive_id} · {fmtLocalIso(d.start_date)} · {d.distance != null ? `${Number(d.distance).toFixed(1)} ${uLen}` : '—'} · {d.start_address || '—'} → {d.end_address || '—'}
                         </span>
                       </label>
                     );

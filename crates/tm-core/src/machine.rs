@@ -86,6 +86,7 @@ fn close_pending_activities(state: &mut VehicleState, effects: &mut Effects) {
     if let Some(cid) = state.active_charging_id.take() {
         effects.push(Effect::CompleteCharging { charging_id: cid });
     }
+    state.active_update_id = None;
 }
 
 /// Pure, deterministic, zero-I/O vehicle telemetry state machine.

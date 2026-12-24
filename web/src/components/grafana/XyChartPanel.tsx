@@ -44,17 +44,69 @@ function resolveFrameBySpec(
   );
 }
 
-type LazyMetaFn = () => { label: string; text: string }[];
+type FrameMetaDesc = {
+  kind: 'frame';
+  frame: any;
+  labels: string[];
+  configs: any[];
+};
+
+type TableMetaDesc = {
+  kind: 'table';
+  table: any;
+  labels: string[];
+  configs: any[];
+};
+
+type PointMetaRef =
+  | { desc: FrameMetaDesc; rowIdx: number }
+  | { desc: TableMetaDesc; rowRef: any[] };
+
+function resolvePointMeta(
+  metaRef: PointMetaRef,
+  settings: any,
+  lang: any
+): { label: string; text: string }[] {
+  if (metaRef.desc.kind === 'frame') {
+    const { frame, labels, configs } = metaRef.desc;
+    const rowIdx = (metaRef as { desc: FrameMetaDesc; rowIdx: number }).rowIdx;
+    const out: { label: string; text: string }[] = [];
+    for (let idx = 0; idx < frame.columns.length; idx++) {
+      const col = frame.columns[idx];
+      if (col.name.endsWith('_id') || col.name.endsWith('_ts')) continue;
+      const cfc = configs[idx];
+      const u = cfc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
+      out.push({
+        label: labels[idx],
+        text: formatGrafanaValue(frame.cols[idx]?.[rowIdx], u, cfc.decimals, settings, cfc.mappings, lang),
+      });
+    }
+    return out;
+  }
+  const { table, labels, configs } = metaRef.desc;
+  const rowRef = (metaRef as { desc: TableMetaDesc; rowRef: any[] }).rowRef;
+  return table.columns.map((_: any, idx: number) => ({
+    label: labels[idx],
+    text: formatGrafanaValue(
+      rowRef[idx],
+      configs[idx].unit,
+      configs[idx].decimals,
+      settings,
+      configs[idx].mappings,
+      lang
+    ),
+  }));
+}
 
 function buildPointItem(
   xv: number,
   yv: number,
-  getMeta: LazyMetaFn,
+  metaRef: PointMetaRef,
   ptColor?: string
 ) {
   return {
     value: [xv, yv],
-    getMeta,
+    metaRef,
     ...(ptColor ? { itemStyle: { color: ptColor } } : {}),
   };
 }
@@ -102,7 +154,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         const colorName = resolveMatcherName(sOpt?.color);
         let yFc: ResolvedFieldConfig;
         let xFc: ResolvedFieldConfig;
-        const rawRows: { xv: number; yv: number; cv?: number; getMeta: LazyMetaFn }[] = [];
+        const rawRows: { xv: number; yv: number; cv?: number; metaRef: PointMetaRef }[] = [];
 
         if (frameMatch) {
           const xi = frameMatch.columns.findIndex((c) => c.name === xName);
@@ -123,6 +175,12 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           const colLabels = frameMatch.columns.map(
             (c, idx) => resolveColLabel(colConfigsInFrame[idx], c.name, lang) || c.name
           );
+          const metaDesc: FrameMetaDesc = {
+            kind: 'frame',
+            frame: frameMatch,
+            labels: colLabels,
+            configs: colConfigsInFrame,
+          };
 
           for (let r = 0; r < frameMatch.row_count; r++) {
             const xvRaw = frameMatch.cols[xi]?.[r];
@@ -133,20 +191,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
             if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
             const cvRaw = ci >= 0 ? Number(frameMatch.cols[ci]?.[r]) : undefined;
             const cv = cvRaw != null && Number.isFinite(cvRaw) ? cvRaw : undefined;
-            const rowIdx = r;
-            const getMeta: LazyMetaFn = () =>
-              frameMatch.columns
-                .map((col, idx) => {
-                  if (col.name.endsWith('_id') || col.name.endsWith('_ts')) return null;
-                  const cfc = colConfigsInFrame[idx];
-                  const u = cfc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
-                  return {
-                    label: colLabels[idx],
-                    text: formatGrafanaValue(frameMatch.cols[idx]?.[rowIdx], u, cfc.decimals, settings, cfc.mappings, lang),
-                  };
-                })
-                .filter((x): x is { label: string; text: string } => x !== null);
-            rawRows.push({ xv, yv, cv, getMeta });
+            rawRows.push({ xv, yv, cv, metaRef: { desc: metaDesc, rowIdx: r } });
           }
         } else {
           const xi = table.columns.findIndex((c) => c.name === xName);
@@ -163,6 +208,12 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           const colLabels = table.columns.map(
             (c, idx) => resolveColLabel(colConfigs[idx], c.name, lang) || c.name
           );
+          const metaDesc: TableMetaDesc = {
+            kind: 'table',
+            table,
+            labels: colLabels,
+            configs: colConfigs,
+          };
           for (const r of table.rows) {
             if (r[xi] == null || r[yi] == null) continue;
             const xv = Number(r[xi]);
@@ -170,20 +221,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
             if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
             const cvRaw = ci >= 0 ? Number(r[ci]) : undefined;
             const cv = cvRaw != null && Number.isFinite(cvRaw) ? cvRaw : undefined;
-            const rowRef = r;
-            const getMeta: LazyMetaFn = () =>
-              table.columns.map((_, idx) => ({
-                label: colLabels[idx],
-                text: formatGrafanaValue(
-                  rowRef[idx],
-                  colConfigs[idx].unit,
-                  colConfigs[idx].decimals,
-                  settings,
-                  colConfigs[idx].mappings,
-                  lang
-                ),
-              }));
-            rawRows.push({ xv, yv, cv, getMeta });
+            rawRows.push({ xv, yv, cv, metaRef: { desc: metaDesc, rowRef: r } });
           }
         }
 
@@ -216,7 +254,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
             const ratio = (rawV - cMin) / (cMax - cMin);
             ptColor = interpolateRdYlGr(isReverseRamp ? ratio : 1 - ratio, theme.isDark);
           }
-          return buildPointItem(row.xv, row.yv, row.getMeta, ptColor);
+          return buildPointItem(row.xv, row.yv, row.metaRef, ptColor);
         });
 
         const baseColor =
@@ -271,24 +309,17 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         const yc = numCols[1];
         if (!yAxisFc) yAxisFc = yc.fc;
         const pts: any[] = [];
+        const metaDesc: FrameMetaDesc = {
+          kind: 'frame',
+          frame: f,
+          labels: frameLabels,
+          configs: frameConfigs,
+        };
         for (let r = 0; r < f.row_count; r++) {
           const xv = Number(f.cols[xCol.idx]?.[r]);
           const yv = Number(f.cols[yc.idx]?.[r]);
           if (Number.isFinite(xv) && Number.isFinite(yv)) {
-            const rowIdx = r;
-            const getMeta: LazyMetaFn = () =>
-              f.columns
-                .map((col, idx) => {
-                  if (col.name.endsWith('_id') || col.name.endsWith('_ts')) return null;
-                  const cfc = frameConfigs[idx];
-                  const u = cfc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
-                  return {
-                    label: frameLabels[idx],
-                    text: formatGrafanaValue(f.cols[idx]?.[rowIdx], u, cfc.decimals, settings, cfc.mappings, lang),
-                  };
-                })
-                .filter((x): x is { label: string; text: string } => x !== null);
-            pts.push(buildPointItem(xv, yv, getMeta));
+            pts.push(buildPointItem(xv, yv, { desc: metaDesc, rowIdx: r }));
           }
         }
         const isLine =
@@ -333,7 +364,9 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           lineStyle: { type: 'dashed', color: theme.grid },
         },
         formatter: (p: any) => {
-          const meta: { label: string; text: string }[] | undefined = typeof p?.data?.getMeta === "function" ? p.data.getMeta() : p?.data?.meta;
+          const meta: { label: string; text: string }[] | undefined = p?.data?.metaRef
+            ? resolvePointMeta(p.data.metaRef, settings, lang)
+            : p?.data?.meta;
           if (meta && meta.length > 0) {
             return [
               `<div style="font-weight:600;margin-bottom:4px">${escHtml(p.seriesName)}</div>`,

@@ -331,12 +331,23 @@ EOF
 
   sed -e "s|^EnvironmentFile=.*|EnvironmentFile=${ENV_FILE}|" \
       -e "s|^ExecStart=.*|ExecStart=${BIN_DIR}/teslamate-rs|" \
+      -e "s|^WorkingDirectory=.*|WorkingDirectory=${DATA_DIR}|" \
       "$UNIT_SRC" > "${TMP_DIR}/teslamate-rs.service.rendered"
 
-  if [ "$DATA_DIR" != "/var/lib/teslamate" ]; then
-    printf '%s\n' "" "# Extra ReadWritePaths inserted for custom --data-dir" >/dev/null
-    awk -v d="$DATA_DIR" '
-      /^ProtectSystem=strict$/ { print; print "ReadWritePaths=" d; next }
+  PROTECT_HOME_MODE="true"
+  case "$DATA_DIR" in
+    /home/*|/root/*) PROTECT_HOME_MODE="false" ;;
+  esac
+  if [ "$PROTECT_HOME_MODE" = "true" ]; then
+    case "$BIN_DIR" in
+      /home/*|/root/*) PROTECT_HOME_MODE="read-only" ;;
+    esac
+  fi
+
+  if [ "$DATA_DIR" != "/var/lib/teslamate" ] || [ "$PROTECT_HOME_MODE" != "true" ]; then
+    awk -v d="$DATA_DIR" -v ph="$PROTECT_HOME_MODE" '
+      /^ProtectSystem=strict$/ { print; if (d != "/var/lib/teslamate") print "ReadWritePaths=" d; next }
+      /^ProtectHome=/ { print "ProtectHome=" ph; next }
       { print }
     ' "${TMP_DIR}/teslamate-rs.service.rendered" > "${TMP_DIR}/teslamate-rs.service.final"
   else
