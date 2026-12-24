@@ -300,7 +300,7 @@ pub async fn update_account_sync_status(
              WHERE id = $1
                AND (last_error IS DISTINCT FROM $2
                     OR last_synced_at IS NULL
-                    OR last_synced_at < NOW() AT TIME ZONE 'UTC' - INTERVAL '15 minutes')",
+                    OR last_synced_at < NOW() AT TIME ZONE 'UTC' - INTERVAL '24 hours')",
         )
         .bind(id)
         .bind(last_error)
@@ -369,7 +369,7 @@ pub async fn upsert_car_account_binding(
          SET remote_eid = EXCLUDED.remote_eid,
              last_seen_at = EXCLUDED.last_seen_at
          WHERE private.tm_car_accounts.remote_eid IS DISTINCT FROM EXCLUDED.remote_eid
-            OR private.tm_car_accounts.last_seen_at < EXCLUDED.last_seen_at - INTERVAL '6 hours'",
+            OR private.tm_car_accounts.last_seen_at < EXCLUDED.last_seen_at - INTERVAL '7 days'",
     )
     .bind(car_id)
     .bind(account_id)

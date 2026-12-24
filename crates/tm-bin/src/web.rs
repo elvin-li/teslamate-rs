@@ -503,14 +503,35 @@ async fn compress_api_json(req: Request, next: Next) -> Response {
         return res;
     }
 
+    const MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
     let body = std::mem::replace(res.body_mut(), Body::empty());
-    let Ok(raw) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "response body exceeded compression limit",
-        )
-            .into_response();
-    };
+    let mut body_stream = body.into_data_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk_res) = futures_util::StreamExt::next(&mut body_stream).await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to read response body",
+                )
+                    .into_response();
+            }
+        };
+        if buf.len().saturating_add(chunk.len()) > MAX_COMPRESS_BYTES {
+            // Exceeds compression cap: stream the prefix + current chunk + remainder uncompressed
+            // instead of returning HTTP 500 on a valid large JSON response.
+            let prefix = Bytes::from(buf);
+            let combined = futures_util::StreamExt::chain(
+                stream::iter([Ok::<Bytes, axum::Error>(prefix), Ok(chunk)]),
+                body_stream,
+            );
+            *res.body_mut() = Body::from_stream(combined);
+            return res;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let raw = Bytes::from(buf);
     if raw.len() < 1024 {
         *res.body_mut() = Body::from(raw);
         return res;

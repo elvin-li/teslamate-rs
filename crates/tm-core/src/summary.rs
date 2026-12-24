@@ -4,7 +4,7 @@ use crate::types::{VehicleDataSnapshot, VehicleState};
 
 /// Complete vehicle telemetry & state snapshot broadcast to MQTT and `/ws/live`.
 /// Field names match upstream `TeslaMate.Mqtt.PubSub.VehicleSubscriber` `@simple_values`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VehicleSummary {
     pub car_id: i16,
     pub vin: String,

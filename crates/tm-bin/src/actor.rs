@@ -697,8 +697,6 @@ async fn run_vehicle_actor(
     };
     let mut store_pos_interval = tokio::time::interval(Duration::from_secs(300));
     store_pos_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut batch_tick = tokio::time::interval(Duration::from_secs(1));
-    batch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Hydrate summary from indexed DB snapshot so sleeping vehicles display immediately on boot
     let mut hydrated_state: Option<String> = None;
@@ -744,6 +742,7 @@ async fn run_vehicle_actor(
 
     // Publish initial summary (and MQTT initial retained snapshot if online)
     let mut hydrated_consumed = false;
+    let mut last_broadcast_summary = Some(summary.clone());
     app.summaries
         .write()
         .await
@@ -754,6 +753,15 @@ async fn run_vehicle_actor(
 
     loop {
         let mut pending_events: Vec<InputEvent> = Vec::new();
+        let next_batch_deadline = if !pending_close_drives.is_empty()
+            || !pending_complete_charges.is_empty()
+        {
+            Some(tokio::time::Instant::now() + Duration::from_secs(2))
+        } else {
+            batcher
+                .next_flush_deadline()
+                .map(tokio::time::Instant::from_std)
+        };
 
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -776,7 +784,12 @@ async fn run_vehicle_actor(
             _ = store_pos_interval.tick() => {
                 pending_events.push(InputEvent::StorePositionTick);
             }
-            _ = batch_tick.tick() => {
+            _ = async {
+                match next_batch_deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 if batcher.should_flush(Instant::now())
                     && let Err(e) = batcher.flush().await
                 {
@@ -1616,17 +1629,20 @@ async fn run_vehicle_actor(
                         let _ = cancel_update(&app.pool, update_id).await;
                     }
                     Effect::BroadcastSummary => {
-                        app.summaries
-                            .write()
-                            .await
-                            .insert(car.id, summary.clone());
-                        if app.ws_tx.receiver_count() > 0
-                            && let Ok(json) = serde_json::to_string(&summary)
-                        {
-                            let _ = app.ws_tx.send(json);
-                        }
-                        if let Some(ref tx) = app.mqtt_tx {
-                            let _ = tx.try_send(summary.clone());
+                        if last_broadcast_summary.as_ref() != Some(&summary) {
+                            last_broadcast_summary = Some(summary.clone());
+                            app.summaries
+                                .write()
+                                .await
+                                .insert(car.id, summary.clone());
+                            if app.ws_tx.receiver_count() > 0
+                                && let Ok(json) = serde_json::to_string(&summary)
+                            {
+                                let _ = app.ws_tx.send(json);
+                            }
+                            if let Some(ref tx) = app.mqtt_tx {
+                                let _ = tx.try_send(summary.clone());
+                            }
                         }
                         if matches!(
                             machine_state.phase,
@@ -1645,11 +1661,13 @@ async fn run_vehicle_actor(
                                 }
                                 Some((base_soc, base_dt)) => {
                                     let drop_pct = (base_soc - cur_soc) as f64;
-                                    let prefs = app.feature_prefs.read().await.clone();
-                                    if prefs.web_push_enabled
-                                        && prefs.push_on_parking_drain
-                                        && drop_pct >= prefs.push_parking_drain_pct
-                                    {
+                                    let should_push = drop_pct > 0.0 && {
+                                        let prefs = app.feature_prefs.read().await;
+                                        prefs.web_push_enabled
+                                            && prefs.push_on_parking_drain
+                                            && drop_pct >= prefs.push_parking_drain_pct
+                                    };
+                                    if should_push {
                                         let dedup_key = format!(
                                             "drain:{}:{}",
                                             car.id,

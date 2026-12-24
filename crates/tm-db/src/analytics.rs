@@ -2479,7 +2479,7 @@ pub async fn get_home_summary_ext(
                     (CASE $5::preferred_range
                         WHEN 'ideal' THEN d.start_ideal_range_km - d.end_ideal_range_km
                         WHEN 'rated' THEN d.start_rated_range_km - d.end_rated_range_km
-                     END) * c.efficiency
+                     END) * COALESCE(c.efficiency, 0.15)
                 )::float8, 0.0) AS total_consumption_kwh
              FROM public.drives d
              JOIN public.cars c ON c.id = d.car_id
@@ -2523,7 +2523,7 @@ pub async fn get_home_summary_ext(
                 ((CASE $5::preferred_range
                     WHEN 'ideal' THEN d.start_ideal_range_km - d.end_ideal_range_km
                     WHEN 'rated' THEN d.start_rated_range_km - d.end_rated_range_km
-                  END) * c.efficiency)::float8 AS consumption_kwh,
+                  END) * COALESCE(c.efficiency, 0.15))::float8 AS consumption_kwh,
                 COALESCE(sg.name, CONCAT_WS(', ', COALESCE(sa.name, nullif(CONCAT_WS(' ', sa.road, sa.house_number), '')), COALESCE(sa.city, sa.neighbourhood))) AS start_address,
                 COALESCE(eg.name, CONCAT_WS(', ', COALESCE(ea.name, nullif(CONCAT_WS(' ', ea.road, ea.house_number), '')), COALESCE(ea.city, ea.neighbourhood))) AS end_address
              FROM public.drives d

@@ -577,13 +577,23 @@ async fn run_terrain_worker(
         _ = tokio::time::sleep(Duration::from_secs(5)) => {}
     }
 
+    let mut consecutive_failures = 0u32;
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
-        if run_terrain_pass(&pool, &http, &srtm, &shutdown_rx).await {
+        let outcome = run_terrain_pass(&pool, &http, &srtm, &shutdown_rx).await;
+        if outcome.updated_any {
             grafana.cache.clear().await;
         }
+        let sleep_secs = if outcome.had_failure {
+            let secs = (3600u64 << consecutive_failures.min(5)).min(86_400);
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            secs
+        } else {
+            consecutive_failures = 0;
+            if outcome.updated_any { 3600 } else { 21_600 }
+        };
 
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -591,10 +601,17 @@ async fn run_terrain_worker(
                     break;
                 }
             }
-            _ = terrain_notify.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+            _ = terrain_notify.notified() => {
+                consecutive_failures = 0;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
         }
     }
+}
+
+struct TerrainPassOutcome {
+    updated_any: bool,
+    had_failure: bool,
 }
 
 async fn run_terrain_pass(
@@ -602,13 +619,17 @@ async fn run_terrain_pass(
     http: &reqwest::Client,
     srtm: &SrtmReader,
     shutdown_rx: &watch::Receiver<bool>,
-) -> bool {
+) -> TerrainPassOutcome {
     let mut updated_any = false;
+    let mut had_failure = false;
     let drives = match get_terrain_elevation_drives(pool, None).await {
         Ok(d) => d,
         Err(e) => {
             debug!(error = %e, "terrain backfill drive query failed");
-            return false;
+            return TerrainPassOutcome {
+                updated_any: false,
+                had_failure: true,
+            };
         }
     };
 
@@ -630,7 +651,10 @@ async fn run_terrain_pass(
 
         for pos in &positions {
             if *shutdown_rx.borrow() {
-                return updated_any;
+                return TerrainPassOutcome {
+                    updated_any,
+                    had_failure,
+                };
             }
             match srtm
                 .get_or_download_elevation(http, pos.latitude, pos.longitude)
@@ -640,10 +664,12 @@ async fn run_terrain_pass(
                 Ok(None) => {}
                 Err(SrtmError::Unavailable) => {
                     hit_unavailable = true;
+                    had_failure = true;
                     break;
                 }
                 Err(_) => {
                     hit_transient_err = true;
+                    had_failure = true;
                 }
             }
         }
@@ -682,7 +708,10 @@ async fn run_terrain_pass(
             break;
         }
     }
-    updated_any
+    TerrainPassOutcome {
+        updated_any,
+        had_failure,
+    }
 }
 
 async fn wait_for_shutdown_signal() {

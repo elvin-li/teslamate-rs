@@ -1219,58 +1219,55 @@ pub async fn delete_journey(pool: &PgPool, journey_id: i32) -> Result<bool> {
 
 pub async fn get_journey_route(pool: &PgPool, journey_id: i32) -> Result<JourneyRoute> {
     let rows: Vec<(i32, f64, f64)> = sqlx::query_as(
-        "SELECT d.id, p.latitude::float8, p.longitude::float8
-         FROM public.tm_journey_drives jd
-         JOIN public.drives d ON d.id = jd.drive_id
-         JOIN public.positions p
-           ON p.drive_id = d.id
-          AND p.car_id = d.car_id
-          AND p.date >= d.start_date - INTERVAL '1 day'
-          AND (d.end_date IS NULL OR p.date <= d.end_date + INTERVAL '1 hour')
-         WHERE jd.journey_id = $1
-           AND p.latitude IS NOT NULL
-           AND p.longitude IS NOT NULL
-         ORDER BY d.start_date ASC, d.id ASC, p.date ASC, p.id ASC",
+        "WITH raw_pts AS (
+             SELECT
+                 d.id AS drive_id,
+                 d.start_date AS drive_start,
+                 p.latitude::float8 AS lat,
+                 p.longitude::float8 AS lon,
+                 row_number() OVER (PARTITION BY d.id ORDER BY p.date ASC, p.id ASC) AS rn,
+                 count(*) OVER (PARTITION BY d.id) AS total_pts
+             FROM public.tm_journey_drives jd
+             JOIN public.drives d ON d.id = jd.drive_id
+             JOIN public.positions p
+               ON p.drive_id = d.id
+              AND p.car_id = d.car_id
+              AND p.date >= d.start_date - INTERVAL '1 day'
+              AND (d.end_date IS NULL OR p.date <= d.end_date + INTERVAL '1 hour')
+             WHERE jd.journey_id = $1
+               AND p.latitude IS NOT NULL
+               AND p.longitude IS NOT NULL
+         )
+         SELECT drive_id, lat, lon
+         FROM raw_pts
+         WHERE rn = 1
+            OR rn = total_pts
+            OR ((rn - 1) % GREATEST(1, total_pts / 250)) = 0
+         ORDER BY drive_start ASC, drive_id ASC, rn ASC",
     )
     .bind(journey_id)
     .fetch_all(pool)
     .await?;
 
-    let mut grouped: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut segments: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut stops = Vec::new();
     let mut cur_did: Option<i32> = None;
     for (did, lat, lon) in rows {
         if cur_did != Some(did) {
             cur_did = Some(did);
-            grouped.push(Vec::new());
+            segments.push(Vec::new());
         }
-        if let Some(pts) = grouped.last_mut() {
-            pts.push((lat, lon));
+        if let Some(seg) = segments.last_mut() {
+            seg.push([lat, lon]);
         }
     }
-
-    let mut segments = Vec::with_capacity(grouped.len());
-    let mut stops = Vec::new();
-    for pts in grouped {
-        if pts.is_empty() {
-            continue;
-        }
-        let step = (pts.len() / 250).max(1);
-        let mut seg: Vec<[f64; 2]> = pts
-            .iter()
-            .step_by(step)
-            .map(|&(lat, lon)| [lat, lon])
-            .collect();
-        if let Some(&(lat, lon)) = pts.last() {
-            let last_pt = [lat, lon];
-            if seg.last() != Some(&last_pt) {
-                seg.push(last_pt);
-            }
+    for seg in &segments {
+        if let (Some(&first_pt), Some(&last_pt)) = (seg.first(), seg.last()) {
             if stops.is_empty() {
-                stops.push([pts[0].0, pts[0].1]);
+                stops.push(first_pt);
             }
             stops.push(last_pt);
         }
-        segments.push(seg);
     }
 
     Ok(JourneyRoute {

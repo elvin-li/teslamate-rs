@@ -169,6 +169,16 @@ impl PositionBatcher {
         }
     }
 
+    pub fn next_flush_deadline(&self) -> Option<Instant> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        if self.queue.len() >= self.flush_threshold_rows {
+            return Some(Instant::now());
+        }
+        self.first_enqueued_at.map(|t| t + self.flush_max_age)
+    }
+
     pub fn should_flush(&self, now: Instant) -> bool {
         if self.queue.is_empty() {
             return false;
@@ -226,9 +236,17 @@ impl PositionBatcher {
         if self.queue.is_empty() {
             return Ok(0);
         }
-        let batch: Vec<NewPosition> = self.queue.iter().cloned().collect();
-        let count = batch.len();
-        match self.flush_slice(&batch).await {
+        let slice = self.queue.make_contiguous();
+        let count = slice.len();
+        let flush_res = Self::flush_slice_inner(
+            &self.pool,
+            &mut self.drive_last_touched,
+            &self.tx_count,
+            &self.flushed_rows,
+            slice,
+        )
+        .await;
+        match flush_res {
             Ok(_) => {
                 self.queue.drain(..count);
                 if self.queue.is_empty() {
@@ -295,6 +313,23 @@ impl PositionBatcher {
     }
 
     async fn flush_slice(&mut self, batch: &[NewPosition]) -> Result<Vec<i32>> {
+        Self::flush_slice_inner(
+            &self.pool,
+            &mut self.drive_last_touched,
+            &self.tx_count,
+            &self.flushed_rows,
+            batch,
+        )
+        .await
+    }
+
+    async fn flush_slice_inner(
+        pool: &PgPool,
+        drive_last_touched: &mut FxHashMap<i32, Instant>,
+        tx_count: &AtomicU64,
+        flushed_rows: &AtomicU64,
+        batch: &[NewPosition],
+    ) -> Result<Vec<i32>> {
         let n = batch.len();
         let mut dates = Vec::with_capacity(n);
         let mut latitudes = Vec::with_capacity(n);
@@ -358,7 +393,7 @@ impl PositionBatcher {
             tpms_rrs.push(p.tpms_pressure_rr);
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = pool.begin().await?;
         let rows = sqlx::query(
             "INSERT INTO public.positions (
                 date, latitude, longitude, speed, power, odometer,
@@ -418,8 +453,8 @@ impl PositionBatcher {
         let mut drive_bounds: HashMap<i32, (i32, i32)> = HashMap::new();
 
         for row in rows {
-            let id: i32 = row.try_get("id")?;
-            let d_id: Option<i32> = row.try_get("drive_id")?;
+            let id: i32 = row.try_get(0)?;
+            let d_id: Option<i32> = row.try_get(1)?;
             inserted_ids.push(id);
             if let Some(did) = d_id {
                 drive_bounds
@@ -436,16 +471,15 @@ impl PositionBatcher {
         // (`close_drive` writes exact start_position_id & end_position_id atomically on completion).
         // This cuts `public.drives` MVCC dead-tuple + index-rewrite SSD wear by >90%.
         let now = Instant::now();
-        if self.drive_last_touched.len() > 64 {
-            self.drive_last_touched
+        if drive_last_touched.len() > 64 {
+            drive_last_touched
                 .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(3600));
         }
 
         let mut ordered_bounds: Vec<(i32, (i32, i32))> = drive_bounds.into_iter().collect();
         ordered_bounds.sort_unstable_by_key(|(did, _)| *did);
         for (did, (first_id, last_id)) in ordered_bounds {
-            let should_update = self
-                .drive_last_touched
+            let should_update = drive_last_touched
                 .get(&did)
                 .is_none_or(|ts| now.saturating_duration_since(*ts) >= DRIVE_BOUND_TOUCH_INTERVAL);
             if should_update {
@@ -462,13 +496,13 @@ impl PositionBatcher {
                 .bind(last_id)
                 .execute(&mut *tx)
                 .await?;
-                self.drive_last_touched.insert(did, now);
+                drive_last_touched.insert(did, now);
             }
         }
 
         tx.commit().await?;
-        self.tx_count.fetch_add(1, Ordering::Relaxed);
-        self.flushed_rows.fetch_add(n as u64, Ordering::Relaxed);
+        tx_count.fetch_add(1, Ordering::Relaxed);
+        flushed_rows.fetch_add(n as u64, Ordering::Relaxed);
         debug!(rows = n, "flushed positions micro-batch via UNNEST");
         Ok(inserted_ids)
     }

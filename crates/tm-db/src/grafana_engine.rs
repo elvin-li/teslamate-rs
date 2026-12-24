@@ -3340,6 +3340,11 @@ pub async fn query_grafana_dashboard(
     let sem = Arc::new(Semaphore::new(2));
     let mut handles = Vec::new();
     let user_has_from = req.from_ms.is_some();
+    let shared_src_ids: std::collections::HashSet<i64> = norm
+        .panels
+        .iter()
+        .flat_map(|other| other.targets.iter().filter_map(|t| t.shared_panel_id))
+        .collect();
     for p in norm.panels.clone() {
         let has_mixed_shared = !p.datasource_shared && p.targets.iter().any(|t| t.shared_panel_id.is_some());
         if !source_panel_ids.contains(&p.id) || p.datasource_shared || has_mixed_shared {
@@ -3352,9 +3357,7 @@ pub async fn query_grafana_dashboard(
         let trusted_c = Arc::clone(&trusted_arc);
         let hidden_err_c = Arc::clone(&hidden_err_arc);
         let uid_c = dash_uid.clone();
-        let is_shared_src = norm.panels.iter().any(|other| {
-            other.id != p.id && other.targets.iter().any(|t| t.shared_panel_id == Some(p.id))
-        });
+        let is_shared_src = shared_src_ids.contains(&p.id);
         let exec_mode = QueryExecMode::from_panel(&p.panel_type, is_shared_src);
         let panel_from_ms = match p.time_from.as_deref() {
             Some("6M") if user_has_from => from_ms,
@@ -3539,7 +3542,11 @@ pub async fn query_grafana_dashboard(
                     shared_from_panel_id: p.targets.iter().find_map(|t| t.shared_panel_id),
                 },
             );
-        } else if let Some(res) = computed.get(&p.id).cloned() {
+        } else if shared_src_ids.contains(&p.id) {
+            if let Some(res) = computed.get(&p.id).cloned() {
+                out_panels.insert(p.id.to_string(), res);
+            }
+        } else if let Some(res) = computed.remove(&p.id) {
             out_panels.insert(p.id.to_string(), res);
         }
     }

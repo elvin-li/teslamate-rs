@@ -508,6 +508,7 @@ pub fn spawn_mqtt_client_with_units(
         let mut discovery_dirty = DirtyTracker::default();
         let mut legacy_cleared: FxHashSet<i16> = FxHashSet::default();
         let mut last_summaries: FxHashMap<i16, VehicleSummary> = FxHashMap::default();
+        let mut discovery_keys: FxHashMap<i16, Vec<Option<String>>> = FxHashMap::default();
         let mut offline_buf: VecDeque<OutgoingMessage> = VecDeque::new();
         let mut connected = false;
         let sub_topic = build_command_subscription(cfg.namespace.as_deref());
@@ -531,13 +532,15 @@ pub fn spawn_mqtt_client_with_units(
                         break;
                     }
                 }
-                Ok(()) = async {
+                units_res = async {
                     match units_rx.as_mut() {
                         Some(rx) => rx.changed().await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    if let Some(ref rx) = units_rx {
+                    if units_res.is_err() {
+                        units_rx = None;
+                    } else if let Some(ref rx) = units_rx {
                         let (len_u, temp_u, press_u) = rx.borrow().clone();
                         if cfg.unit_of_length != len_u
                             || cfg.unit_of_temperature != temp_u
@@ -547,6 +550,7 @@ pub fn spawn_mqtt_client_with_units(
                             cfg.unit_of_temperature = temp_u;
                             cfg.unit_of_pressure = press_u;
                             discovery_dirty.clear();
+                            discovery_keys.clear();
                             if cfg.discovery_enabled {
                                 for summary in last_summaries.values() {
                                     let (topic, payload) = build_device_discovery_message(&cfg, summary);
@@ -578,6 +582,7 @@ pub fn spawn_mqtt_client_with_units(
                             *status.last_error.write().await = None;
                             dirty.clear();
                             discovery_dirty.clear();
+                            discovery_keys.clear();
                             if let Err(e) = client.try_subscribe(&sub_topic, QoS::AtLeastOnce) {
                                 warn!(topic = %sub_topic, error = %e, "MQTT try_subscribe failed");
                             }
@@ -657,19 +662,32 @@ pub fn spawn_mqtt_client_with_units(
                                 }
                             }
                         }
-                        let (topic, payload) = build_device_discovery_message(&cfg, &summary);
-                        if discovery_dirty.should_publish(&topic, &payload, false) {
-                            let msg = OutgoingMessage {
-                                topic,
-                                payload,
-                                retain: true,
-                                qos: 1,
-                            };
-                            if publish_or_queue(&client, &mut offline_buf, connected, msg) {
-                                status.mark_published();
+                        let fp = vec![
+                            summary.display_name.clone(),
+                            summary.model.clone(),
+                            summary.trim_badging.clone(),
+                            summary.exterior_color.clone(),
+                            summary.wheel_type.clone(),
+                            summary.spoiler_type.clone(),
+                            summary.version.clone(),
+                            Some(summary.vin.clone()),
+                        ];
+                        if discovery_keys.get(&summary.car_id) != Some(&fp) {
+                            let (topic, payload) = build_device_discovery_message(&cfg, &summary);
+                            if discovery_dirty.should_publish(&topic, &payload, false) {
+                                let msg = OutgoingMessage {
+                                    topic,
+                                    payload,
+                                    retain: true,
+                                    qos: 1,
+                                };
+                                if publish_or_queue(&client, &mut offline_buf, connected, msg) {
+                                    status.mark_published();
+                                }
                             }
+                            discovery_keys.insert(summary.car_id, fp);
+                            last_summaries.insert(summary.car_id, summary.clone());
                         }
-                        last_summaries.insert(summary.car_id, summary.clone());
                     }
 
                     let msgs = summary_to_messages(

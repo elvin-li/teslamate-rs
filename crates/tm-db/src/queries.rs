@@ -1402,37 +1402,11 @@ pub async fn get_latest_vehicle_snapshot(
         return Ok(None);
     };
 
-    // 1. Check narrow 1-hour tail window `[pos.date, pos.date + 1h]` (at most 1 BRIN range even on
-    // multi-car tables where another car kept logging for months) so newer streaming TPMS frames win.
-    let tpms_tail_end = pos.date + chrono::Duration::hours(1);
-    let mut tpms: Option<LatestTpmsRow> = sqlx::query_as(
-        "SELECT
-            tpms_pressure_fl::float8 AS tpms_pressure_fl,
-            tpms_pressure_fr::float8 AS tpms_pressure_fr,
-            tpms_pressure_rl::float8 AS tpms_pressure_rl,
-            tpms_pressure_rr::float8 AS tpms_pressure_rr
-         FROM public.positions
-         WHERE car_id = $1
-           AND date >= $2
-           AND date <= $3
-           AND (tpms_pressure_fl IS NOT NULL
-                OR tpms_pressure_fr IS NOT NULL
-                OR tpms_pressure_rl IS NOT NULL
-                OR tpms_pressure_rr IS NOT NULL)
-         ORDER BY date DESC, id DESC
-         LIMIT 1",
-    )
-    .bind(car_id)
-    .bind(pos.date)
-    .bind(tpms_tail_end)
-    .fetch_optional(pool)
-    .await?;
-
-    // 2. Fast Index-Only Backward Scan via `positions_car_date_tpms_idx` (`Heap Fetches: 0`) over 30d,
-    // with partial B-Tree fallback if `tpms_pressure_fl` alone happened to be NULL.
-    if tpms.is_none() {
-        let tpms_since = pos.date - chrono::Duration::days(30);
-        tpms = sqlx::query_as(
+    let tpms_fut = async {
+        // 1. Check narrow 1-hour tail window `[pos.date, pos.date + 1h]` (at most 1 BRIN range even on
+        // multi-car tables where another car kept logging for months) so newer streaming TPMS frames win.
+        let tpms_tail_end = pos.date + chrono::Duration::hours(1);
+        let mut tpms: Option<LatestTpmsRow> = sqlx::query_as(
             "SELECT
                 tpms_pressure_fl::float8 AS tpms_pressure_fl,
                 tpms_pressure_fr::float8 AS tpms_pressure_fr,
@@ -1441,17 +1415,24 @@ pub async fn get_latest_vehicle_snapshot(
              FROM public.positions
              WHERE car_id = $1
                AND date >= $2
-               AND ideal_battery_range_km IS NOT NULL
-               AND tpms_pressure_fl IS NOT NULL
-             ORDER BY date DESC
+               AND date <= $3
+               AND (tpms_pressure_fl IS NOT NULL
+                    OR tpms_pressure_fr IS NOT NULL
+                    OR tpms_pressure_rl IS NOT NULL
+                    OR tpms_pressure_rr IS NOT NULL)
+             ORDER BY date DESC, id DESC
              LIMIT 1",
         )
         .bind(car_id)
-        .bind(tpms_since)
+        .bind(pos.date)
+        .bind(tpms_tail_end)
         .fetch_optional(pool)
         .await?;
 
+        // 2. Fast Index-Only Backward Scan via `positions_car_date_tpms_idx` (`Heap Fetches: 0`) over 30d,
+        // with partial B-Tree fallback if `tpms_pressure_fl` alone happened to be NULL.
         if tpms.is_none() {
+            let tpms_since = pos.date - chrono::Duration::days(30);
             tpms = sqlx::query_as(
                 "SELECT
                     tpms_pressure_fl::float8 AS tpms_pressure_fl,
@@ -1462,9 +1443,7 @@ pub async fn get_latest_vehicle_snapshot(
                  WHERE car_id = $1
                    AND date >= $2
                    AND ideal_battery_range_km IS NOT NULL
-                   AND (tpms_pressure_fr IS NOT NULL
-                        OR tpms_pressure_rl IS NOT NULL
-                        OR tpms_pressure_rr IS NOT NULL)
+                   AND tpms_pressure_fl IS NOT NULL
                  ORDER BY date DESC
                  LIMIT 1",
             )
@@ -1472,30 +1451,69 @@ pub async fn get_latest_vehicle_snapshot(
             .bind(tpms_since)
             .fetch_optional(pool)
             .await?;
+
+            if tpms.is_none() {
+                tpms = sqlx::query_as(
+                    "SELECT
+                        tpms_pressure_fl::float8 AS tpms_pressure_fl,
+                        tpms_pressure_fr::float8 AS tpms_pressure_fr,
+                        tpms_pressure_rl::float8 AS tpms_pressure_rl,
+                        tpms_pressure_rr::float8 AS tpms_pressure_rr
+                     FROM public.positions
+                     WHERE car_id = $1
+                       AND date >= $2
+                       AND ideal_battery_range_km IS NOT NULL
+                       AND (tpms_pressure_fr IS NOT NULL
+                            OR tpms_pressure_rl IS NOT NULL
+                            OR tpms_pressure_rr IS NOT NULL)
+                     ORDER BY date DESC
+                     LIMIT 1",
+                )
+                .bind(car_id)
+                .bind(tpms_since)
+                .fetch_optional(pool)
+                .await?;
+            }
         }
-    }
+        Ok::<_, DbError>(tpms)
+    };
 
-    let state_row: Option<(String, NaiveDateTime)> = sqlx::query_as(
-        "SELECT state::text, start_date
-         FROM public.states
-         WHERE car_id = $1
-         ORDER BY (end_date IS NULL) DESC, start_date DESC
-         LIMIT 1",
-    )
-    .bind(car_id)
-    .fetch_optional(pool)
-    .await?;
+    let state_fut = async {
+        sqlx::query_as::<_, (String, NaiveDateTime)>(
+            "(SELECT state::text, start_date
+              FROM public.states
+              WHERE car_id = $1 AND end_date IS NULL
+              ORDER BY start_date DESC
+              LIMIT 1)
+             UNION ALL
+             (SELECT state::text, start_date
+              FROM public.states
+              WHERE car_id = $1
+              ORDER BY start_date DESC
+              LIMIT 1)
+             LIMIT 1",
+        )
+        .bind(car_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(DbError::from)
+    };
 
-    let sw_row: Option<(String,)> = sqlx::query_as(
-        "SELECT version
-         FROM public.updates
-         WHERE car_id = $1 AND version IS NOT NULL
-         ORDER BY start_date DESC
-         LIMIT 1",
-    )
-    .bind(car_id)
-    .fetch_optional(pool)
-    .await?;
+    let sw_fut = async {
+        sqlx::query_as::<_, (String,)>(
+            "SELECT version
+             FROM public.updates
+             WHERE car_id = $1 AND version IS NOT NULL
+             ORDER BY start_date DESC
+             LIMIT 1",
+        )
+        .bind(car_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(DbError::from)
+    };
+
+    let (tpms, state_row, sw_row) = tokio::try_join!(tpms_fut, state_fut, sw_fut)?;
 
     let (tpms_fl, tpms_fr, tpms_rl, tpms_rr) = match tpms {
         Some(t) => (
