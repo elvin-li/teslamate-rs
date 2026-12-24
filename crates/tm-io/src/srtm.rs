@@ -381,8 +381,8 @@ pub fn elevation_from_file(file: &File, lat: f64, lon: f64) -> Option<i16> {
         _ => return None,
     };
 
-    let lat_floor = lat.floor();
-    let lon_floor = lon.floor();
+    let lat_floor = lat.floor().clamp(-90.0, 89.0);
+    let lon_floor = lon.floor().clamp(-180.0, 179.0);
     let frac_lat = (lat - lat_floor).clamp(0.0, 1.0);
     let frac_lon = (lon - lon_floor).clamp(0.0, 1.0);
 
@@ -551,6 +551,8 @@ mod tests {
         assert_eq!(reader.elevation(mid_lat, mid_lon), Some(250));
 
         assert_eq!(reader.lookup(45.0, 10.0), None);
+        assert_eq!(SrtmReader::tile_stem(90.0, 180.0), "N89E179");
+        assert_eq!(SrtmReader::tile_stem(-90.0, -180.0), "S90W180");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

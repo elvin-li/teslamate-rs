@@ -76,6 +76,7 @@ export function ShareCardModal({ data, filename, lang, onClose }: Props) {
               src={previewUrl}
               alt={data.title}
               style={{
+                maxWidth: '100%',
                 maxHeight: '62vh',
                 width: 'auto',
                 borderRadius: '12px',

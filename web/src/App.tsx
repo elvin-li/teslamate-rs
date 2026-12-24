@@ -20,15 +20,36 @@ type SettingsViewProps = Parameters<typeof import('./views/SettingsView').Settin
 function makeLazyView<P extends object>(loader: () => Promise<ComponentType<P>>) {
   return function LazyView(props: P) {
     const [Mod, setMod] = useState<ComponentType<P> | null>(null);
+    const [failed, setFailed] = useState(false);
+    const [attempt, setAttempt] = useState(0);
     useEffect(() => {
       let alive = true;
-      loader().then((comp) => {
-        if (alive) setMod(() => comp);
-      });
+      setFailed(false);
+      loader()
+        .then((comp) => {
+          if (alive) setMod(() => comp);
+        })
+        .catch(() => {
+          if (alive) setFailed(true);
+        });
       return () => {
         alive = false;
       };
-    }, []);
+    }, [attempt]);
+    if (failed) {
+      return (
+        <div class="box has-text-centered py-5">
+          <p class="has-text-danger is-size-7 mb-3">Failed to load view chunk.</p>
+          <button
+            type="button"
+            class="button is-small is-primary is-light"
+            onClick={() => setAttempt((n) => n + 1)}
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
     if (!Mod) {
       return (
         <div class="box tm-skeleton-card" aria-busy="true">

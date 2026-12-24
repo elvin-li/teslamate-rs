@@ -1710,6 +1710,11 @@ fn parse_year_month(month: &str) -> Result<NaiveDate> {
     let year: i32 = parts[0]
         .parse()
         .map_err(|_| DbError::Config(format!("invalid month year in '{month}'")))?;
+    if !(2000..=2100).contains(&year) {
+        return Err(DbError::Config(format!(
+            "month year {year} out of supported range (2000..=2100)"
+        )));
+    }
     let m: u32 = parts[1]
         .parse()
         .map_err(|_| DbError::Config(format!("invalid month number in '{month}'")))?;
@@ -1717,11 +1722,17 @@ fn parse_year_month(month: &str) -> Result<NaiveDate> {
         .ok_or_else(|| DbError::Config(format!("invalid month '{month}'")))
 }
 
-fn shift_months(date: NaiveDate, delta_months: i32) -> NaiveDate {
-    let total_months = date.year() * 12 + (date.month() as i32 - 1) + delta_months;
+fn shift_months(date: NaiveDate, delta_months: i32) -> Result<NaiveDate> {
+    let total_months = date
+        .year()
+        .checked_mul(12)
+        .and_then(|y| y.checked_add(date.month() as i32 - 1))
+        .and_then(|t| t.checked_add(delta_months))
+        .ok_or_else(|| DbError::Config("month shift overflow".to_owned()))?;
     let year = total_months.div_euclid(12);
     let month = (total_months.rem_euclid(12) + 1) as u32;
-    NaiveDate::from_ymd_opt(year, month, 1).expect("valid shifted year-month")
+    NaiveDate::from_ymd_opt(year, month, 1)
+        .ok_or_else(|| DbError::Config(format!("shifted year-month out of range: {year}-{month:02}")))
 }
 
 async fn fetch_month_overview(
@@ -1821,9 +1832,18 @@ pub async fn get_monthly_report_ext(
     apply_place_overrides: bool,
 ) -> Result<MonthlyReport> {
     let local_start_date = parse_year_month(month)?;
-    let next_month_date = shift_months(local_start_date, 1);
-    let prev_month_date = shift_months(local_start_date, -1);
-    let trend_start_date = shift_months(local_start_date, -11);
+    let next_month_date = shift_months(local_start_date, 1)?;
+    let prev_month_date = shift_months(local_start_date, -1)?;
+    let trend_start_date = shift_months(local_start_date, -11)?;
+
+    let has_place_overrides = if apply_place_overrides {
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.tm_place_overrides') IS NOT NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     let offset = Duration::minutes(tz_offset_mins as i64);
     let utc_start = local_start_date.and_hms_opt(0, 0, 0).unwrap() - offset;
@@ -1868,7 +1888,7 @@ pub async fn get_monthly_report_ext(
         fetch_month_overview(pool, car_id, utc_start, utc_end, range_diff_sql),
         fetch_month_overview(pool, car_id, prev_utc_start, utc_start, range_diff_sql),
         async {
-            let split_sql = if apply_place_overrides {
+            let split_sql = if has_place_overrides {
                 "SELECT
                     CASE
                         WHEN ov.charge_category IS NOT NULL AND ov.charge_category <> 'auto' THEN ov.charge_category
@@ -2065,7 +2085,7 @@ pub async fn get_monthly_report_ext(
     let mut trends_12m = Vec::with_capacity(12);
     for i in 0..12 {
         let md = shift_months(trend_start_date, i);
-        let key = md.format("%Y-%m").to_string();
+        let key = md?.format("%Y-%m").to_string();
         let (dist, used) = td_map.get(&key).copied().unwrap_or((0.0, 0.0));
         let (added, cost) = tc_map.get(&key).copied().unwrap_or((0.0, 0.0));
         let eff = if dist > 0.0 {
@@ -3197,8 +3217,12 @@ mod tests {
     #[test]
     fn month_parsing_and_shifting() {
         let d = parse_year_month("2026-01").unwrap();
-        assert_eq!(shift_months(d, -1).format("%Y-%m").to_string(), "2025-12");
-        assert_eq!(shift_months(d, 1).format("%Y-%m").to_string(), "2026-02");
+        assert_eq!(shift_months(d, -1).unwrap().format("%Y-%m").to_string(), "2025-12");
+        assert_eq!(shift_months(d, 1).unwrap().format("%Y-%m").to_string(), "2026-02");
         assert!(parse_year_month("2026-13").is_err());
+        assert!(parse_year_month("9999999-01").is_err());
+        assert!(parse_year_month("1999-12").is_err());
+        assert!(parse_year_month("2101-01").is_err());
+        assert!(shift_months(d, i32::MAX).is_err());
     }
 }

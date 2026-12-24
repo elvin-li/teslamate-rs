@@ -307,7 +307,10 @@ pub fn compute_tou_cost_spans(
             let local_b = b.with_timezone(&off);
             let mut day = local_a.date_naive();
             let end_day = local_b.date_naive();
-            while day <= end_day {
+            const MAX_TOU_SPAN_DAYS: u32 = 366 * 2;
+            let mut days_visited: u32 = 0;
+            while day <= end_day && days_visited < MAX_TOU_SPAN_DAYS {
+                days_visited += 1;
                 for &m in &cut_mins {
                     let h = (m / 60) as u32;
                     let min = (m % 60) as u32;
@@ -1192,5 +1195,26 @@ mod tests {
             days_mask: 127,
         }];
         assert!(validate_tou_rules(&zero_len_non_midnight).is_err());
+    }
+
+    #[test]
+    fn compute_tou_cost_spans_caps_corrupt_multi_year_spans() {
+        let t0 = DateTime::parse_from_rfc3339("2010-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = DateTime::parse_from_rfc3339("2090-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let rules = vec![TariffRule {
+            id: 1,
+            geofence_id: 1,
+            label: "Flat".to_owned(),
+            start_minute: 0,
+            end_minute: 1440,
+            cost_per_kwh: 0.50,
+            days_mask: 127,
+        }];
+        let total = compute_tou_cost_spans(&[(t0, t1, 10.0)], &rules, None, &[]);
+        assert!(total.is_finite() && (total - 5.0).abs() < 1e-6);
     }
 }

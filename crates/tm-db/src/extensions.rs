@@ -1403,10 +1403,18 @@ pub async fn get_year_review(
         .collect();
     available_years.sort_unstable_by(|a, b| b.cmp(a));
     available_years.dedup();
-    let now_local = (Utc::now().naive_utc() + Duration::minutes(i64::from(tz_offset_mins))).year();
+    let now_local = (Utc::now().naive_utc() + Duration::minutes(i64::from(tz_offset_mins)))
+        .year()
+        .clamp(2010, 2100);
     let year = requested_year
         .filter(|y| (2010..=2100).contains(y))
-        .unwrap_or_else(|| available_years.first().copied().unwrap_or(now_local));
+        .unwrap_or_else(|| {
+            available_years
+                .first()
+                .copied()
+                .filter(|y| (2010..=2100).contains(y))
+                .unwrap_or(now_local)
+        });
     if !available_years.contains(&year) {
         available_years.push(year);
         available_years.sort_unstable_by(|a, b| b.cmp(a));

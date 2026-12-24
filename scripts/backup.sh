@@ -186,7 +186,7 @@ find_pg_dump() {
     return
   fi
   for v in 19 18 17 16 15; do
-    for base in "/opt/homebrew/opt/postgresql@${v}/bin" "/usr/local/opt/postgresql@${v}/bin"; do
+    for base in "/opt/homebrew/opt/postgresql@${v}/bin" "/usr/local/opt/postgresql@${v}/bin" "/usr/lib/postgresql/${v}/bin"; do
       if [ -x "${base}/pg_dump" ]; then
         printf '%s\n' "${base}/pg_dump"
         return
@@ -226,7 +226,42 @@ else
   [ -n "$PG_DUMP_EXE" ] || { echo "Error: pg_dump not found (and no running Docker 'database' container)." >&2; exit 1; }
   echo "Dumping PostgreSQL via ${PG_DUMP_EXE}..."
   if [ -n "$ENV_DATABASE_URL" ]; then
-    if "$PG_DUMP_EXE" "$ENV_DATABASE_URL"; then
+    # Pass connection URI via stdin/env instead of argv so passwords never leak in `ps`.
+    # Parse simple postgres://user:pass@host:port/db or fall back to PGSERVICE-free URI env.
+    if (
+      export PG_DUMP_URI="$ENV_DATABASE_URL"
+      parsed=$(awk 'BEGIN {
+        u = ENVIRON["PG_DUMP_URI"]
+        sub(/^postgres(ql)?:\/\//, "", u)
+        q = index(u, "?"); if (q > 0) u = substr(u, 1, q - 1)
+        at = index(u, "@")
+        if (at > 0) {
+          creds = substr(u, 1, at - 1); rest = substr(u, at + 1)
+          c = index(creds, ":")
+          if (c > 0) { user = substr(creds, 1, c - 1); pass = substr(creds, c + 1) } else { user = creds }
+        } else { rest = u }
+        sl = index(rest, "/")
+        if (sl > 0) { hp = substr(rest, 1, sl - 1); db = substr(rest, sl + 1) } else { hp = rest }
+        co = index(hp, ":")
+        if (co > 0) { host = substr(hp, 1, co - 1); port = substr(hp, co + 1) } else { host = hp }
+        printf "%s\t%s\t%s\t%s\t%s", user, pass, host, port, db
+      }')
+      IFS="$(printf '\t')" read -r u_user u_pass u_host u_port u_db <<EOF_URI
+$parsed
+EOF_URI
+      case "$u_pass" in
+        *%*) ;;
+        *)
+          [ -n "$u_user" ] && export PGUSER="$u_user"
+          [ -n "$u_pass" ] && export PGPASSWORD="$u_pass"
+          [ -n "$u_host" ] && export PGHOST="$u_host"
+          [ -n "$u_port" ] && export PGPORT="$u_port"
+          [ -n "$u_db" ] && export PGDATABASE="$u_db"
+          exec "$PG_DUMP_EXE"
+          ;;
+      esac
+      exec "$PG_DUMP_EXE" "$PG_DUMP_URI"
+    ); then
       printf '0\n' > "$TMP_RC_FILE"
     else
       printf '%s\n' "$?" > "$TMP_RC_FILE"
@@ -248,6 +283,12 @@ TMP_RC_FILE=""
 gzip -t "$TMP_FILE"
 [ "$(gzip -dc "$TMP_FILE" | head -c 1 | wc -c)" -gt 0 ] || { echo "Error: pg_dump produced empty SQL output." >&2; exit 1; }
 chmod 600 "$TMP_FILE"
+if [ "$(id -u)" -eq 0 ]; then
+  _out_uid=$(stat -c '%u' "$OUT_DIR" 2>/dev/null || stat -f '%u' "$OUT_DIR" 2>/dev/null || echo "")
+  if [ "$_out_uid" = "10001" ]; then
+    chown 10001:10001 "$TMP_FILE" 2>/dev/null || true
+  fi
+fi
 mv -f "$TMP_FILE" "$OUT_FILE"
 TMP_FILE=""
 

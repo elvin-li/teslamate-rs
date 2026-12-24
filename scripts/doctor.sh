@@ -466,7 +466,7 @@ find_pg_dump() {
     return
   fi
   for v in 19 18 17 16 15; do
-    for base in "/opt/homebrew/opt/postgresql@${v}/bin" "/usr/local/opt/postgresql@${v}/bin"; do
+    for base in "/opt/homebrew/opt/postgresql@${v}/bin" "/usr/local/opt/postgresql@${v}/bin" "/usr/lib/postgresql/${v}/bin"; do
       if [ -x "${base}/pg_dump" ]; then
         printf '%s\n' "${base}/pg_dump"
         return
@@ -584,7 +584,7 @@ if [ "$IN_DOCKER" -eq 1 ]; then
       if [ -n "$_uid" ] && [ "$_uid" != "10001" ]; then
         _perm=$(stat -c '%a' "$_d" 2>/dev/null || stat -f '%Lp' "$_d" 2>/dev/null || echo "")
         case "$_perm" in
-          *7|*6) ;;
+          *7) ;;
           *) warn "Container runs as UID 10001, but ${_d} is owned by UID ${_uid} (mode ${_perm}); run: chown -R 10001:10001 ${_d}" ;;
         esac
       fi

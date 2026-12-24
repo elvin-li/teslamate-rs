@@ -404,7 +404,11 @@ function CarCard({
                               </span>
                             )}
                             {summary.elevation != null && (
-                              <span class="ml-1 is-size-7 has-text-grey">({summary.elevation} m)</span>
+                              <span class="ml-1 is-size-7 has-text-grey">
+                                ({settings.unit_of_length === 'mi'
+                                  ? `${Math.round(summary.elevation * 3.28084)} ft`
+                                  : `${summary.elevation} m`})
+                              </span>
                             )}
                           </td>
                         </tr>

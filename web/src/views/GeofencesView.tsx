@@ -214,6 +214,10 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
 
   useEffect(() => {
     if (editId == null) return;
+    if (skipTouFetchIdRef.current === editId) {
+      skipTouFetchIdRef.current = null;
+      return;
+    }
     let cancelled = false;
     api
       .getGeofenceTariffs(editId)
@@ -278,6 +282,7 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
   }
 
   const handledRouteNonceRef = useRef<number | null>(null);
+  const skipTouFetchIdRef = useRef<number | null>(null);
   useEffect(() => {
     if (!initialRoute) return;
     if (handledRouteNonceRef.current === initialRoute.nonce) return;
@@ -404,6 +409,7 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
         ? await api.createGeofence(payload)
         : await api.updateGeofence(editId, payload);
       if (wasNew) {
+        skipTouFetchIdRef.current = saved.id;
         setEditId(saved.id);
       }
 
