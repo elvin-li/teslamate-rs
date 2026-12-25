@@ -1,4 +1,5 @@
 import { useMemo } from 'preact/hooks';
+import { simplifyTrackPolyline } from '../../lib/downsample';
 import { OsmMap, OsmPin } from '../GrafanaWidgets';
 import {
   GrafanaPanelBaseContext,
@@ -173,16 +174,19 @@ export function GeomapPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
       }
     });
 
-    const stride =
-      rawTrackPointCount > MAX_TOTAL_TRACK_POINTS
-        ? Math.ceil(rawTrackPointCount / MAX_TOTAL_TRACK_POINTS)
-        : 1;
-    for (const seg of rawSegments) {
-      if (stride <= 1 || seg.length <= 2) {
+    if (rawTrackPointCount <= MAX_TOTAL_TRACK_POINTS) {
+      for (const seg of rawSegments) {
         builtPolylines.push(seg);
-      } else {
-        const downsampled = seg.filter((_, idx) => idx === 0 || idx === seg.length - 1 || idx % stride === 0);
-        builtPolylines.push(downsampled);
+      }
+    } else {
+      const ratio = MAX_TOTAL_TRACK_POINTS / rawTrackPointCount;
+      for (const seg of rawSegments) {
+        if (seg.length <= 2) {
+          builtPolylines.push(seg);
+        } else {
+          const segBudget = Math.max(2, Math.round(seg.length * ratio));
+          builtPolylines.push(simplifyTrackPolyline(seg, segBudget));
+        }
       }
     }
 

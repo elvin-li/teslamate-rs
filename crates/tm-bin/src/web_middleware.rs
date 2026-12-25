@@ -39,9 +39,11 @@ pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
 }
 
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"teslamate-rs-basic-auth");
-    let tag = ring::hmac::sign(&key, a);
-    ring::hmac::verify(&key, b, tag.as_ref()).is_ok()
+    static CT_EQ_KEY: std::sync::LazyLock<ring::hmac::Key> = std::sync::LazyLock::new(|| {
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"teslamate-rs-basic-auth")
+    });
+    let tag = ring::hmac::sign(&CT_EQ_KEY, a);
+    ring::hmac::verify(&CT_EQ_KEY, b, tag.as_ref()).is_ok()
 }
 
 pub(crate) fn extract_header_authority(raw: &str, default_port: Option<u16>) -> Option<(String, Option<u16>)> {

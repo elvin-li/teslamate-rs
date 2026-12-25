@@ -76,7 +76,7 @@ pub struct AppState {
     pub terrain_notify: Arc<tokio::sync::Notify>,
     pub geofences: Arc<RwLock<Vec<GeofenceRow>>>,
     pub summaries: Arc<RwLock<HashMap<i16, VehicleSummary>>>,
-    pub ws_tx: broadcast::Sender<String>,
+    pub ws_tx: broadcast::Sender<Arc<str>>,
     pub mqtt_tx: Option<mpsc::Sender<VehicleSummary>>,
     pub mqtt_units_tx: watch::Sender<(String, String, String)>,
     pub mqtt_status: Arc<tm_io::MqttStatus>,
@@ -155,7 +155,7 @@ impl AppState {
                     if self.ws_tx.receiver_count() > 0
                         && let Ok(json) = serde_json::to_string(&sum)
                     {
-                        let _ = self.ws_tx.send(json);
+                        let _ = self.ws_tx.send(Arc::<str>::from(json));
                     }
                     if let Some(ref tx) = self.mqtt_tx {
                         let _ = tx.try_send(sum);
@@ -962,10 +962,14 @@ async fn run_vehicle_actor(
                             );
                             continue;
                         }
+                        let clean_stream_odo = tm_core::types::sanitize_odometer_km(
+                            machine_state.last_odometer_km.or(summary.odometer),
+                            f.odometer_mi.map(miles_to_km),
+                        );
                         let snap = StreamSnapshot {
                             timestamp_ms: f.timestamp_ms,
                             speed_kmh: f.speed_mph.map(|m| miles_to_km(m).round() as i16),
-                            odometer_km: f.odometer_mi.map(miles_to_km),
+                            odometer_km: clean_stream_odo,
                             soc: f.soc,
                             elevation_m: f.elevation_m,
                             heading: f.heading.or(f.est_heading),
@@ -1273,6 +1277,10 @@ async fn run_vehicle_actor(
                                             pending_events.push(InputEvent::IncompleteVehicleData);
                                         } else {
                                             let mut snap = api_vehicle_to_snapshot(&v);
+                                            snap.odometer_km = tm_core::types::sanitize_odometer_km(
+                                                machine_state.last_odometer_km.or(summary.odometer),
+                                                snap.odometer_km,
+                                            );
                                             let now_wall_ms = Utc::now().timestamp_millis();
                                             if snap.drive.timestamp_ms.is_some_and(|ts| ts > now_wall_ms + 5 * 60_000) {
                                                 warn!(car_id = car.id, "clamping corrupted future drive_state timestamp to wall clock");
@@ -1755,7 +1763,7 @@ async fn run_vehicle_actor(
                             if app.ws_tx.receiver_count() > 0
                                 && let Ok(json) = serde_json::to_string(&summary)
                             {
-                                let _ = app.ws_tx.send(json);
+                                let _ = app.ws_tx.send(Arc::<str>::from(json));
                             }
                             if let Some(ref tx) = app.mqtt_tx {
                                 let _ = tx.try_send(summary.clone());
@@ -2543,7 +2551,7 @@ mod tests {
         let geocoder = Arc::new(tm_io::OsmGeocoder::new(http.clone()));
         let srtm = tm_io::SrtmReader::new(None);
         let (shutdown_tx, _) = watch::channel(false);
-        let (ws_tx, _) = tokio::sync::broadcast::channel(8);
+        let (ws_tx, _) = tokio::sync::broadcast::channel::<Arc<str>>(8);
         let (mqtt_units_tx, _) = watch::channel(("km".to_owned(), "C".to_owned(), "bar".to_owned()));
         let app = Arc::new(AppState {
             config: cfg,

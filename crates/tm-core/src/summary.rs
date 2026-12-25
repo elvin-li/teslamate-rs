@@ -107,7 +107,7 @@ impl VehicleSummary {
         self.speed = d.drive.speed_kmh.or(self.speed);
         self.power = d.drive.power_kw.or(self.power);
         self.shift_state = d.drive.shift_state.clone();
-        self.odometer = d.odometer_km.or(self.odometer);
+        self.odometer = crate::types::sanitize_odometer_km(self.odometer, d.odometer_km).or(self.odometer);
 
         self.battery_level = d.charge.battery_level.or(self.battery_level);
         self.usable_battery_level = d.charge.usable_battery_level.or(self.usable_battery_level);

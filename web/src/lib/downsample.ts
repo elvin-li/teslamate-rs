@@ -186,6 +186,85 @@ export function findNearestTimestampIndex(ts: ArrayLike<number>, targetMs: numbe
 }
 
 /**
+ * Simplifies a `[lat, lon][]` GPS polyline to at most `maxPoints` vertices using an
+ * iterative Ramer-Douglas-Peucker importance pass in equirectangular local meters so
+ * sharp corners/hairpins and endpoints are preserved while straight highway runs collapse.
+ */
+export function simplifyTrackPolyline(
+  points: [number, number][],
+  maxPoints: number
+): [number, number][] {
+  const n = points.length;
+  if (n <= 2 || maxPoints < 2 || n <= maxPoints) return points;
+
+  const midLatRad = (points[n >> 1][0] * Math.PI) / 180;
+  const cosLat = Math.max(0.05, Math.cos(midLatRad));
+  const METERS_PER_DEG = 111_320;
+
+  const sqPerpDistMeters = (i: number, a: number, b: number): number => {
+    const ax = points[a][1] * cosLat * METERS_PER_DEG;
+    const ay = points[a][0] * METERS_PER_DEG;
+    const bx = points[b][1] * cosLat * METERS_PER_DEG;
+    const by = points[b][0] * METERS_PER_DEG;
+    const px = points[i][1] * cosLat * METERS_PER_DEG;
+    const py = points[i][0] * METERS_PER_DEG;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq <= 1e-12) {
+      const ex = px - ax;
+      const ey = py - ay;
+      return ex * ex + ey * ey;
+    }
+    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+    const projX = ax + t * dx - px;
+    const projY = ay + t * dy - py;
+    return projX * projX + projY * projY;
+  };
+
+  // Compute each interior vertex's RDP split deviation squared once in O(N log N)
+  const weights = new Float64Array(n);
+  weights[0] = Infinity;
+  weights[n - 1] = Infinity;
+  const stack: number[] = [0, n - 1];
+  while (stack.length >= 2) {
+    const b = stack.pop()!;
+    const a = stack.pop()!;
+    if (b - a <= 1) continue;
+    let maxDistSq = -1;
+    let splitIdx = -1;
+    for (let i = a + 1; i < b; i++) {
+      const dSq = sqPerpDistMeters(i, a, b);
+      if (dSq > maxDistSq) {
+        maxDistSq = dSq;
+        splitIdx = i;
+      }
+    }
+    if (splitIdx > a) {
+      weights[splitIdx] = maxDistSq;
+      stack.push(a, splitIdx, splitIdx, b);
+    }
+  }
+
+  // Keep the top `maxPoints` vertices by geometric deviation while preserving original order
+  const order = Array.from({ length: n - 2 }, (_, k) => k + 1);
+  order.sort((i, j) => weights[j] - weights[i] || i - j);
+  const keep = new Uint8Array(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
+  const innerBudget = maxPoints - 2;
+  for (let k = 0; k < innerBudget && k < order.length; k++) {
+    keep[order[k]] = 1;
+  }
+
+  const out: [number, number][] = [];
+  for (let i = 0; i < n; i++) {
+    if (keep[i] === 1) out.push(points[i]);
+  }
+  return out;
+}
+
+/**
  * Shortens verbose Grafana moving-average/percentile series labels for compact chart legends
  * while leaving full details for tooltips.
  */

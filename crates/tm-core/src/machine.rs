@@ -2,7 +2,7 @@ use crate::types::{
     ASLEEP_INTERVAL_SEC, CHARGING_INTERVAL_SEC, CarSettings, DEFAULT_INTERVAL_SEC, DRIVE_TIMEOUT_MIN, OFFLINE_ACTIVITY_TIMEOUT_MIN,
     DRIVING_INTERVAL_MS, DbStateKind, Effect, Effects, InputEvent, MonoMs, ONLINE_INTERVAL_SEC,
     PreOnlineCheck, STREAMING_IDLE_MIN, STREAMING_SUSPEND_MIN, StreamBlindReason, VehicleDataSnapshot, VehiclePhase,
-    VehicleState,
+    VehicleState, sanitize_odometer_km,
 };
 
 fn emit_api_or_defer(
@@ -82,6 +82,7 @@ fn close_pending_activities(state: &mut VehicleState, effects: &mut Effects) {
         effects.push(Effect::FlushPositions);
         effects.push(Effect::CloseDrive { drive_id: did });
     }
+    state.driving_shift_none_polls = 0;
     state.newest_drive_pos_ts_ms = None;
     if let Some(cid) = state.active_charging_id.take() {
         effects.push(Effect::CompleteCharging { charging_id: cid });
@@ -264,6 +265,9 @@ pub fn transition(
                     state.last_used_ms = now_ms;
                     state.driving_offline_polls = 0;
                     state.driving_offline_since_ms = None;
+                    if let Some(o) = sanitize_odometer_km(state.last_odometer_km, frame.odometer_km) {
+                        state.last_odometer_km = Some(o);
+                    }
                     let still_driving = frame
                         .shift_state
                         .as_deref()
@@ -271,6 +275,7 @@ pub fn transition(
                         || (frame.shift_state.is_none()
                             && frame.speed_kmh.is_some_and(|s| s > 0));
                     if still_driving {
+                        state.driving_shift_none_polls = 0;
                         state.newest_drive_pos_ts_ms = Some(
                             state
                                 .newest_drive_pos_ts_ms
@@ -376,6 +381,7 @@ pub fn transition(
                     state.phase = VehiclePhase::Start;
                     state.pre_online_check = PreOnlineCheck::Idle;
                     state.driving_offline_polls = 0;
+                    state.driving_shift_none_polls = 0;
                     state.driving_offline_since_ms = None;
                     state.activity_offline_since_ms = None;
                     state.last_driving_snapshot = None;
@@ -586,8 +592,12 @@ fn start_drive_from_stream(
     state.phase = VehiclePhase::Driving;
     state.last_used_ms = now_ms;
     state.state_started_ms = now_ms;
+    state.driving_shift_none_polls = 0;
     state.suppress_stream_charge_detect = false;
     state.newest_drive_pos_ts_ms = ts_ms;
+    if let Some(o) = sanitize_odometer_km(state.last_odometer_km, frame.odometer_km) {
+        state.last_odometer_km = Some(o);
+    }
     if let Some(did) = state.active_drive_id {
         if frame.latitude.is_some() && frame.longitude.is_some() {
             effects.push(Effect::RecordStreamPosition {
@@ -662,7 +672,7 @@ fn process_vehicle_data(
     if let Some(r) = data.charge.ideal_battery_range_km {
         state.last_ideal_range_km = Some(r);
     }
-    if let Some(o) = data.odometer_km {
+    if let Some(o) = sanitize_odometer_km(state.last_odometer_km, data.odometer_km) {
         state.last_odometer_km = Some(o);
     }
 
@@ -795,6 +805,7 @@ fn transition_to_sleep(
     state.state_started_ms = now_ms;
     state.asleep_interval_sec = ASLEEP_INTERVAL_SEC;
     state.driving_offline_polls = 0;
+    state.driving_shift_none_polls = 0;
     state.driving_offline_since_ms = None;
     state.activity_offline_since_ms = None;
     state.last_driving_snapshot = None;
@@ -854,6 +865,7 @@ fn handle_vehicle_data(
             if in_gear {
                 state.last_used_ms = now_ms;
                 state.driving_offline_polls = 0;
+                state.driving_shift_none_polls = 0;
                 state.driving_offline_since_ms = None;
                 state.last_driving_snapshot = Some(Box::new(data.clone()));
                 if let Some(ts) = ts_ms {
@@ -880,6 +892,19 @@ fn handle_vehicle_data(
                 });
                 effects.push(Effect::BroadcastSummary);
                 effects.push(Effect::ScheduleFetch { after_ms: 2_000 });
+            } else if data.drive.shift_state.is_none()
+                && state.driving_shift_none_polls == 0
+                && !data
+                    .charge
+                    .charging_state
+                    .as_deref()
+                    .is_some_and(|s| matches!(s, "Starting" | "Charging"))
+            {
+                // Debounce a single transient `shift_state: null` CAN/MCU glitch during an active
+                // drive before closing; explicit `Some("P")` or charging closes immediately.
+                state.driving_shift_none_polls = 1;
+                effects.push(Effect::BroadcastSummary);
+                effects.push(Effect::ScheduleFetch { after_ms: 2_000 });
             } else {
                 // End of drive
                 effects.push(Effect::RecordPosition {
@@ -893,6 +918,7 @@ fn handle_vehicle_data(
                 state.last_used_ms = now_ms;
                 state.state_started_ms = now_ms;
                 state.driving_offline_polls = 0;
+                state.driving_shift_none_polls = 0;
                 state.driving_offline_since_ms = None;
                 state.last_driving_snapshot = None;
                 state.newest_drive_pos_ts_ms = None;
@@ -1004,6 +1030,7 @@ fn dispatch_online_activity(
         state.phase = VehiclePhase::Driving;
         state.last_used_ms = now_ms;
         state.state_started_ms = now_ms;
+        state.driving_shift_none_polls = 0;
         state.suppress_stream_charge_detect = false;
         state.newest_drive_pos_ts_ms = ts_ms;
         state.last_driving_snapshot = Some(Box::new(data.clone()));
@@ -1422,5 +1449,84 @@ mod proptests {
                 state = next_state;
             }
         }
+    }
+
+    #[test]
+    fn sanitize_odometer_rejects_corrupted_zero_nan_and_backward_jumps() {
+        assert_eq!(sanitize_odometer_km(None, Some(0.0)), None);
+        assert_eq!(sanitize_odometer_km(None, Some(-12.5)), None);
+        assert_eq!(sanitize_odometer_km(None, Some(f64::NAN)), None);
+        assert_eq!(sanitize_odometer_km(None, Some(6_000_000.0)), None);
+        assert_eq!(sanitize_odometer_km(None, Some(18_250.4)), Some(18_250.4));
+        assert_eq!(sanitize_odometer_km(Some(18_250.4), Some(18_250.1)), Some(18_250.1));
+        assert_eq!(sanitize_odometer_km(Some(18_250.4), Some(18_200.0)), None);
+        assert_eq!(sanitize_odometer_km(Some(18_250.4), Some(0.0)), None);
+    }
+
+    #[test]
+    fn driving_debounces_single_null_shift_state_glitch_but_closes_immediately_on_park() {
+        let settings = CarSettings {
+            use_streaming_api: false,
+            ..CarSettings::default()
+        };
+        let mut state = VehicleState::new(1_000);
+        state.phase = VehiclePhase::Driving;
+        state.active_drive_id = Some(101);
+        state.last_odometer_km = Some(25_000.0);
+
+        let glitch = VehicleDataSnapshot {
+            timestamp_ms: Some(2_000),
+            odometer_km: Some(0.0),
+            drive: DriveSnapshot {
+                timestamp_ms: Some(2_000),
+                shift_state: None,
+                speed_kmh: Some(0),
+                ..DriveSnapshot::default()
+            },
+            ..VehicleDataSnapshot::default()
+        };
+        let (s1, eff1) = transition(state, InputEvent::VehicleData(Box::new(glitch.clone())), 2_000, &settings);
+        assert_eq!(s1.phase, VehiclePhase::Driving);
+        assert_eq!(s1.active_drive_id, Some(101));
+        assert_eq!(s1.driving_shift_none_polls, 1);
+        assert_eq!(s1.last_odometer_km, Some(25_000.0));
+        assert!(!eff1.iter().any(|e| matches!(e, Effect::CloseDrive { .. })));
+        assert!(eff1.contains(&Effect::ScheduleFetch { after_ms: 2_000 }));
+
+        let back_in_d = VehicleDataSnapshot {
+            timestamp_ms: Some(4_000),
+            odometer_km: Some(25_000.2),
+            drive: DriveSnapshot {
+                timestamp_ms: Some(4_000),
+                shift_state: Some("D".to_owned()),
+                speed_kmh: Some(30),
+                ..DriveSnapshot::default()
+            },
+            ..VehicleDataSnapshot::default()
+        };
+        let (s2, _) = transition(s1.clone(), InputEvent::VehicleData(Box::new(back_in_d)), 4_000, &settings);
+        assert_eq!(s2.phase, VehiclePhase::Driving);
+        assert_eq!(s2.driving_shift_none_polls, 0);
+        assert_eq!(s2.last_odometer_km, Some(25_000.2));
+
+        let mut glitch2 = glitch;
+        glitch2.timestamp_ms = Some(4_000);
+        glitch2.drive.timestamp_ms = Some(4_000);
+        let (s_closed, eff_closed) = transition(s1, InputEvent::VehicleData(Box::new(glitch2)), 4_000, &settings);
+        assert_eq!(s_closed.phase, VehiclePhase::Online);
+        assert!(eff_closed.contains(&Effect::CloseDrive { drive_id: 101 }));
+
+        let parked = VehicleDataSnapshot {
+            timestamp_ms: Some(6_000),
+            drive: DriveSnapshot {
+                timestamp_ms: Some(6_000),
+                shift_state: Some("P".to_owned()),
+                ..DriveSnapshot::default()
+            },
+            ..VehicleDataSnapshot::default()
+        };
+        let (s_p, eff_p) = transition(s2, InputEvent::VehicleData(Box::new(parked)), 6_000, &settings);
+        assert_eq!(s_p.phase, VehiclePhase::Online);
+        assert!(eff_p.contains(&Effect::CloseDrive { drive_id: 101 }));
     }
 }

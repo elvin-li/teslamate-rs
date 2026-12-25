@@ -8,6 +8,52 @@ use std::borrow::Cow;
 
 const DAY_MS: i64 = 86_400_000;
 
+/// Replaces `needle` with `replacement` even if ASCII whitespace runs (`' '`, `'\t'`, `'\r'`, `'\n'`)
+/// in `sql` differ from `needle` (e.g. after upstream Grafana JSON formatting updates).
+fn replace_ws_flexible(sql: &str, needle: &str, replacement: &str) -> String {
+    if sql.contains(needle) {
+        return sql.replace(needle, replacement);
+    }
+    let tokens: Vec<&str> = needle.split_ascii_whitespace().collect();
+    if tokens.is_empty() {
+        return sql.to_owned();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + replacement.len());
+    let mut last_copied = 0usize;
+    let mut pos = 0usize;
+    let first = tokens[0];
+    while let Some(rel) = sql[pos..].find(first) {
+        let match_start = pos + rel;
+        let mut cursor = match_start + first.len();
+        let mut ok = true;
+        for tok in &tokens[1..] {
+            let ws_start = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor == ws_start || !sql[cursor..].starts_with(tok) {
+                ok = false;
+                break;
+            }
+            cursor += tok.len();
+        }
+        if ok {
+            out.push_str(&sql[last_copied..match_start]);
+            out.push_str(replacement);
+            last_copied = cursor;
+            pos = cursor;
+        } else {
+            pos = match_start + first.len();
+        }
+    }
+    if last_copied == 0 {
+        return sql.to_owned();
+    }
+    out.push_str(&sql[last_copied..]);
+    out
+}
+
 /// Rewrites known heavy built-in dashboard SQL queries into index-friendly,
 /// bounded-granularity equivalents while preserving exact output column names,
 /// types, and semantics.
@@ -83,7 +129,8 @@ pub fn optimize_panel_raw_sql<'a>(
             );
         }
         if panel_id == 5 && !raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
-            return Cow::Owned(raw_sql.replace(
+            return Cow::Owned(replace_ws_flexible(
+                raw_sql,
                 "WHERE car_id = $car_id",
                 "WHERE car_id = $car_id\n  AND ideal_battery_range_km IS NOT NULL",
             ));
@@ -92,7 +139,8 @@ pub fn optimize_panel_raw_sql<'a>(
             let mut sql = if raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
                 raw_sql.to_owned()
             } else {
-                raw_sql.replace(
+                replace_ws_flexible(
+                    raw_sql,
                     "WHERE car_id = $car_id AND outside_temp IS NOT NULL",
                     "WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL AND outside_temp IS NOT NULL",
                 )
@@ -117,9 +165,10 @@ pub fn optimize_panel_raw_sql<'a>(
             let mut sql = if raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
                 raw_sql.to_owned()
             } else {
-                raw_sql.replace(
-                    "AND car_id = $car_id\n",
-                    "AND car_id = $car_id AND ideal_battery_range_km IS NOT NULL\n",
+                replace_ws_flexible(
+                    raw_sql,
+                    "AND car_id = $car_id GROUP BY",
+                    "AND car_id = $car_id AND ideal_battery_range_km IS NOT NULL\nGROUP BY",
                 )
             };
             if span_ms >= 14 * DAY_MS {
@@ -236,18 +285,17 @@ pub fn optimize_panel_raw_sql<'a>(
 
     // Overview (`kOuP_Fggz`): partial index & interval coarsening.
     if uid == "kOuP_Fggz" {
-        if panel_id == 22 {
-            return Cow::Owned(
-                raw_sql
-                    .replace(
-                        "FROM positions, charge_dates\n\tWHERE\n\t\tcar_id = $car_id",
-                        "FROM positions, charge_dates\n\tWHERE\n\t\tcar_id = $car_id\n\t\tAND ideal_battery_range_km IS NOT NULL",
-                    )
-                    .replace(
-                        "FROM positions\n  WHERE car_id = $car_id",
-                        "FROM positions\n  WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL",
-                    ),
+        if panel_id == 22 && !raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
+            let step1 = replace_ws_flexible(
+                raw_sql,
+                "FROM positions, charge_dates WHERE car_id = $car_id",
+                "FROM positions, charge_dates\n\tWHERE\n\t\tcar_id = $car_id\n\t\tAND ideal_battery_range_km IS NOT NULL",
             );
+            return Cow::Owned(replace_ws_flexible(
+                &step1,
+                "FROM positions WHERE car_id = $car_id",
+                "FROM positions\n  WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL",
+            ));
         }
         if span_ms >= 14 * DAY_MS {
             if panel_id == 13 && ref_id == "A" {
@@ -371,5 +419,14 @@ mod tests {
         let rw_p3 = optimize_panel_raw_sql("teslamate-temperatures", 3, "A", 365 * DAY_MS, temp_p3);
         assert!(rw_p3.contains("/ 3600) * 3600"));
         assert!(rw_p3.contains("* 3600 * 100.0"));
+
+        // Whitespace/CRLF/tab resilience on partial-index predicate injection
+        let temp_p5_crlf = "SELECT date FROM positions\r\nWHERE\tcar_id   =  $car_id\r\nORDER BY date";
+        let rw_p5 = optimize_panel_raw_sql("teslamate-temperatures", 5, "A", DAY_MS, temp_p5_crlf);
+        assert!(rw_p5.contains("ideal_battery_range_km IS NOT NULL"));
+
+        let ov_p22_reformatted = "SELECT * FROM positions, charge_dates\r\n  WHERE   car_id = $car_id UNION ALL SELECT * FROM positions WHERE\tcar_id = $car_id";
+        let rw_p22 = optimize_panel_raw_sql("kOuP_Fggz", 22, "A", DAY_MS, ov_p22_reformatted);
+        assert_eq!(rw_p22.matches("ideal_battery_range_km IS NOT NULL").count(), 2);
     }
 }

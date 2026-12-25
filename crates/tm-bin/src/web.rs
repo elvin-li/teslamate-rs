@@ -2370,16 +2370,21 @@ async fn ws_live(
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
 
+fn serialize_all_summaries(summaries: &HashMap<i16, tm_core::VehicleSummary>) -> Vec<Arc<str>> {
+    summaries
+        .values()
+        .filter_map(|s| serde_json::to_string(s).ok().map(Arc::<str>::from))
+        .collect()
+}
+
 async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     // Send initial snapshots immediately on connect
-    let initial: Vec<String> = {
+    let initial = {
         let map = state.summaries.read().await;
-        map.values()
-            .filter_map(|s| serde_json::to_string(s).ok())
-            .collect()
+        serialize_all_summaries(&map)
     };
     for msg in initial {
-        if socket.send(Message::Text(msg.into())).await.is_err() {
+        if socket.send(Message::Text(msg.as_ref().into())).await.is_err() {
             return;
         }
     }
@@ -2410,21 +2415,19 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
             res = rx.recv() => {
                 match res {
                     Ok(json) => {
-                        if socket.send(Message::Text(json.into())).await.is_err() {
+                        if socket.send(Message::Text(json.as_ref().into())).await.is_err() {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::debug!(skipped, "ws client lagged; resyncing full vehicle summaries");
-                        let snapshots: Vec<String> = {
+                        let snapshots = {
                             let map = state.summaries.read().await;
-                            map.values()
-                                .filter_map(|s| serde_json::to_string(s).ok())
-                                .collect()
+                            serialize_all_summaries(&map)
                         };
                         let mut send_failed = false;
                         for msg in snapshots {
-                            if socket.send(Message::Text(msg.into())).await.is_err() {
+                            if socket.send(Message::Text(msg.as_ref().into())).await.is_err() {
                                 send_failed = true;
                                 break;
                             }
@@ -2624,7 +2627,7 @@ mod tests {
         let owner_api = tm_crypto_api::OwnerApiClient::new(http.clone(), None);
         let geocoder = Arc::new(tm_io::OsmGeocoder::new(http.clone()));
         let srtm = tm_io::SrtmReader::new(None);
-        let (ws_tx, _) = broadcast::channel(8);
+        let (ws_tx, _) = broadcast::channel::<Arc<str>>(8);
         let (shutdown_tx, _) = watch::channel(false);
         let (mqtt_units_tx, _) = watch::channel(("km".to_owned(), "C".to_owned(), "bar".to_owned()));
 

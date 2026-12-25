@@ -99,7 +99,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         list_geofences(&pool).await.unwrap_or_default(),
     ));
 
-    let (ws_tx, _) = broadcast::channel(64);
+    let (ws_tx, _) = broadcast::channel::<Arc<str>>(64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let settings = get_global_settings(&pool).await.ok();

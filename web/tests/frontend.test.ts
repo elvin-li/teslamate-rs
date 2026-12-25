@@ -12,7 +12,7 @@ import {
   resolveGrafanaThresholdColor,
   resolveSemanticThresholdColor,
 } from '../src/lib/grafanaTransforms';
-import { selectSeriesIndices } from '../src/lib/downsample';
+import { selectSeriesIndices, simplifyTrackPolyline } from '../src/lib/downsample';
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../src/lib/coords';
 import {
   mapTimeFromToPresetKey,
@@ -252,4 +252,25 @@ test('timeRangePrefs defaults daily/record dashboards to 12h and remembers last 
   assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', { range: '90d' }, store), {
     range: '90d',
   });
+});
+
+test('simplifyTrackPolyline preserves sharp hairpin turn while compressing straight highway points', () => {
+  const pts: [number, number][] = [];
+  for (let i = 0; i < 100; i++) {
+    pts.push([24.48, 118.08 + i * 0.0005]);
+  }
+  const apex: [number, number] = [24.49, 118.13];
+  pts.push(apex);
+  for (let i = 1; i <= 100; i++) {
+    pts.push([24.48, 118.13 + i * 0.0005]);
+  }
+
+  const simplified = simplifyTrackPolyline(pts, 12);
+  assert.equal(simplified.length, 12);
+  assert.deepEqual(simplified[0], pts[0]);
+  assert.deepEqual(simplified[simplified.length - 1], pts[pts.length - 1]);
+  assert.ok(
+    simplified.some((p) => p[0] === apex[0] && p[1] === apex[1]),
+    'RDP simplifier must preserve sharp hairpin turn apex'
+  );
 });

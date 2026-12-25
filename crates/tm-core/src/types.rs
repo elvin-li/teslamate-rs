@@ -121,6 +121,8 @@ pub struct VehicleState {
     #[serde(default)]
     pub stream_heard_at_ms: Option<MonoMs>,
     pub driving_offline_polls: u8,
+    #[serde(default)]
+    pub driving_shift_none_polls: u8,
     pub driving_offline_since_ms: Option<i64>,
     #[serde(default)]
     pub activity_offline_since_ms: Option<MonoMs>,
@@ -152,6 +154,7 @@ impl VehicleState {
             stream_blind: None,
             stream_heard_at_ms: None,
             driving_offline_polls: 0,
+            driving_shift_none_polls: 0,
             driving_offline_since_ms: None,
             activity_offline_since_ms: None,
             last_driving_snapshot: None,
@@ -368,3 +371,19 @@ pub enum DbStateKind {
 }
 
 pub type Effects = SmallVec<[Effect; 8]>;
+
+/// Rejects non-finite, zero/negative, out-of-range (`> 5_000_000 km`), or backward-jumping
+/// (`raw + 1.0 < prev`) odometer telemetry caused by transient CAN/MCU glitches.
+pub fn sanitize_odometer_km(prev: Option<f64>, raw: Option<f64>) -> Option<f64> {
+    let o = raw?;
+    if !o.is_finite() || o <= 0.0 || o > 5_000_000.0 {
+        return None;
+    }
+    if let Some(last) = prev
+        && last.is_finite()
+        && o + 1.0 < last
+    {
+        return None;
+    }
+    Some(o)
+}
