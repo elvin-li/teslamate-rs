@@ -1757,19 +1757,17 @@ async fn begin_readonly_tx(
         .begin_with("BEGIN TRANSACTION READ ONLY")
         .await
         .map_err(|e| format!("tx begin error: {e}"))?;
-    sqlx::query("SET LOCAL TimeZone = 'UTC'")
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("tx timezone error: {e}"))?;
-    // Keep window/group sorts in RAM instead of spilling temporary files (`pgsql_tmp`) to SSD
-    sqlx::query("SET LOCAL work_mem = '16MB'")
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("tx work_mem error: {e}"))?;
-    sqlx::query("SET LOCAL statement_timeout = '15000ms'")
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("tx timeout error: {e}"))?;
+    // Batch all 4 transaction-local GUCs into a single prepared round-trip (1 round-trip instead
+    // of 3) and cap `temp_file_limit` at 64MB to protect SSDs against runaway temp spills.
+    sqlx::query(
+        "SELECT set_config('TimeZone', 'UTC', true), \
+                set_config('work_mem', '16MB', true), \
+                set_config('statement_timeout', '15000ms', true), \
+                set_config('temp_file_limit', '64MB', true)",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("tx local config error: {e}"))?;
     Ok(tx)
 }
 

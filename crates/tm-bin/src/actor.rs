@@ -1575,11 +1575,33 @@ async fn run_vehicle_actor(
                             };
                             let addr_id = app
                                 .geocoder
-                                .find_or_lookup_address(&app.pool, pos.latitude, pos.longitude, "en")
+                                .find_cached_address(&app.pool, pos.latitude, pos.longitude)
                                 .await;
                             let dt = ts_ms_to_naive(ts_ms);
                             if let Ok(cp) = start_charging_process(&app.pool, car.id, pos_id, dt, addr_id, gf_id).await {
                                 machine_state.active_charging_id = Some(cp.id);
+                                if addr_id.is_none() {
+                                    let app_bg = Arc::clone(&app);
+                                    let cp_id = cp.id;
+                                    let lat_d = pos.latitude;
+                                    let lon_d = pos.longitude;
+                                    tokio::spawn(async move {
+                                        if let Some(resolved_id) = app_bg
+                                            .geocoder
+                                            .find_or_lookup_address(&app_bg.pool, lat_d, lon_d, "en")
+                                            .await
+                                        {
+                                            let _ = sqlx::query(
+                                                "UPDATE public.charging_processes SET address_id = $1 WHERE id = $2 AND address_id IS NULL",
+                                            )
+                                            .bind(resolved_id)
+                                            .bind(cp_id)
+                                            .execute(&app_bg.pool)
+                                            .await;
+                                            app_bg.grafana.cache.clear().await;
+                                        }
+                                    });
+                                }
                                 if let Some(ref d) = last_data
                                     && let Some(nc) = build_charge(d)
                                 {
@@ -1689,16 +1711,17 @@ async fn run_vehicle_actor(
                                 }
                                 _ => None,
                             };
-                            let addr_id = match (
-                                to_dec(lat_opt, 6),
-                                to_dec(lon_opt, 6),
-                            ) {
-                                (Some(lat_d), Some(lon_d)) => {
+                            let coords_dec = match (to_dec(lat_opt, 6), to_dec(lon_opt, 6)) {
+                                (Some(la), Some(lo)) => Some((la, lo)),
+                                _ => None,
+                            };
+                            let addr_id = match coords_dec {
+                                Some((lat_d, lon_d)) => {
                                     app.geocoder
-                                        .find_or_lookup_address(&app.pool, lat_d, lon_d, "en")
+                                        .find_cached_address(&app.pool, lat_d, lon_d)
                                         .await
                                 }
-                                _ => None,
+                                None => None,
                             };
                             if let Ok(cp) = start_charging_process(
                                 &app.pool,
@@ -1710,6 +1733,28 @@ async fn run_vehicle_actor(
                             )
                             .await
                             {
+                                if addr_id.is_none()
+                                    && let Some((lat_d, lon_d)) = coords_dec
+                                {
+                                    let app_bg = Arc::clone(&app);
+                                    let cp_id = cp.id;
+                                    tokio::spawn(async move {
+                                        if let Some(resolved_id) = app_bg
+                                            .geocoder
+                                            .find_or_lookup_address(&app_bg.pool, lat_d, lon_d, "en")
+                                            .await
+                                        {
+                                            let _ = sqlx::query(
+                                                "UPDATE public.charging_processes SET address_id = $1 WHERE id = $2 AND address_id IS NULL",
+                                            )
+                                            .bind(resolved_id)
+                                            .bind(cp_id)
+                                            .execute(&app_bg.pool)
+                                            .await;
+                                            app_bg.grafana.cache.clear().await;
+                                        }
+                                    });
+                                }
                                 if let Some(mut first_nc) = build_charge(&start_snapshot) {
                                     if first_nc.date < pos_dt {
                                         first_nc.date = pos_dt;

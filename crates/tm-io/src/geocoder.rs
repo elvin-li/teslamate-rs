@@ -47,6 +47,19 @@ impl OsmGeocoder {
         }
     }
 
+    pub async fn find_cached_address(
+        &self,
+        pool: &PgPool,
+        lat: Decimal,
+        lon: Decimal,
+    ) -> Option<i32> {
+        find_address_near(pool, lat, lon, 35.0)
+            .await
+            .ok()
+            .flatten()
+            .map(|a| a.id)
+    }
+
     pub async fn find_or_lookup_address(
         &self,
         pool: &PgPool,
@@ -54,8 +67,8 @@ impl OsmGeocoder {
         lon: Decimal,
         lang: &str,
     ) -> Option<i32> {
-        if let Ok(Some(cached)) = find_address_near(pool, lat, lon, 35.0).await {
-            return Some(cached.id);
+        if let Some(id) = self.find_cached_address(pool, lat, lon).await {
+            return Some(id);
         }
 
         // Enforce >= 1.1s spacing per Nominatim usage policy & re-check DB cache under lock

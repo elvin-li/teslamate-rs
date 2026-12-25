@@ -156,6 +156,51 @@ impl DirtyTracker {
         }
     }
 
+    /// Stack-formatted dirty check for `(namespace, car_id, key)`: avoids heap-allocating
+    /// ~50 topic `String`s every 500ms telemetry tick when payload hashes have not changed.
+    pub fn should_publish_car_key(
+        &mut self,
+        namespace: Option<&str>,
+        car_id: i16,
+        key: &str,
+        payload: &str,
+        force_always: bool,
+    ) -> Option<String> {
+        let mut ph = FxHasher::default();
+        payload.hash(&mut ph);
+        let digest = ph.finish();
+
+        let ns_clean = namespace.map(str::trim).filter(|s| !s.is_empty());
+        let mut stack_buf = [0u8; 160];
+        let mut cursor = std::io::Cursor::new(&mut stack_buf[..]);
+        let wrote_ok = {
+            use std::io::Write as _;
+            match ns_clean {
+                Some(ns) => write!(cursor, "teslamate/{ns}/cars/{car_id}/{key}").is_ok(),
+                None => write!(cursor, "teslamate/cars/{car_id}/{key}").is_ok(),
+            }
+        };
+        if wrote_ok {
+            let len = cursor.position() as usize;
+            if let Ok(topic_ref) = std::str::from_utf8(&stack_buf[..len]) {
+                if !force_always
+                    && self.last_hashes.get(topic_ref).is_some_and(|&prev| prev == digest)
+                {
+                    return None;
+                }
+                let owned = topic_ref.to_owned();
+                self.last_hashes.insert(owned.clone(), digest);
+                return Some(owned);
+            }
+        }
+        let topic = build_topic(namespace, car_id, key);
+        if self.should_publish(&topic, payload, force_always) {
+            Some(topic)
+        } else {
+            None
+        }
+    }
+
     pub fn clear(&mut self) {
         self.last_hashes.clear();
     }
@@ -436,9 +481,10 @@ pub fn summary_to_messages(
 
     let mut out = Vec::new();
     for (key, payload, retain) in raw {
-        let topic = build_topic(namespace, summary.car_id, key);
         let force = key == "healthy";
-        if dirty.should_publish(&topic, &payload, force) {
+        if let Some(topic) =
+            dirty.should_publish_car_key(namespace, summary.car_id, key, &payload, force)
+        {
             out.push(OutgoingMessage {
                 topic,
                 payload,

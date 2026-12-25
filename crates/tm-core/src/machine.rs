@@ -1113,7 +1113,7 @@ fn can_fall_asleep(data: &VehicleDataSnapshot, settings: &CarSettings) -> Result
     if data.is_preconditioning == Some(true) {
         return Err(SleepBlocker::Preconditioning);
     }
-    if data.climate_keeper_mode.as_deref() == Some("dog") {
+    if matches!(data.climate_keeper_mode.as_deref(), Some("dog" | "camp" | "keep")) {
         return Err(SleepBlocker::DogMode);
     }
     if data.sentry_mode == Some(true) {
@@ -1528,5 +1528,34 @@ mod proptests {
         let (s_p, eff_p) = transition(s2, InputEvent::VehicleData(Box::new(parked)), 6_000, &settings);
         assert_eq!(s_p.phase, VehiclePhase::Online);
         assert!(eff_p.contains(&Effect::CloseDrive { drive_id: 101 }));
+    }
+
+    #[test]
+    fn camp_and_keep_climate_keeper_modes_prevent_premature_suspend() {
+        use crate::types::DriveSnapshot;
+        let settings = CarSettings::default();
+        for mode in ["dog", "camp", "keep"] {
+            let mut state = VehicleState::new(0);
+            state.phase = VehiclePhase::Online;
+            state.last_used_ms = 0;
+            let snap = VehicleDataSnapshot {
+                timestamp_ms: Some(30 * 60_000),
+                climate_keeper_mode: Some(mode.to_owned()),
+                locked: Some(true),
+                drive: DriveSnapshot::default(),
+                ..VehicleDataSnapshot::default()
+            };
+            let (next, _) = transition(
+                state,
+                InputEvent::VehicleData(Box::new(snap)),
+                30 * 60_000,
+                &settings,
+            );
+            assert_eq!(
+                next.phase,
+                VehiclePhase::Online,
+                "climate_keeper_mode={mode} must keep vehicle Online instead of Suspending"
+            );
+        }
     }
 }

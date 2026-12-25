@@ -330,6 +330,20 @@ pub fn optimize_panel_raw_sql<'a>(
         }
     }
 
+    // Drive Details (`zm7wN6Zgz`, single-drive path; `drive_id=all` uses `execute_drive_details_all_fast`):
+    // Inject `AND drive_id = $drive_id` so panels P4, P6, P8, P20, P32, P39 hit
+    // `positions_drive_id_date_btree_idx (drive_id, date, id)` directly instead of BRIN heap scans.
+    if uid == "zm7wN6Zgz"
+        && matches!(panel_id, 4 | 6 | 8 | 20 | 32 | 39)
+        && !raw_sql.contains("drive_id")
+    {
+        return Cow::Owned(replace_ws_flexible(
+            raw_sql,
+            "FROM positions WHERE car_id = $car_id",
+            "FROM positions WHERE car_id = $car_id AND drive_id = $drive_id",
+        ));
+    }
+
     Cow::Borrowed(raw_sql)
 }
 
@@ -428,5 +442,9 @@ mod tests {
         let ov_p22_reformatted = "SELECT * FROM positions, charge_dates\r\n  WHERE   car_id = $car_id UNION ALL SELECT * FROM positions WHERE\tcar_id = $car_id";
         let rw_p22 = optimize_panel_raw_sql("kOuP_Fggz", 22, "A", DAY_MS, ov_p22_reformatted);
         assert_eq!(rw_p22.matches("ideal_battery_range_km IS NOT NULL").count(), 2);
+
+        let dd_p39 = "SELECT speed FROM\n\tpositions\nWHERE\n car_id = $car_id AND $__timeFilter(date) ORDER BY date ASC";
+        let rw_dd = optimize_panel_raw_sql("zm7wN6Zgz", 39, "A", 3_600_000, dd_p39);
+        assert!(rw_dd.contains("AND drive_id = $drive_id"));
     }
 }

@@ -402,7 +402,7 @@ async fn call_tool(
 
     match name {
         "list_vehicles" => {
-            let cars = list_cars_with_settings(&state.pool)
+            let cars = list_cars_with_settings(&state.analytics_pool)
                 .await
                 .map_err(|e| e.to_string())?;
             let items: Vec<Value> = cars
@@ -433,11 +433,11 @@ async fn call_tool(
             let car_id = require_car_id()?;
             let days = args.get("days").and_then(Value::as_i64).unwrap_or(30).clamp(1, 365);
             let limit = clamp_limit(args.get("limit").and_then(Value::as_u64), 20);
-            let settings = get_global_settings(&state.pool).await.map_err(|e| e.to_string())?;
+            let settings = get_global_settings(&state.analytics_pool).await.map_err(|e| e.to_string())?;
             let to = Utc::now().naive_utc();
             let from = to - chrono::Duration::days(days);
             let rows = list_drives(
-                &state.pool,
+                &state.analytics_pool,
                 &DrivesFilter {
                     car_id,
                     from,
@@ -474,7 +474,7 @@ async fn call_tool(
             let limit = clamp_limit(args.get("limit").and_then(Value::as_u64), 20);
             let to = Utc::now().naive_utc();
             let from = to - chrono::Duration::days(days);
-            let mut rows = list_charges(&state.pool, car_id, from, to)
+            let mut rows = list_charges(&state.analytics_pool, car_id, from, to)
                 .await
                 .map_err(|e| e.to_string())?;
             rows.truncate(limit);
@@ -482,7 +482,7 @@ async fn call_tool(
         }
         "get_battery_health" => {
             let car_id = require_car_id()?;
-            let mut rep = get_battery_health_v2(&state.pool, car_id)
+            let mut rep = get_battery_health_v2(&state.analytics_pool, car_id)
                 .await
                 .map_err(|e| e.to_string())?;
             // Keep response compact for LLM context windows
@@ -501,7 +501,7 @@ async fn call_tool(
                 .map(str::to_owned)
                 .unwrap_or_else(|| now_local.format("%Y-%m").to_string());
             let rep = get_monthly_report_ext(
-                &state.pool,
+                &state.analytics_pool,
                 car_id,
                 &month,
                 tz,
@@ -517,7 +517,7 @@ async fn call_tool(
             let year = args.get("year").and_then(Value::as_i64).map(|y| y as i32);
             let tz = (args.get("tz_offset").and_then(Value::as_i64).unwrap_or(0).clamp(-840, 840)) as i32;
             let rep = get_year_review(
-                &state.pool,
+                &state.analytics_pool,
                 car_id,
                 year,
                 tz,
@@ -534,7 +534,7 @@ async fn call_tool(
             let limit = clamp_limit(args.get("limit").and_then(Value::as_u64), 20);
             let since = Utc::now().naive_utc() - chrono::Duration::days(days);
             let places = get_frequent_places_ext(
-                &state.pool,
+                &state.analytics_pool,
                 car_id,
                 Some(since),
                 None,

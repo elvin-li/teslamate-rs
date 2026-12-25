@@ -23,7 +23,7 @@ import {
   weatherApi,
   WeatherPoint,
 } from '../../lib/api';
-import { findNearestTimestampIndex } from '../../lib/downsample';
+import { findNearestTimestampIndex, simplifyTrackPolyline } from '../../lib/downsample';
 import { useThemeColors } from '../../lib/themeStore';
 import { OsmMap, StatPanel } from '../../components/GrafanaWidgets';
 import { ShareCardModal } from '../../components/ShareCardModal';
@@ -148,7 +148,13 @@ export function DriveDetailPanel({
   }, []);
 
   const polyData = useMemo(() => {
-    if (!detail) return { poly: [] as [number, number][], tsIdxToPolyIdx: [] as number[] };
+    if (!detail) {
+      return {
+        poly: [] as [number, number][],
+        displayPoly: [] as [number, number][],
+        tsIdxToPolyIdx: [] as number[],
+      };
+    }
     const poly: [number, number][] = [];
     const tsIdxToPolyIdx: number[] = new Array(detail.lat.length);
     for (let i = 0; i < detail.lat.length; i++) {
@@ -161,7 +167,8 @@ export function DriveDetailPanel({
         tsIdxToPolyIdx[i] = -1;
       }
     }
-    return { poly, tsIdxToPolyIdx };
+    const displayPoly = poly.length > 3000 ? simplifyTrackPolyline(poly, 3000) : poly;
+    return { poly, displayPoly, tsIdxToPolyIdx };
   }, [detail]);
 
   const mainChartOption = useMemo(() => {
@@ -453,7 +460,7 @@ export function DriveDetailPanel({
           <div class="box p-0" style={{ overflow: 'hidden' }}>
             <OsmMap
               center={polyData.poly[0]}
-              polyline={polyData.poly}
+              polyline={polyData.displayPoly}
               cursorCoord={cursorCoord}
               height={445}
               showGcjToggle

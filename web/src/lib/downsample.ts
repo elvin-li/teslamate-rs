@@ -186,9 +186,13 @@ export function findNearestTimestampIndex(ts: ArrayLike<number>, targetMs: numbe
 }
 
 /**
- * Simplifies a `[lat, lon][]` GPS polyline to at most `maxPoints` vertices using an
- * iterative Ramer-Douglas-Peucker importance pass in equirectangular local meters so
- * sharp corners/hairpins and endpoints are preserved while straight highway runs collapse.
+ * Simplifies a `[lat, lon][]` GPS polyline to at most `maxPoints` vertices using a
+ * bounded priority-queue (max-heap) Ramer-Douglas-Peucker pass in equirectangular local meters.
+ *
+ * Unlike full-tree RDP recursion (which degrades to O(N^2) on collinear/stationary GPS runs and
+ * can invert parent/child split weights), popping only the top `maxPoints - 2` intervals from a
+ * max-heap runs in O(N log(maxPoints)), stops immediately when remaining chords have zero
+ * deviation, and strictly preserves hierarchical parent-before-child vertex selection.
  */
 export function simplifyTrackPolyline(
   points: [number, number][],
@@ -200,66 +204,132 @@ export function simplifyTrackPolyline(
   const midLatRad = (points[n >> 1][0] * Math.PI) / 180;
   const cosLat = Math.max(0.05, Math.cos(midLatRad));
   const METERS_PER_DEG = 111_320;
-
-  const sqPerpDistMeters = (i: number, a: number, b: number): number => {
-    const ax = points[a][1] * cosLat * METERS_PER_DEG;
-    const ay = points[a][0] * METERS_PER_DEG;
-    const bx = points[b][1] * cosLat * METERS_PER_DEG;
-    const by = points[b][0] * METERS_PER_DEG;
-    const px = points[i][1] * cosLat * METERS_PER_DEG;
-    const py = points[i][0] * METERS_PER_DEG;
-    const dx = bx - ax;
-    const dy = by - ay;
-    const lenSq = dx * dx + dy * dy;
-    if (lenSq <= 1e-12) {
-      const ex = px - ax;
-      const ey = py - ay;
-      return ex * ex + ey * ey;
-    }
-    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
-    const projX = ax + t * dx - px;
-    const projY = ay + t * dy - py;
-    return projX * projX + projY * projY;
-  };
-
-  // Compute each interior vertex's RDP split deviation squared once in O(N log N)
-  const weights = new Float64Array(n);
-  weights[0] = Infinity;
-  weights[n - 1] = Infinity;
-  const stack: number[] = [0, n - 1];
-  while (stack.length >= 2) {
-    const b = stack.pop()!;
-    const a = stack.pop()!;
-    if (b - a <= 1) continue;
-    let maxDistSq = -1;
-    let splitIdx = -1;
-    for (let i = a + 1; i < b; i++) {
-      const dSq = sqPerpDistMeters(i, a, b);
-      if (dSq > maxDistSq) {
-        maxDistSq = dSq;
-        splitIdx = i;
-      }
-    }
-    if (splitIdx > a) {
-      weights[splitIdx] = maxDistSq;
-      stack.push(a, splitIdx, splitIdx, b);
-    }
+  const xMeters = new Float64Array(n);
+  const yMeters = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    xMeters[i] = points[i][1] * cosLat * METERS_PER_DEG;
+    yMeters[i] = points[i][0] * METERS_PER_DEG;
   }
 
-  // Keep the top `maxPoints` vertices by geometric deviation while preserving original order
-  const order = Array.from({ length: n - 2 }, (_, k) => k + 1);
-  order.sort((i, j) => weights[j] - weights[i] || i - j);
+  interface RdpSpan {
+    a: number;
+    b: number;
+    split: number;
+    distSq: number;
+  }
+
+  const measureSpan = (a: number, b: number): RdpSpan | null => {
+    if (b - a <= 1) return null;
+    const ax = xMeters[a];
+    const ay = yMeters[a];
+    const dx = xMeters[b] - ax;
+    const dy = yMeters[b] - ay;
+    const lenSq = dx * dx + dy * dy;
+    let maxDistSq = 0;
+    let split = -1;
+    if (lenSq <= 1e-12) {
+      for (let i = a + 1; i < b; i++) {
+        const ex = xMeters[i] - ax;
+        const ey = yMeters[i] - ay;
+        const dSq = ex * ex + ey * ey;
+        if (dSq > maxDistSq) {
+          maxDistSq = dSq;
+          split = i;
+        }
+      }
+    } else {
+      const invLenSq = 1 / lenSq;
+      for (let i = a + 1; i < b; i++) {
+        const px = xMeters[i];
+        const py = yMeters[i];
+        let t = ((px - ax) * dx + (py - ay) * dy) * invLenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+        const projX = ax + t * dx - px;
+        const projY = ay + t * dy - py;
+        const dSq = projX * projX + projY * projY;
+        if (dSq > maxDistSq) {
+          maxDistSq = dSq;
+          split = i;
+        }
+      }
+    }
+    return split > a ? { a, b, split, distSq: maxDistSq } : null;
+  };
+
+  const heap: RdpSpan[] = [];
+  const higher = (x: RdpSpan, y: RdpSpan) =>
+    x.distSq > y.distSq || (x.distSq === y.distSq && x.split < y.split);
+
+  const pushHeap = (span: RdpSpan | null) => {
+    if (!span) return;
+    heap.push(span);
+    let idx = heap.length - 1;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (!higher(heap[idx], heap[parent])) break;
+      const tmp = heap[parent];
+      heap[parent] = heap[idx];
+      heap[idx] = tmp;
+      idx = parent;
+    }
+  };
+
+  const popHeap = (): RdpSpan | undefined => {
+    if (heap.length === 0) return undefined;
+    const top = heap[0];
+    const last = heap.pop()!;
+    if (heap.length > 0) {
+      heap[0] = last;
+      let idx = 0;
+      const len = heap.length;
+      while (true) {
+        const left = (idx << 1) + 1;
+        const right = left + 1;
+        let best = idx;
+        if (left < len && higher(heap[left], heap[best])) best = left;
+        if (right < len && higher(heap[right], heap[best])) best = right;
+        if (best === idx) break;
+        const tmp = heap[idx];
+        heap[idx] = heap[best];
+        heap[best] = tmp;
+        idx = best;
+      }
+    }
+    return top;
+  };
+
   const keep = new Uint8Array(n);
   keep[0] = 1;
   keep[n - 1] = 1;
-  const innerBudget = maxPoints - 2;
-  for (let k = 0; k < innerBudget && k < order.length; k++) {
-    keep[order[k]] = 1;
+  let keptCount = 2;
+
+  pushHeap(measureSpan(0, n - 1));
+  while (keptCount < maxPoints && heap.length > 0) {
+    const top = popHeap()!;
+    keep[top.split] = 1;
+    keptCount++;
+    if (keptCount >= maxPoints) break;
+    pushHeap(measureSpan(top.a, top.split));
+    pushHeap(measureSpan(top.split, top.b));
   }
 
-  const out: [number, number][] = [];
+  // If collinear plateaus left room in budget, sample evenly across remaining interior gaps
+  if (keptCount < maxPoints) {
+    const remaining = maxPoints - keptCount;
+    const stride = Math.max(1, Math.floor((n - 2) / (remaining + 1)));
+    for (let i = stride; i < n - 1 && keptCount < maxPoints; i += stride) {
+      if (keep[i] === 0) {
+        keep[i] = 1;
+        keptCount++;
+      }
+    }
+  }
+
+  const out: [number, number][] = new Array(keptCount);
+  let w = 0;
   for (let i = 0; i < n; i++) {
-    if (keep[i] === 1) out.push(points[i]);
+    if (keep[i] === 1) out[w++] = points[i];
   }
   return out;
 }

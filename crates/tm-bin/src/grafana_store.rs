@@ -878,11 +878,12 @@ fn build_cache_key(uid: &str, req: &GrafanaQueryRequest) -> String {
     let bucket_to = req.to_ms.map(|m| m / 30_000).unwrap_or(-1);
     let mut pairs: Vec<(&String, &String)> = req.vars.iter().collect();
     pairs.sort_by(|a, b| a.0.cmp(b.0));
-    let vars_str = pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&");
+    // Length-prefixed encoding prevents delimiter collisions when `$location` contains `&`, `=`, or `|`
+    let mut vars_str = String::with_capacity(pairs.len() * 16);
+    for (k, v) in pairs {
+        use std::fmt::Write as _;
+        let _ = write!(vars_str, "{}:{}={}:{};", k.len(), k, v.len(), v);
+    }
     let pids = req
         .panel_ids
         .as_ref()
@@ -898,8 +899,10 @@ fn build_cache_key(uid: &str, req: &GrafanaQueryRequest) -> String {
         .and_then(tm_db::grafana_engine::sanitize_iana_tz_syntax)
         .unwrap_or("");
     format!(
-        "{uid}|{bucket_from}|{bucket_to}|{}|{tz_key}|{vars_str}|{pids}",
-        req.tz_offset_mins.unwrap_or(0)
+        "{}:{uid}|{bucket_from}|{bucket_to}|{}|{}:{tz_key}|{vars_str}|{pids}",
+        uid.len(),
+        req.tz_offset_mins.unwrap_or(0),
+        tz_key.len()
     )
 }
 
@@ -965,5 +968,21 @@ mod tests {
         let dec = gunzip_bytes(&hit).unwrap();
         let parsed: Value = serde_json::from_slice(&dec).unwrap();
         assert_eq!(parsed.get("cached").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn build_cache_key_prevents_delimiter_collisions_on_arbitrary_filter_strings() {
+        let mut r1 = GrafanaQueryRequest::default();
+        r1.vars.insert("a".to_owned(), "1&b=2".to_owned());
+
+        let mut r2 = GrafanaQueryRequest::default();
+        r2.vars.insert("a".to_owned(), "1".to_owned());
+        r2.vars.insert("b".to_owned(), "2".to_owned());
+
+        assert_ne!(
+            build_cache_key("Y8upc6ZRk", &r1),
+            build_cache_key("Y8upc6ZRk", &r2),
+            "distinct variable maps containing '&' and '=' must never collide in cache key"
+        );
     }
 }

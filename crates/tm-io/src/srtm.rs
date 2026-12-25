@@ -92,10 +92,18 @@ impl DownloadState {
 /// Never loads `.hgt` tiles into heap memory; reads strictly 8 bytes
 /// (two 4-byte adjacent row reads via `read_exact_at`) per lookup.
 #[derive(Clone, Debug)]
+struct CachedTileFd {
+    name: String,
+    file: Arc<File>,
+    file_len: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct SrtmReader {
     cache_dir: Option<PathBuf>,
     base_url: String,
     state: Arc<Mutex<DownloadState>>,
+    fd_cache: Arc<Mutex<Vec<CachedTileFd>>>,
     download_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -111,6 +119,7 @@ impl SrtmReader {
             cache_dir,
             base_url: DEFAULT_SKADI_BASE_URL.to_owned(),
             state: Arc::new(Mutex::new(DownloadState::default())),
+            fd_cache: Arc::new(Mutex::new(Vec::with_capacity(2))),
             download_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -150,15 +159,42 @@ impl SrtmReader {
         )
     }
 
-    /// Zero-heap lookup via strictly 8 bytes (`read_exact_at`) from disk.
+    /// Zero-heap lookup via strictly 8 bytes (`read_exact_at`) using a 2-slot open-fd cache
+    /// (0 bytes of tile data kept in RAM; eliminates repeated `open`/`fstat`/`close` syscalls).
     pub fn lookup(&self, lat: f64, lon: f64) -> Option<i16> {
         let dir = self.cache_dir.as_deref()?;
         if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
             return None;
         }
-        let path = dir.join(Self::tile_name(lat, lon));
-        let file = File::open(&path).ok()?;
-        elevation_from_file(&file, lat, lon)
+        let tile_name = Self::tile_name(lat, lon);
+        let cached = {
+            let guard = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().find(|e| e.name == tile_name).cloned()
+        };
+        let (file, file_len) = if let Some(hit) = cached {
+            (hit.file, hit.file_len)
+        } else {
+            let path = dir.join(&tile_name);
+            let f = File::open(&path).ok()?;
+            let len = f.metadata().ok()?.len();
+            if len != SRTM3_BYTES && len != SRTM1_BYTES {
+                return None;
+            }
+            let arc_f = Arc::new(f);
+            let mut guard = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.iter().any(|e| e.name == tile_name) {
+                if guard.len() >= 2 {
+                    guard.remove(0);
+                }
+                guard.push(CachedTileFd {
+                    name: tile_name,
+                    file: Arc::clone(&arc_f),
+                    file_len: len,
+                });
+            }
+            (arc_f, len)
+        };
+        elevation_from_file_with_len(&file, file_len, lat, lon)
     }
 
     /// Alias preserved for existing callers.
@@ -271,6 +307,10 @@ impl SrtmReader {
                     return Err(SrtmError::Io(e));
                 }
                 tmp_guard.armed = false;
+                {
+                    let mut fds = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    fds.retain(|e| e.name != tile_file);
+                }
                 self.state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -375,6 +415,10 @@ async fn stream_gunzip_to_file(
 
 pub fn elevation_from_file(file: &File, lat: f64, lon: f64) -> Option<i16> {
     let file_len = file.metadata().ok()?.len();
+    elevation_from_file_with_len(file, file_len, lat, lon)
+}
+
+fn elevation_from_file_with_len(file: &File, file_len: u64, lat: f64, lon: f64) -> Option<i16> {
     let samples = match file_len {
         SRTM3_BYTES => SRTM3_SAMPLES,
         SRTM1_BYTES => SRTM1_SAMPLES,

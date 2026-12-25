@@ -595,9 +595,9 @@ async fn drives_picker(
     State(state): State<Arc<AppState>>,
     Query(q): Query<DrivesQuery>,
 ) -> ApiRes<Vec<tm_db::analytics::DrivePickerRow>> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let settings = get_global_settings(&state.analytics_pool).await.map_err(db_err)?;
     let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
-    let rows = list_drives_picker(&state.pool, q.car_id, from, to, settings.unit_of_length)
+    let rows = list_drives_picker(&state.analytics_pool, q.car_id, from, to, settings.unit_of_length)
         .await
         .map_err(db_err)?;
     Ok(Json(rows))
@@ -607,10 +607,10 @@ async fn fetch_drives_rows(
     state: &AppState,
     q: DrivesQuery,
 ) -> Result<Vec<tm_db::analytics::DriveListRow>, (StatusCode, String)> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let settings = get_global_settings(&state.analytics_pool).await.map_err(db_err)?;
     let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
     let rows = list_drives(
-        &state.pool,
+        &state.analytics_pool,
         &DrivesFilter {
             car_id: q.car_id,
             from,
@@ -753,7 +753,7 @@ async fn charges_export_csv(
     }
     let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
     let rows = filter_charge_rows(
-        list_charges(&state.pool, q.car_id, from, to)
+        list_charges(&state.analytics_pool, q.car_id, from, to)
             .await
             .map_err(db_err)?,
         &q,
@@ -796,7 +796,7 @@ async fn drive_detail(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,
 ) -> ApiRes<tm_db::analytics::ColumnarDriveTelemetry> {
-    let data = get_drive_telemetry(&state.pool, id).await.map_err(db_err)?;
+    let data = get_drive_telemetry(&state.analytics_pool, id).await.map_err(db_err)?;
     Ok(Json(data))
 }
 
@@ -905,7 +905,7 @@ async fn drive_gpx(
 ) -> Result<Response, (StatusCode, String)> {
     const GPX_PAGE_SIZE: i64 = 2000;
 
-    let Some((car_id, start_date, end_date)) = get_drive_gpx_meta(&state.pool, id).await.map_err(db_err)? else {
+    let Some((car_id, start_date, end_date)) = get_drive_gpx_meta(&state.analytics_pool, id).await.map_err(db_err)? else {
         return Err((
             StatusCode::NOT_FOUND,
             format!("Drive #{id} not found or has no GPS points"),
@@ -918,7 +918,7 @@ async fn drive_gpx(
     let mut has_more = false;
 
     loop {
-        let page = fetch_drive_gpx_page(&state.pool, id, car_id, start_date, end_date, cursor, GPX_PAGE_SIZE)
+        let page = fetch_drive_gpx_page(&state.analytics_pool, id, car_id, start_date, end_date, cursor, GPX_PAGE_SIZE)
             .await
             .map_err(db_err)?;
         if page.is_empty() {
@@ -1150,7 +1150,7 @@ async fn charges_list(
 ) -> ApiRes<serde_json::Value> {
     let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
     let items = filter_charge_rows(
-        list_charges(&state.pool, q.car_id, from, to)
+        list_charges(&state.analytics_pool, q.car_id, from, to)
             .await
             .map_err(db_err)?,
         &q,
@@ -1163,7 +1163,7 @@ async fn charge_curve(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,
 ) -> ApiRes<tm_db::analytics::ColumnarChargeTelemetry> {
-    let data = get_charge_telemetry(&state.pool, id).await.map_err(db_err)?;
+    let data = get_charge_telemetry(&state.analytics_pool, id).await.map_err(db_err)?;
     Ok(Json(data))
 }
 
@@ -1202,7 +1202,7 @@ async fn battery_health(
     State(state): State<Arc<AppState>>,
     Query(q): Query<CarIdQuery>,
 ) -> ApiRes<tm_db::analytics::BatteryHealthReport> {
-    let report = get_battery_health_v2(&state.pool, q.car_id)
+    let report = get_battery_health_v2(&state.analytics_pool, q.car_id)
         .await
         .map_err(db_err)?;
     Ok(Json(report))
@@ -1212,11 +1212,11 @@ async fn home_summary(
     State(state): State<Arc<AppState>>,
     Query(q): Query<CarIdQuery>,
 ) -> ApiRes<HomeSummaryResponse> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let settings = get_global_settings(&state.analytics_pool).await.map_err(db_err)?;
     let prefs = state.feature_prefs.read().await.clone();
     let (from, to) = parse_list_bounds(None, None, Some("30d"));
     let summary = get_home_summary_ext(
-        &state.pool,
+        &state.analytics_pool,
         q.car_id,
         from,
         to,
@@ -1301,7 +1301,7 @@ async fn drive_speed_bands(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,
 ) -> ApiRes<tm_db::analytics::SpeedBandsReport> {
-    let res = get_drive_speed_bands(&state.pool, id)
+    let res = get_drive_speed_bands(&state.analytics_pool, id)
         .await
         .map_err(db_err)?;
     Ok(Json(res))
@@ -1341,7 +1341,7 @@ async fn frequent_places(
     };
     let lim = q.limit.unwrap_or(25).clamp(1, 200) as i64;
     let rows = get_frequent_places_ext(
-        &state.pool,
+        &state.analytics_pool,
         q.car_id,
         since,
         None,
@@ -1397,7 +1397,7 @@ async fn day_timeline(
         .as_deref()
         .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
         .unwrap_or(local_today);
-    let tl = get_day_timeline(&state.pool, q.car_id, date, tz)
+    let tl = get_day_timeline(&state.analytics_pool, q.car_id, date, tz)
         .await
         .map_err(db_err)?;
     Ok(Json(tl))
@@ -1413,7 +1413,7 @@ async fn efficiency_temp(
     State(state): State<Arc<AppState>>,
     Query(q): Query<EffTempQuery>,
 ) -> ApiRes<Vec<tm_db::analytics::EfficiencyTempBin>> {
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let settings = get_global_settings(&state.analytics_pool).await.map_err(db_err)?;
     let bounds = if q.range.as_deref().is_some_and(|r| r != "all") {
         Some(parse_list_bounds(None, None, q.range.as_deref()))
     } else {
@@ -1460,9 +1460,9 @@ async fn journeys_list(
     if !state.feature_prefs.read().await.journeys_enabled {
         return Err((StatusCode::NOT_FOUND, "Journeys feature is disabled".to_owned()));
     }
-    let settings = get_global_settings(&state.pool).await.map_err(db_err)?;
+    let settings = get_global_settings(&state.analytics_pool).await.map_err(db_err)?;
     let list = list_journeys(
-        &state.pool,
+        &state.analytics_pool,
         q.car_id,
         settings.unit_of_length,
         settings.preferred_range,
@@ -1487,7 +1487,7 @@ async fn journeys_suggestions(
         return Err((StatusCode::NOT_FOUND, "Journeys feature is disabled".to_owned()));
     }
     let list = suggest_journeys(
-        &state.pool,
+        &state.analytics_pool,
         q.car_id,
         q.max_gap_hours.unwrap_or(6),
         q.min_total_km.unwrap_or(20.0),
@@ -1555,7 +1555,7 @@ async fn journeys_route(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,
 ) -> ApiRes<tm_db::extensions::JourneyRoute> {
-    let route = get_journey_route(&state.pool, id).await.map_err(db_err)?;
+    let route = get_journey_route(&state.analytics_pool, id).await.map_err(db_err)?;
     Ok(Json(route))
 }
 

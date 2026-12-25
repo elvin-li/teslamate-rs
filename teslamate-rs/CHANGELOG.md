@@ -2,11 +2,19 @@
 
 ## 0.9.6
 
-- **Telemetry Integrity, SQL Resilience & Track Geometry Fidelity**:
+- **Telemetry Integrity, Anti-Suspend Guards & Non-Blocking Actor Hot Paths**:
   - Added `sanitize_odometer_km` monotonic/bounds sanitization (`<= 0`, non-finite, `> 5,000,000 km`, and backward jumps rejected) across state machine, live summary, and DB position builders, plus a 1-poll (`2,000 ms`) `driving_shift_none_polls` debounce against transient `shift_state: None` CAN-bus drops during active drives.
-  - Added whitespace/CRLF/tab-flexible partial-index SQL predicate injection (`replace_ws_flexible`) in `grafana_rewrites.rs` and combined per-pool `to_regclass` relation checks in `sync_all_geofence_relations`.
+  - Extended `can_fall_asleep` in `machine.rs` to block premature `Suspended` transitions on `"camp"` (Camp Mode) and `"keep"` (Keep Climate On) in addition to `"dog"` Mode so active parked HVAC consumption is never cut off.
+  - Added fast `< 0.5 ms` `OsmGeocoder::find_cached_address` (`35m` DB proximity hit) and offloaded Nominatim HTTP cache misses (`1.1s` rate-limit sleep + up to `35s` HTTP timeout) in `Effect::StartCharging` and `Effect::RecordOfflineCharge` to background `tokio::spawn` tasks (`address_id IS NULL` update + Grafana cache clear), keeping 2 Hz `stream_rx` intake and shutdown non-blocking.
+  - Converted `WsEnvelope` to zero-copy borrowing `WsEnvelope<'a>` (`Cow<'a, str>` + `Option<&'a RawValue>`, tolerating non-string control `"value"` fields), added stack-buffer (`[u8; 160]`) `DirtyTracker::should_publish_car_key` hash gating in `mqtt.rs` (~50 topic `String` allocations saved per 500ms tick), and added a 2-slot open file-descriptor cache (`0 B` tile RAM, invalidated on `.hgt` rename) in `SrtmReader::lookup` so steady-state elevation reads perform strictly two 4-byte `pread` syscalls.
   - Hoisted constant-time auth `ring::hmac::Key` into a `LazyLock` and switched live WebSocket broadcasts to zero-copy `broadcast::Sender<Arc<str>>` fan-out.
-  - Upgraded `GeomapPanel` polyline simplification to an iterative meter-space Ramer-Douglas-Peucker (`simplifyTrackPolyline`) preserving hairpin turns and segment endpoints.
+- **PostgreSQL 19 Query Plans, 1-RTT Transactions, Pool Isolation & `NULLIF` Zero-Division Guards**:
+  - Collapsed `begin_readonly_tx`'s 3 sequential `SET LOCAL` round-trips per panel into a single `SELECT set_config(...)` round-trip (including `temp_file_limit = '64MB'`), cutting 30–45 PostgreSQL round-trips per uncached dashboard load.
+  - Added whitespace/CRLF/tab-flexible partial-index SQL predicate injection (`replace_ws_flexible`), injected `AND drive_id = $drive_id` on single-drive `Drive Details` (`zm7wN6Zgz` panels `4, 6, 8, 20, 32, 39`) to hit `positions_drive_id_date_btree_idx (drive_id, date, id)` directly instead of scanning 64-page BRIN blocks while preserving 2 Hz streaming rows, combined per-pool `to_regclass` checks in `sync_all_geofence_relations`, and preserved pending `terrain_elevation_queue` SRTM backfill entries across `merge_drives`.
+  - Routed all 15 remaining read-only analytics endpoints in `web.rs` and all 7 read-only tools in `mcp.rs` from `&state.pool` (real-time telemetry writer pool) onto `&state.analytics_pool`, and hardened `GrafanaStore::build_cache_key` with collision-proof length-prefixed variable encoding.
+  - Guarded 9 remaining zero-distance / zero-duration / zero-energy divisions with `NULLIF(..., 0)` across `trip.json` (P2, P30), `internal/drive-details.json` (P18, P35), `efficiency.json` (P2, P4), `visited.json` (P7), and `drive-stats.json` (P36), preventing `ERROR: division by zero` on `12h` windows containing `0.0 km` micro-drives.
+- **Bounded `O(N log K)` Track Geometry Simplification**:
+  - Upgraded `simplifyTrackPolyline` (`web/src/lib/downsample.ts`) to a bounded binary Max-Heap Priority-Queue Ramer-Douglas-Peucker interval splitter over `Float64Array` local meter coordinates (`20,000` collinear/stationary points simplified in `~5.5 ms` vs `O(N^2)` stack recursion, preserving hierarchical parent-before-child turn selection and closed round-trip loop turnarounds), and applied it across `GeomapPanel`, `DriveDetailPanel` (`3,000` display points while retaining full-resolution ECharts hover cursor sync), and multi-leg `JourneysView` (`4,000`-point proportional budget).
 
 ## 0.9.5
 

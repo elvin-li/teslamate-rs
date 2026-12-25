@@ -14,6 +14,7 @@ import {
   weatherApi,
   WeatherPoint,
 } from '../../lib/api';
+import { simplifyTrackPolyline } from '../../lib/downsample';
 import { OsmMap } from '../../components/GrafanaWidgets';
 import { ShareCardModal } from '../../components/ShareCardModal';
 import { ShareCardData } from '../../lib/shareCard';
@@ -127,7 +128,16 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
         .route(j.id)
         .then((r) => {
           if (aliveRef.current && carEpochRef.current === reqEpoch) {
-            setRoutes((prev) => ({ ...prev, [j.id]: r }));
+            const totalPts = r.segments.reduce((acc, s) => acc + s.length, 0);
+            const segments =
+              totalPts > 4000
+                ? r.segments.map((s) =>
+                    s.length <= 2
+                      ? s
+                      : simplifyTrackPolyline(s, Math.max(2, Math.round((s.length * 4000) / totalPts)))
+                  )
+                : r.segments;
+            setRoutes((prev) => ({ ...prev, [j.id]: { ...r, segments } }));
           }
         })
         .catch(() => {});

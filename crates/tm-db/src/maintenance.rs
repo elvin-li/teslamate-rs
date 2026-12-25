@@ -520,10 +520,22 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
         .await?
         .rows_affected() as i64;
 
-    sqlx::query("DELETE FROM public.terrain_elevation_queue WHERE drive_id = ANY($1)")
-        .bind(&secondary_ids)
+    let removed_queue =
+        sqlx::query("DELETE FROM public.terrain_elevation_queue WHERE drive_id = ANY($1)")
+            .bind(&secondary_ids)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    if removed_queue > 0 {
+        sqlx::query(
+            "INSERT INTO public.terrain_elevation_queue (drive_id)
+             VALUES ($1)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(primary_id)
         .execute(&mut *tx)
         .await?;
+    }
 
     // Preserve Journey associations (`tm_journey_drives` has ON DELETE CASCADE on drive_id)
     let has_journey_drives: bool =

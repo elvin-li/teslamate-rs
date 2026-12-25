@@ -30,20 +30,34 @@ pub struct StreamFrame {
 }
 
 #[derive(Deserialize)]
-struct WsEnvelope {
-    msg_type: String,
-    tag: Option<String>,
+struct WsEnvelope<'a> {
+    #[serde(borrow)]
+    msg_type: std::borrow::Cow<'a, str>,
+    #[serde(borrow, default)]
+    tag: Option<std::borrow::Cow<'a, str>>,
     connection_timeout: Option<u64>,
-    value: Option<serde_json::Value>,
-    error_type: Option<String>,
+    #[serde(borrow, default)]
+    value: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
+    error_type: Option<std::borrow::Cow<'a, str>>,
+}
+
+impl<'a> WsEnvelope<'a> {
+    fn value_str(&self) -> Option<std::borrow::Cow<'a, str>> {
+        let raw = self.value?.get();
+        if !raw.starts_with('"') {
+            return None;
+        }
+        serde_json::from_str::<std::borrow::Cow<'a, str>>(raw).ok()
+    }
 }
 
 /// Validates streaming frame fields against Tesla's expected layout (upstream `valid?/1`),
 /// dropping garbled frames where values land in the wrong CSV columns.
-fn decode_ws_envelope(msg: Message) -> Option<WsEnvelope> {
+fn decode_ws_envelope(msg: &Message) -> Option<WsEnvelope<'_>> {
     match msg {
-        Message::Text(txt) => serde_json::from_str::<WsEnvelope>(&txt).ok(),
-        Message::Binary(bin) => serde_json::from_slice::<WsEnvelope>(&bin).ok(),
+        Message::Text(txt) => serde_json::from_str::<WsEnvelope<'_>>(txt).ok(),
+        Message::Binary(bin) => serde_json::from_slice::<WsEnvelope<'_>>(bin).ok(),
         _ => None,
     }
 }
@@ -278,11 +292,11 @@ pub async fn run_stream_session(
                 )
                 .await;
             }
-            Ok(msg @ (Message::Text(_) | Message::Binary(_))) => {
+            Ok(ref msg @ (Message::Text(_) | Message::Binary(_))) => {
                 let Some(env) = decode_ws_envelope(msg) else {
                     continue;
                 };
-                match env.msg_type.as_str() {
+                match env.msg_type.as_ref() {
                     "control:hello" => {
                         deadline.as_mut().reset(tokio::time::Instant::now() + recv_timeout);
                         debug!(
@@ -300,10 +314,9 @@ pub async fn run_stream_session(
                         if env.tag.as_deref().is_some_and(|t| t != vehicle_tag) {
                             continue;
                         }
-                        let valid_frame = env
-                            .value
-                            .as_ref()
-                            .and_then(|v| v.as_str())
+                        let val_cow = env.value_str();
+                        let valid_frame = val_cow
+                            .as_deref()
                             .and_then(parse_stream_csv)
                             .filter(is_valid_frame);
                         let Some(frame) = valid_frame else {
@@ -342,13 +355,10 @@ pub async fn run_stream_session(
                         if env.tag.as_deref().is_some_and(|t| t != vehicle_tag) {
                             continue;
                         }
-                        let err_type = env.error_type.unwrap_or_else(|| "unknown".to_owned());
-                        let val_str = env
-                            .value
-                            .as_ref()
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-                        match err_type.as_str() {
+                        let val_cow = env.value_str();
+                        let err_type = env.error_type.as_deref().unwrap_or("unknown");
+                        let val_str = val_cow.as_deref().unwrap_or_default();
+                        match err_type {
                             "vehicle_disconnected" => {
                                 disconnects += 1;
                                 if disconnects >= 10 {
@@ -444,7 +454,7 @@ pub async fn run_stream_session(
                             }
                             _ => {
                                 warn!(error_type = %err_type, error = val_str, "tesla stream data:error");
-                                let _ = tx.send(StreamEvent::Error(err_type)).await;
+                                let _ = tx.send(StreamEvent::Error(err_type.to_owned())).await;
                             }
                         }
                     }
@@ -551,15 +561,23 @@ mod tests {
     #[test]
     fn decode_ws_envelope_accepts_text_and_binary_frames() {
         let raw = r#"{"msg_type":"data:update","tag":"2000","value":"1700000000123,10"}"#;
-        let text_env = decode_ws_envelope(Message::Text(raw.into())).unwrap();
+        let text_msg = Message::Text(raw.into());
+        let text_env = decode_ws_envelope(&text_msg).unwrap();
         assert_eq!(text_env.msg_type, "data:update");
         assert_eq!(text_env.tag.as_deref(), Some("2000"));
 
-        let bin_env = decode_ws_envelope(Message::Binary(raw.as_bytes().to_vec().into())).unwrap();
+        let bin_msg = Message::Binary(raw.as_bytes().to_vec().into());
+        let bin_env = decode_ws_envelope(&bin_msg).unwrap();
         assert_eq!(bin_env.msg_type, "data:update");
-        assert_eq!(bin_env.value.as_ref().and_then(|v| v.as_str()), Some("1700000000123,10"));
+        assert_eq!(bin_env.value_str().as_deref(), Some("1700000000123,10"));
 
-        assert!(decode_ws_envelope(Message::Ping(Vec::new().into())).is_none());
-        assert!(decode_ws_envelope(Message::Binary(b"not json".to_vec().into())).is_none());
+        // Non-string `value` payloads in control frames must not reject the envelope
+        let non_str_msg = Message::Text(r#"{"msg_type":"control:hello","connection_timeout":30000,"value":123}"#.into());
+        let ctrl_env = decode_ws_envelope(&non_str_msg).unwrap();
+        assert_eq!(ctrl_env.msg_type, "control:hello");
+        assert_eq!(ctrl_env.value_str(), None);
+
+        assert!(decode_ws_envelope(&Message::Ping(Vec::new().into())).is_none());
+        assert!(decode_ws_envelope(&Message::Binary(b"not json".to_vec().into())).is_none());
     }
 }

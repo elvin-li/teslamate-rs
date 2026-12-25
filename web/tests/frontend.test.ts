@@ -274,3 +274,30 @@ test('simplifyTrackPolyline preserves sharp hairpin turn while compressing strai
     'RDP simplifier must preserve sharp hairpin turn apex'
   );
 });
+
+test('simplifyTrackPolyline handles 20k collinear points in O(N log K) without quadratic stall and handles closed loops', () => {
+  const collinear: [number, number][] = Array.from({ length: 20_000 }, (_, i) => [
+    24.48,
+    118.08 + i * 0.00001,
+  ]);
+  const t0 = performance.now();
+  const outCollinear = simplifyTrackPolyline(collinear, 64);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(outCollinear.length, 64);
+  assert.deepEqual(outCollinear[0], collinear[0]);
+  assert.deepEqual(outCollinear[63], collinear[19_999]);
+  assert.ok(elapsedMs < 80, `20k collinear RDP took ${elapsedMs.toFixed(2)}ms (must be sub-80ms)`);
+
+  // Closed round-trip loop (start == end) must still preserve the farthest turnaround vertex
+  const turnaround: [number, number] = [24.62, 118.25];
+  const loopPts: [number, number][] = [
+    [24.48, 118.08],
+    [24.52, 118.12],
+    turnaround,
+    [24.51, 118.11],
+    [24.48, 118.08],
+  ];
+  const outLoop = simplifyTrackPolyline(loopPts, 3);
+  assert.equal(outLoop.length, 3);
+  assert.deepEqual(outLoop[1], turnaround);
+});
