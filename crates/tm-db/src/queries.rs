@@ -615,33 +615,12 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
-    static HAS_GEOFENCE_TARIFFS: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    static HAS_MANUAL_COSTS: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    let has_geofence_tariffs: bool = if HAS_GEOFENCE_TARIFFS.load(std::sync::atomic::Ordering::Relaxed) {
-        true
-    } else {
-        let ok: bool = sqlx::query_scalar("SELECT to_regclass('public.tm_geofence_tariffs') IS NOT NULL")
-            .fetch_one(pool)
-            .await?;
-        if ok {
-            HAS_GEOFENCE_TARIFFS.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        ok
-    };
-    let has_manual_costs: bool = if HAS_MANUAL_COSTS.load(std::sync::atomic::Ordering::Relaxed) {
-        true
-    } else {
-        let ok: bool = sqlx::query_scalar("SELECT to_regclass('public.tm_manual_charge_costs') IS NOT NULL")
-            .fetch_one(pool)
-            .await?;
-        if ok {
-            HAS_MANUAL_COSTS.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        ok
-    };
+    let (has_geofence_tariffs, has_manual_costs): (bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('public.tm_geofence_tariffs') IS NOT NULL,
+                to_regclass('public.tm_manual_charge_costs') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await?;
 
     let mut update_sql = String::from(
         "UPDATE public.charging_processes cp

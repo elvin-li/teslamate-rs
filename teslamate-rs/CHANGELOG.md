@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.6
+
+- **Telemetry Integrity, SQL Resilience & Track Geometry Fidelity**:
+  - Added `sanitize_odometer_km` monotonic/bounds sanitization (`<= 0`, non-finite, `> 5,000,000 km`, and backward jumps rejected) across state machine, live summary, and DB position builders, plus a 1-poll (`2,000 ms`) `driving_shift_none_polls` debounce against transient `shift_state: None` CAN-bus drops during active drives.
+  - Added whitespace/CRLF/tab-flexible partial-index SQL predicate injection (`replace_ws_flexible`) in `grafana_rewrites.rs` and combined per-pool `to_regclass` relation checks in `sync_all_geofence_relations`.
+  - Hoisted constant-time auth `ring::hmac::Key` into a `LazyLock` and switched live WebSocket broadcasts to zero-copy `broadcast::Sender<Arc<str>>` fan-out.
+  - Upgraded `GeomapPanel` polyline simplification to an iterative meter-space Ramer-Douglas-Peucker (`simplifyTrackPolyline`) preserving hairpin turns and segment endpoints.
+
 ## 0.9.5
 
 - **Reverse-Proxy, Unix-Socket & Home Assistant Ingress CSRF Hotfix**:
