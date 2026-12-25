@@ -355,6 +355,7 @@ export function TimeRangeBar({
 }) {
   const presets = [
     { key: '6h', label: t(lang, 'range.6h') },
+    { key: '12h', label: t(lang, 'range.12h') },
     { key: '24h', label: t(lang, 'range.24h') },
     { key: '7d', label: t(lang, 'range.7d') },
     { key: '30d', label: t(lang, 'range.30d') },
@@ -535,7 +536,7 @@ export function TimeRangeBar({
                   setToIn('');
                   setRangeErr(null);
                   setCustomOpen(false);
-                  onChange({ range: defaultRangeKey || '30d', nonce: Date.now() });
+                  onChange({ range: defaultRangeKey || '12h', nonce: Date.now() });
                 }}
               >
                 ×

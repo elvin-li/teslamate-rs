@@ -11,6 +11,11 @@ import {
   TimeRangeQuery,
 } from '../../lib/api';
 import { Lang, t, translateDashboardTitle } from '../../lib/i18n';
+import {
+  persistTimeRangeSelection,
+  resolveDefaultRangeKey,
+  resolveInitialTimeRange,
+} from '../../lib/timeRangePrefs';
 import { TimeRangeBar } from '../../components/GrafanaWidgets';
 import { GrafanaDashboardView } from './GrafanaDashboardView';
 import { JourneysView } from './JourneysView';
@@ -50,20 +55,6 @@ const STATIC_LIFETIME_UIDS = new Set([
   'jchmDbInfo',
 ]);
 
-function mapTimeFromToPresetKey(timeFrom?: string): string | undefined {
-  if (!timeFrom) return undefined;
-  const r = timeFrom.replace(/^now-/, '').trim();
-  if (r === '6h' || r === '24h' || r === '7d' || r === '30d' || r === '90d' || r === '6M' || r === '1y' || r === 'all') {
-    return r;
-  }
-  if (r === '3M') return '90d';
-  if (/^\d+y$/.test(r)) {
-    const yrs = parseInt(r, 10);
-    return yrs <= 1 ? '1y' : 'all';
-  }
-  return undefined;
-}
-
 export function DashboardsHost({
   uid,
   dashboards,
@@ -81,8 +72,12 @@ export function DashboardsHost({
   onSelectCarId,
   onOpenGeofenceLink,
 }: Props) {
-  const [timeRange, setTimeRange] = useState<TimeRangeQuery>(() => initialTimeRange || {});
-  const [defaultRangeKey, setDefaultRangeKey] = useState<string | undefined>(undefined);
+  const [timeRange, setTimeRange] = useState<TimeRangeQuery>(() =>
+    resolveInitialTimeRange(uid, initialTimeRange)
+  );
+  const [defaultRangeKey, setDefaultRangeKey] = useState<string | undefined>(() =>
+    resolveDefaultRangeKey(uid)
+  );
   const [driveDetail, setDriveDetail] = useState<{ id: number; carId: number } | null>(null);
   const [chargeDetail, setChargeDetail] = useState<{ id: number; carId: number } | null>(null);
   const [batForecast, setBatForecast] = useState<BatteryHealthReport | null>(null);
@@ -109,8 +104,8 @@ export function DashboardsHost({
   useEffect(() => {
     setDriveDetail(null);
     setChargeDetail(null);
-    setTimeRange(initialTimeRange || {});
-    setDefaultRangeKey(undefined);
+    setTimeRange(resolveInitialTimeRange(uid, initialTimeRange));
+    setDefaultRangeKey(resolveDefaultRangeKey(uid));
   }, [uid, initNonce]);
 
   useEffect(() => {
@@ -196,7 +191,10 @@ export function DashboardsHost({
             <TimeRangeBar
               value={timeRange}
               defaultRangeKey={defaultRangeKey}
-              onChange={setTimeRange}
+              onChange={(next) => {
+                persistTimeRangeSelection(uid, next);
+                setTimeRange(next);
+              }}
               lang={lang}
             />
           )}
@@ -300,7 +298,7 @@ export function DashboardsHost({
             timeRange={timeRange}
             initialVars={initialVars}
             lang={lang}
-            onDashLoaded={(tf) => setDefaultRangeKey(mapTimeFromToPresetKey(tf))}
+            onDashLoaded={(tf) => setDefaultRangeKey(resolveDefaultRangeKey(uid, tf))}
             onOpenDrive={(id) => setDriveDetail({ id, carId })}
             onOpenCharge={(id) => setChargeDetail({ id, carId })}
             onOpenDashboard={(u, opts) => onSelectDashboard(u, opts)}

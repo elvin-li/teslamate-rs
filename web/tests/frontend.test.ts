@@ -14,7 +14,24 @@ import {
 } from '../src/lib/grafanaTransforms';
 import { selectSeriesIndices } from '../src/lib/downsample';
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../src/lib/coords';
+import {
+  mapTimeFromToPresetKey,
+  persistTimeRangeSelection,
+  resolveDefaultRangeKey,
+  resolveInitialTimeRange,
+  type StorageLike,
+} from '../src/lib/timeRangePrefs';
 import type { ColumnarDataFrame } from '../src/lib/api';
+
+function makeMemoryStorage(): StorageLike {
+  const m = new Map<string, string>();
+  return {
+    getItem: (k) => (m.has(k) ? m.get(k)! : null),
+    setItem: (k, v) => {
+      m.set(k, v);
+    },
+  };
+}
 
 test('regex /g and /y flags never alternate across repeated matcher evaluations', () => {
   const mappings = [
@@ -117,7 +134,6 @@ test('joinFramesByField isolates null keys from literal "null" and pre-allocates
 
   const joined = joinFramesByField([f1, f2], 'key');
   assert.equal(joined.columns.length, 3);
-  // Two distinct null rows + one literal 'null' row + one numeric 10/'10' merged row = 4 rows
   assert.equal(joined.rows.length, 4);
   for (const row of joined.rows) {
     assert.equal(row.length, 3);
@@ -199,4 +215,41 @@ test('WGS-84 <-> GCJ-02 round-trips Mainland China coords and leaves overseas co
   const [usLat, usLon] = wgs84ToGcj02(33.6846, -117.8265);
   assert.equal(usLat, 33.6846);
   assert.equal(usLon, -117.8265);
+});
+
+test('timeRangePrefs defaults daily/record dashboards to 12h and remembers last selected options', () => {
+  const store = makeMemoryStorage();
+
+  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, store), { range: '12h' });
+  assert.deepEqual(resolveInitialTimeRange('TSmNYvRRk', undefined, store), { range: '12h' });
+  assert.equal(resolveDefaultRangeKey('Y8upc6ZRk', 'now-3M'), '12h');
+  assert.equal(mapTimeFromToPresetKey('now-12h'), '12h');
+
+  assert.deepEqual(resolveInitialTimeRange('IiC07mgWz', undefined, store), {});
+  assert.equal(resolveDefaultRangeKey('IiC07mgWz', 'now-10y'), 'all');
+
+  persistTimeRangeSelection('Y8upc6ZRk', { range: '7d', nonce: 1 }, store);
+  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, store), { range: '7d' });
+  assert.deepEqual(resolveInitialTimeRange('TSmNYvRRk', undefined, store), { range: '7d' });
+
+  persistTimeRangeSelection('TSmNYvRRk', { range: '30d', nonce: 2 }, store);
+  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, store), { range: '7d' });
+  assert.deepEqual(resolveInitialTimeRange('TSmNYvRRk', undefined, store), { range: '30d' });
+
+  persistTimeRangeSelection('IiC07mgWz', { range: 'all', nonce: 3 }, store);
+  assert.deepEqual(resolveInitialTimeRange('IiC07mgWz', undefined, store), { range: 'all' });
+  assert.deepEqual(resolveInitialTimeRange('SUBgwtigz', undefined, store), { range: '30d' });
+
+  persistTimeRangeSelection(
+    'Y8upc6ZRk',
+    { from: '2026-12-24T08:00', to: '2026-12-24T20:00', nonce: 4 },
+    store
+  );
+  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, store), {
+    from: '2026-12-24T08:00',
+    to: '2026-12-24T20:00',
+  });
+  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', { range: '90d' }, store), {
+    range: '90d',
+  });
 });

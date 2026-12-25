@@ -1328,9 +1328,12 @@ async fn frequent_places(
         Some(from_utc)
     } else {
         match q.range.as_deref() {
+            Some("6h") => Some(now - chrono::Duration::hours(6)),
+            Some("12h") => Some(now - chrono::Duration::hours(12)),
+            Some("24h") => Some(now - chrono::Duration::hours(24)),
             Some("7d") => Some(now - chrono::Duration::days(7)),
             Some("30d") => Some(now - chrono::Duration::days(30)),
-            Some("90d") => Some(now - chrono::Duration::days(90)),
+            Some("90d" | "3M") => Some(now - chrono::Duration::days(90)),
             Some("6M") => Some(now - chrono::Duration::days(180)),
             Some("1y") => Some(now - chrono::Duration::days(365)),
             _ => None,

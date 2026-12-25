@@ -947,7 +947,7 @@ export function fmtPress(bar: number | null | undefined, unit: 'bar' | 'psi'): s
 // Complete Grafana-parity Dashboards API
 // ============================================================================
 
-export type RangePreset = '6h' | '24h' | '7d' | '30d' | '90d' | '6M' | '1y' | 'all' | 'custom';
+export type RangePreset = '6h' | '12h' | '24h' | '7d' | '30d' | '90d' | '6M' | '1y' | 'all' | 'custom';
 
 export interface TimeRangeQuery {
   range?: string;

@@ -1589,7 +1589,7 @@
     ]
   },
   "time": {
-    "from": "now-3M",
+    "from": "now-12h",
     "to": "now"
   },
   "timepicker": {},

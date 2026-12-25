@@ -128,6 +128,7 @@ const ZH_UI: Record<string, string> = {
 
   // Time ranges
   'range.6h': '6小时',
+  'range.12h': '12小时',
   'range.24h': '24小时',
   'range.7d': '7天',
   'range.30d': '30天',
@@ -607,6 +608,7 @@ const EN_UI: Record<string, string> = {
   'icon.unhealthy': 'Health warning: logger error or stale connection',
 
   'range.6h': '6h',
+  'range.12h': '12h',
   'range.24h': '24h',
   'range.7d': '7d',
   'range.30d': '30d',

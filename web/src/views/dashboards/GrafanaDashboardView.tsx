@@ -17,6 +17,7 @@ import {
   resolveFieldConfig,
 } from '../../lib/grafanaTransforms';
 import { Lang, t, translateGrafanaLabel, translateGrafanaOption } from '../../lib/i18n';
+import { mapTimeFromToPresetKey } from '../../lib/timeRangePrefs';
 import { GrafanaPanelRenderer } from '../../components/GrafanaPanelRenderer';
 import { preloadEChart } from '../../components/LazyEChart';
 import {
@@ -774,17 +775,20 @@ export function GrafanaDashboardView({
     } else if (currentRangeMs.from_ms != null && currentRangeMs.to_ms != null) {
       sp.set('from', new Date(currentRangeMs.from_ms).toISOString());
       sp.set('to', new Date(currentRangeMs.to_ms).toISOString());
-      label =
+      const rawKey =
         timeRange.range ||
         (dash?.time_from || '').replace(/^now-/, '').trim() ||
-        '3M';
+        '12h';
+      const presetKey = mapTimeFromToPresetKey(rawKey);
+      label = presetKey ? t(lang, `range.${presetKey}`) : rawKey;
     } else {
       const r =
         timeRange.range ||
         (dash?.time_from || '').replace(/^now-/, '').trim() ||
-        '90d';
+        '12h';
       sp.set('range', r);
-      label = r;
+      const presetKey = mapTimeFromToPresetKey(r);
+      label = presetKey ? t(lang, `range.${presetKey}`) : r;
     }
 
     const activeVars = activeQres?.resolved_vars || mergedVars;
@@ -834,6 +838,7 @@ export function GrafanaDashboardView({
     isCsvDash,
     uid,
     carId,
+    lang,
     dash?.time_from,
     dash?.templating,
     timeRange.from,
