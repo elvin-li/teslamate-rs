@@ -318,7 +318,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
                                     .await
                                     .ok()
                                     .flatten()
-                                    .unwrap_or_else(|| tm_db::tariffs::parse_tz_offset_secs(&hk_state.config.tz) / 60)
+                                    .unwrap_or(tm_db::tariffs::parse_tz_offset_secs(&hk_state.config.tz) / 60)
                                 };
                                 cached_tz_offset_mins = Some((utc_now.date(), off));
                                 off
