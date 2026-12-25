@@ -1483,6 +1483,14 @@ function withAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
   });
 }
 
+function localIanaTzName(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export const grafanaApi = {
   list: () => req<GrafanaDashboardListItem[]>('/api/grafana/dashboards'),
   get: (uid: string, signal?: AbortSignal) => {
@@ -1518,13 +1526,18 @@ export const grafanaApi = {
       to_ms?: number;
       vars?: Record<string, string>;
       tz_offset_mins?: number;
+      tz_name?: string;
       panel_ids?: number[];
     },
     signal?: AbortSignal
   ) =>
     req<GrafanaQueryResponse>(`/api/grafana/dashboards/${encodeURIComponent(uid)}/query`, {
       method: 'POST',
-      body: JSON.stringify({ tz_offset_mins: localTzOffsetMins(), ...body }),
+      body: JSON.stringify({
+        tz_offset_mins: localTzOffsetMins(),
+        tz_name: localIanaTzName(),
+        ...body,
+      }),
       signal,
     }),
   syncUpstream: async () => {

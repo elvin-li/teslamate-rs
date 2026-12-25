@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { TimeRangeQuery } from '../../lib/api';
 import {
   applyValueMappings,
+  compareGrafanaCellValues,
   formatGrafanaValue,
   resolveGrafanaThresholdColor,
 } from '../../lib/grafanaTransforms';
@@ -75,10 +76,7 @@ export function TablePanel({
       if (va == null && vb == null) return 0;
       if (va == null) return 1;
       if (vb == null) return -1;
-      const cmp =
-        typeof va === 'number' && typeof vb === 'number'
-          ? va - vb
-          : String(va).localeCompare(String(vb));
+      const cmp = compareGrafanaCellValues(va, vb);
       return sortAsc ? cmp : -cmp;
     });
   }, [table.columns.length, table.rows, sortCol, sortAsc]);

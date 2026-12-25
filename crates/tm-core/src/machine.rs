@@ -1199,3 +1199,228 @@ fn determine_charge_interval(power_kw: Option<i16>) -> u64 {
         _ => CHARGING_INTERVAL_SEC,
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use crate::types::{ChargeSnapshot, DriveSnapshot, StreamSnapshot};
+
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn range(&mut self, upper: u64) -> u64 {
+            self.next() % upper
+        }
+    }
+
+    #[test]
+    fn anti_wakeup_and_activity_cleanup_invariants_hold_over_10000_random_steps() {
+        for streaming_enabled in [true, false] {
+            let mut rng = XorShift64(0x5EED_CAFE_2026_1225 ^ (streaming_enabled as u64));
+            let settings = CarSettings {
+                use_streaming_api: streaming_enabled,
+                req_not_unlocked: true,
+                ..CarSettings::default()
+            };
+            let mut now_ms: MonoMs = 1_000_000;
+            let mut state = VehicleState::new(now_ms);
+            let mut next_id: i32 = 1;
+
+            for step in 0..10_000 {
+                now_ms += rng.range(120_000);
+                let prev_phase = state.phase;
+                let prev_retry_until = state.retry_after_until_ms;
+
+                let ev = match rng.range(16) {
+                    0..=3 => InputEvent::FetchTick,
+                    4 => InputEvent::StorePositionTick,
+                    5..=6 => {
+                        let api_state = match rng.range(3) {
+                            0 => "asleep",
+                            1 => "offline",
+                            _ => "online",
+                        };
+                        InputEvent::VehicleSummary {
+                            api_state: api_state.to_owned(),
+                            display_name: Some("Model Y".to_owned()),
+                        }
+                    }
+                    7..=8 => {
+                        let mut snap = VehicleDataSnapshot {
+                            timestamp_ms: Some(now_ms as i64),
+                            odometer_km: Some(15_000.0 + (step as f64) * 0.1),
+                            locked: Some(rng.range(4) != 0),
+                            sentry_mode: Some(rng.range(8) == 0),
+                            is_user_present: Some(rng.range(10) == 0),
+                            ..VehicleDataSnapshot::default()
+                        };
+                        match rng.range(4) {
+                            0 => {
+                                snap.drive = DriveSnapshot {
+                                    timestamp_ms: Some(now_ms as i64),
+                                    latitude: Some(24.48),
+                                    longitude: Some(118.09),
+                                    speed_kmh: Some(60),
+                                    power_kw: Some(25),
+                                    shift_state: Some("D".to_owned()),
+                                    ..DriveSnapshot::default()
+                                };
+                            }
+                            1 => {
+                                snap.charge = ChargeSnapshot {
+                                    timestamp_ms: Some(now_ms as i64),
+                                    charging_state: Some("Charging".to_owned()),
+                                    battery_level: Some(72),
+                                    ideal_battery_range_km: Some(360.0),
+                                    charger_power: Some(11),
+                                    ..ChargeSnapshot::default()
+                                };
+                            }
+                            2 => {
+                                snap.update_status = Some("installing".to_owned());
+                                snap.car_version = Some("2026.44.25".to_owned());
+                            }
+                            _ => {}
+                        }
+                        InputEvent::VehicleData(Box::new(snap))
+                    }
+                    9 => InputEvent::VehicleOffline,
+                    10 => InputEvent::StreamConnected,
+                    11 => {
+                        let reason = match rng.range(5) {
+                            0 => StreamBlindReason::Connection,
+                            1 => StreamBlindReason::Garbled,
+                            2 => StreamBlindReason::TooManyDisconnects,
+                            3 => StreamBlindReason::TokensExpired,
+                            _ => StreamBlindReason::Silent,
+                        };
+                        InputEvent::StreamBlind(reason)
+                    }
+                    12 => InputEvent::StreamFrame(StreamSnapshot {
+                        timestamp_ms: now_ms as i64,
+                        speed_kmh: if rng.range(2) == 0 { Some(45) } else { Some(0) },
+                        odometer_km: Some(15_000.0 + (step as f64) * 0.1),
+                        soc: Some(70),
+                        elevation_m: Some(15),
+                        heading: Some(90),
+                        latitude: Some(24.48),
+                        longitude: Some(118.09),
+                        power_kw: Some(10),
+                        shift_state: if rng.range(2) == 0 {
+                            Some("D".to_owned())
+                        } else {
+                            None
+                        },
+                        rated_range_km: Some(350.0),
+                        est_range_km: Some(340.0),
+                    }),
+                    13 => InputEvent::ApiError {
+                        retry_after_sec: if rng.range(2) == 0 { Some(30) } else { None },
+                        in_service: rng.range(4) == 0,
+                        unauthorized: rng.range(6) == 0,
+                    },
+                    14 => {
+                        if rng.range(2) == 0 {
+                            InputEvent::SuspendLogging
+                        } else {
+                            InputEvent::ResumeLogging
+                        }
+                    }
+                    _ => InputEvent::StreamInactive,
+                };
+
+                let is_tick = matches!(ev, InputEvent::FetchTick | InputEvent::StorePositionTick);
+                let (mut next_state, effects) = transition(state, ev, now_ms, &settings);
+
+                // Invariant 1: Periodic ticks while Start / Suspended / Asleep / Offline MUST NEVER emit FetchVehicleData.
+                if is_tick
+                    && matches!(
+                        prev_phase,
+                        VehiclePhase::Start
+                            | VehiclePhase::Suspended
+                            | VehiclePhase::Asleep
+                            | VehiclePhase::Offline
+                    )
+                {
+                    assert!(
+                        !effects.iter().any(|e| matches!(e, Effect::FetchVehicleData)),
+                        "step {step} ({prev_phase:?}) emitted vampire wakeup FetchVehicleData!"
+                    );
+                }
+
+                // Invariant 2: Active 429 Retry-After window MUST suppress API polling calls.
+                if let Some(until) = prev_retry_until
+                    && now_ms < until
+                    && is_tick
+                {
+                    assert!(
+                        !effects.iter().any(|e| matches!(
+                            e,
+                            Effect::FetchVehicleData | Effect::PollVehicleSummary
+                        )),
+                        "step {step} violated 429 Retry-After backoff!"
+                    );
+                }
+
+                // Feed back DB ID allocations deterministically when StartDrive/StartCharging/StartUpdate emitted.
+                for eff in &effects {
+                    match eff {
+                        Effect::StartDrive { .. } => {
+                            let id = next_id;
+                            next_id += 1;
+                            let (s2, _) = transition(
+                                next_state,
+                                InputEvent::DriveStarted { drive_id: id },
+                                now_ms,
+                                &settings,
+                            );
+                            next_state = s2;
+                        }
+                        Effect::StartCharging { .. } => {
+                            let id = next_id;
+                            next_id += 1;
+                            let (s2, _) = transition(
+                                next_state,
+                                InputEvent::ChargingStarted { charging_id: id },
+                                now_ms,
+                                &settings,
+                            );
+                            next_state = s2;
+                        }
+                        Effect::StartUpdate { .. } => {
+                            let id = next_id;
+                            next_id += 1;
+                            let (s2, _) = transition(
+                                next_state,
+                                InputEvent::UpdateStarted { update_id: id },
+                                now_ms,
+                                &settings,
+                            );
+                            next_state = s2;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Invariant 3: Sleeping or Suspended car must not leak active drive or charging sessions.
+                if matches!(next_state.phase, VehiclePhase::Asleep | VehiclePhase::Suspended) {
+                    assert!(
+                        next_state.active_drive_id.is_none()
+                            && next_state.active_charging_id.is_none(),
+                        "step {step} entered {:?} with unclosed session!",
+                        next_state.phase
+                    );
+                }
+
+                state = next_state;
+            }
+        }
+    }
+}

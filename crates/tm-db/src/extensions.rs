@@ -344,19 +344,19 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
     for (idx_name, ddl) in [
         (
             "public.positions_drive_id_date_btree_idx",
-            "CREATE INDEX IF NOT EXISTS positions_drive_id_date_btree_idx              ON public.positions (drive_id, date, id) WHERE drive_id IS NOT NULL",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_drive_id_date_btree_idx ON public.positions (drive_id, date, id) WHERE drive_id IS NOT NULL",
         ),
         (
             "public.positions_missing_elev_drive_idx",
-            "CREATE INDEX IF NOT EXISTS positions_missing_elev_drive_idx              ON public.positions (drive_id) WHERE drive_id IS NOT NULL AND elevation IS NULL",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_missing_elev_drive_idx ON public.positions (drive_id) WHERE drive_id IS NOT NULL AND elevation IS NULL",
         ),
         (
             "public.positions_parked_car_date_idx",
-            "CREATE INDEX IF NOT EXISTS positions_parked_car_date_idx              ON public.positions (car_id, date)              INCLUDE (odometer, ideal_battery_range_km, rated_battery_range_km)              WHERE drive_id IS NULL AND ideal_battery_range_km IS NOT NULL",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_parked_car_date_idx ON public.positions (car_id, date) INCLUDE (odometer, ideal_battery_range_km, rated_battery_range_km) WHERE drive_id IS NULL AND ideal_battery_range_km IS NOT NULL",
         ),
         (
             "public.positions_car_date_tpms_idx",
-            "CREATE INDEX IF NOT EXISTS positions_car_date_tpms_idx              ON public.positions (car_id, date)              INCLUDE (tpms_pressure_fl, tpms_pressure_fr, tpms_pressure_rl, tpms_pressure_rr, outside_temp)              WHERE ideal_battery_range_km IS NOT NULL AND tpms_pressure_fl IS NOT NULL",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_car_date_tpms_idx ON public.positions (car_id, date) INCLUDE (tpms_pressure_fl, tpms_pressure_fr, tpms_pressure_rl, tpms_pressure_rr, outside_temp) WHERE ideal_battery_range_km IS NOT NULL AND tpms_pressure_fl IS NOT NULL",
         ),
     ] {
         let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
@@ -364,8 +364,10 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             .fetch_one(&mut *pool_exec)
             .await
             .unwrap_or(None);
-        if exists.is_none() {
-            let _ = sqlx::query(ddl).execute(&mut *pool_exec).await;
+        if exists.is_none()
+            && let Err(e) = sqlx::query(ddl).execute(&mut *pool_exec).await
+        {
+            tracing::warn!(index = idx_name, error = %e, "optional performance index creation failed");
         }
     }
 

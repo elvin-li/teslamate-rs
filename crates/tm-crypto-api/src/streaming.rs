@@ -161,7 +161,7 @@ pub enum StreamEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamSessionEnd {
-    Timeout { had_data: bool },
+    Timeout { had_data: bool, active_motion: bool },
     TooManyDisconnects,
     TokenExpired,
     Reconnect { reason: String, had_data: bool },
@@ -215,6 +215,7 @@ pub async fn run_stream_session(
     let mut disconnects: u32 = 0;
     let mut garbled: u32 = 0;
     let mut last_shift: Option<String> = None;
+    let mut last_active_motion = false;
     let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ping_interval.tick().await;
@@ -251,7 +252,10 @@ pub async fn run_stream_session(
                 continue;
             }
             _ = &mut deadline => {
-                break StreamSessionEnd::Timeout { had_data };
+                break StreamSessionEnd::Timeout {
+                    had_data,
+                    active_motion: last_active_motion,
+                };
             }
             item = read.next() => {
                 // Do NOT reset `deadline` on Ping/Pong keepalives so a hung telemetry feed still times out
@@ -327,6 +331,8 @@ pub async fn run_stream_session(
                         deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(30));
                         disconnects = 0;
                         garbled = 0;
+                        last_active_motion = matches!(frame.shift_state.as_deref(), Some("D" | "R" | "N"))
+                            || frame.speed_mph.is_some_and(|s| s > 0.5);
                         last_shift = frame.shift_state.clone();
                         if tx.send(StreamEvent::Frame(frame)).await.is_err() {
                             break StreamSessionEnd::Closed;
@@ -475,7 +481,10 @@ pub async fn run_stream_session(
                 .await;
         }
         StreamSessionEnd::Reconnect { reason, .. } if reason == "garbled frames" => {}
-        StreamSessionEnd::Timeout { .. } if sent_connected => {
+        StreamSessionEnd::Timeout {
+            active_motion: false,
+            ..
+        } if sent_connected => {
             // Parked/idle cars simply send no `data:update` frames after `control:hello`;
             // do NOT emit `StreamBlind(Connection)` or we trigger vampire-drain polling.
         }

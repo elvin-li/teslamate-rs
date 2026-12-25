@@ -46,7 +46,7 @@ Verified against a production PostgreSQL database (`11.27M+` rows in `positions`
 | Dimension | Official TeslaMate (Elixir + Grafana) | TeslaMate-RS (`v0.9.5`) |
 | --- | --- | --- |
 | **Runtime & Binary** | Elixir BEAM VM + Phoenix + external Grafana container | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** static Linux binary (`rustls`, zero OpenSSL, 2-worker Tokio w/ `512 KiB` stack) |
-| **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9** SPA (**`449.5 KiB`**, `460,299 bytes`, lazy-loaded ECharts 6 + Leaflet 1.9) |
+| **Frontend Stack & Size** | Phoenix LiveView + standalone Grafana (`~300 MB+`) | Compile-time Brotli-11 embedded **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9** SPA (**`452.9 KiB`**, `463,787 bytes`, lazy-loaded ECharts 6 + code-split Leaflet 1.9) |
 | **Memory Footprint** | `~550–650 MB` RSS across containers | **`4.1 MB`** idle / **`11.0 MB`** under heavy 1y dashboard load (`vmmap` measured) |
 | **Idle DB Connections** | Persistent BEAM/Grafana connection pools | **Scale-to-zero** PG pool (`min_connections = 0`, `idle_timeout = 60s` → **`0`** active connections while sleeping) |
 | **Disk Write IOPS** | Per-frame `positions` inserts | `PositionBatcher` **`UNNEST` micro-batches** (15 frames / 5s / state change / `SIGTERM` → **`85%+` fewer write txns**) |
@@ -73,12 +73,12 @@ Application Resident Memory (excluding PostgreSQL)
 
 Frontend Payload (compressed)
   Grafana + Phoenix Assets      ████████████████████  ~300 MB+
-  TeslaMate-RS Brotli-11 SPA    ▏                     449.5 KiB  (lazy-loaded ECharts 6 + Leaflet 1.9 Canvas)
+  TeslaMate-RS Brotli-11 SPA    ▏                     452.9 KiB  (lazy-loaded ECharts 6 + code-split Leaflet 1.9 Canvas)
 ```
 
 Why there is no magic — just less overhead on every path:
-- **Zero IPC & Serialization Hops**: Queries run in-process inside `BEGIN TRANSACTION READ ONLY` with server-side downsampling instead of passing JSON across Phoenix → HTTP → Grafana → Browser.
-- **Zero-Copy Streaming & Caching**: Monotonic `ETag` + `304 Not Modified` + on-the-fly `gzip` serve repeated dashboard opens in **`1.1 ms`**, while the `449.5 KiB` Brotli-11 frontend skips parsing heavy ECharts and Leaflet bundles until a chart or map view opens.
+- **Zero IPC & Serialization Hops**: Queries run in-process inside `BEGIN TRANSACTION READ ONLY` with server-side downsampling and single-sort moving quantiles instead of passing JSON across Phoenix → HTTP → Grafana → Browser.
+- **Zero-Copy Streaming & Caching**: Monotonic `ETag` + `304 Not Modified` + in-place `GrafanaStore` singleflight caching serve repeated dashboard opens in **`1.1 ms`**, while the `452.9 KiB` Brotli-11 frontend code-splits Leaflet CSS/JS and skips parsing heavy ECharts and Leaflet bundles until a chart or map enters the viewport.
 - **Batched Writes (`85%+` Fewer TXNs)**: `PositionBatcher` merges high-frequency frames into single `UNNEST` array inserts instead of one PostgreSQL transaction per second, preserving SD cards and SSD endurance.
 - **Scale-to-Zero & Bounded Runtime**: A fixed 2-worker Tokio runtime (`512 KiB` stack) and `rustls` (zero OpenSSL) let `min_connections = 0` drop database connections to `0` whenever the car sleeps.
 - **Zero-Heap SRTM Elevation**: `8-byte` `read_exact_at` file offsets read cached `.hgt` elevation tiles directly from disk without loading multi-megabyte terrain grids into RAM.
@@ -482,11 +482,11 @@ flowchart TB
 
 | Crate | Responsibility | Key Modules |
 | --- | --- | --- |
-| [`crates/tm-db`](crates/tm-db) | Official Ecto migration runner (`109` `.sql` files in `migrations_ecto/`), `min_connections=0` pool, `UNNEST` batcher, `close_drive`, Grafana SQL engine, TOU tariffs, feature flags/journeys/weather/token storage & columnar analytics | `migrate.rs`, `pool.rs`, `batcher.rs`, `grafana_engine.rs`, `tariffs.rs`, `extensions.rs`, `analytics.rs`, `maintenance.rs` |
+| [`crates/tm-db`](crates/tm-db) | Official Ecto migration runner (`109` `.sql` files in `migrations_ecto/`), `min_connections=0` pool, `UNNEST` batcher, `close_drive`, Grafana SQL engine & rewrites, TOU tariffs, feature flags/journeys/weather/token storage & columnar analytics | `migrate.rs`, `pool.rs`, `batcher.rs`, `grafana_engine.rs`, `grafana_rewrites.rs`, `grafana_security.rs`, `tariffs.rs`, `extensions.rs`, `analytics.rs`, `maintenance.rs` |
 | [`crates/tm-crypto-api`](crates/tm-crypto-api) | `Cloak.Ciphers.AES.GCM` (`AES.GCM.V1`) encryption/decryption, multi-account OAuth token refresh, Tesla Owner API & Streaming WS (Text + Binary JSON) | `vault.rs`, `oauth.rs`, `owner_api.rs`, `streaming.rs` |
 | [`crates/tm-core`](crates/tm-core) | Pure-function anti-wakeup vehicle state machine, unit conversions, live telemetry summary derivation | `machine.rs`, `summary.rs`, `units.rs`, `types.rs` |
 | [`crates/tm-io`](crates/tm-io) | `rumqttc` MQTT publisher with `FxHashMap` dirty checking + live `MqttStatus`, HA Discovery, zero-heap 8-byte SRTM elevation reader, OSM geocoder, geofence matcher, CSV importer | `mqtt.rs`, `home_assistant.rs`, `srtm.rs`, `geocoder.rs`, `geofence.rs`, `importer.rs` |
-| [`crates/tm-bin`](crates/tm-bin) | Bounded 2-worker Tokio entrypoint, vehicle supervisor actors, Axum REST/WS/GPX/CSV server, Basic Auth & scoped device tokens, read-only MCP, pure-Rust Web Push (`ring 0.17`), weather cache, Brotli-11 asset server, local `pg_dump` & FastCDC cloud backup | `main.rs`, `actor.rs`, `web.rs`, `mcp.rs`, `web_push.rs`, `device_auth.rs`, `weather.rs`, `assets.rs`, `grafana_store.rs`, `backup.rs`, `cloud_backup.rs`, `config.rs` |
+| [`crates/tm-bin`](crates/tm-bin) | Bounded 2-worker Tokio entrypoint, vehicle supervisor actors, Axum REST/WS/GPX/CSV server, Basic Auth & scoped device tokens, read-only MCP, pure-Rust Web Push (`ring 0.17`), weather cache, Brotli-11 asset server, local `pg_dump` & FastCDC cloud backup | `main.rs`, `actor.rs`, `web.rs`, `web_middleware.rs`, `web_storage.rs`, `mcp.rs`, `web_push.rs`, `device_auth.rs`, `weather.rs`, `assets.rs`, `grafana_store.rs`, `backup.rs`, `cloud_backup.rs`, `config.rs` |
 
 ### Tracking Upstream TeslaMate
 Baseline upstream commit metadata is tracked in [UPSTREAM_COMMIT](UPSTREAM_COMMIT) (`v4.6.0`, including upstream PR fixes `#6126` / `#6106` / `#6100` / `#5928` / `#5742`). Use `./scripts/sync_upstream_check.sh` and [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) to diff upstream migrations, vehicle thresholds, MQTT topics, and dashboard SQL.

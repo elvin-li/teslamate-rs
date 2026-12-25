@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../lib/coords';
 import { addBaseTileLayer } from '../lib/tiles';
 import { useThemeColors } from '../lib/themeStore';
@@ -55,6 +56,7 @@ export default function OsmMapImpl({
   const centerDotMarkerRef = useRef<L.CircleMarker | null>(null);
   const cursorMarkerRef = useRef<L.CircleMarker | null>(null);
   const canvasRendererRef = useRef<L.Canvas | null>(null);
+  const themedLayersRef = useRef<{ layer: L.Path; customColor?: string }[]>([]);
   const lastZoomPropRef = useRef(zoom);
   const hasPositionedRef = useRef(false);
   const userMovedRef = useRef(false);
@@ -66,6 +68,8 @@ export default function OsmMapImpl({
   );
   const [expanded, setExpanded] = useState(false);
   const { accent } = useThemeColors();
+  const accentRef = useRef(accent);
+  accentRef.current = accent;
 
   useEffect(() => {
     const syncPref = () => {
@@ -194,13 +198,16 @@ export default function OsmMapImpl({
     const lg = layerGroupRef.current;
     if (!map || !lg) return;
     lg.clearLayers();
+    const tracked: { layer: L.Path; customColor?: string }[] = [];
+    const curAccent = accentRef.current;
 
     const boundsPts: [number, number][] = [];
 
     if (polyline && polyline.length > 0) {
       const pts = polyline.map(([la, lo]) => toMapCoord(la, lo));
       pts.forEach((p) => boundsPts.push(p));
-      L.polyline(pts, { color: accent, weight: 3.5, opacity: 0.9 }).addTo(lg);
+      const pl = L.polyline(pts, { color: curAccent, weight: 3.5, opacity: 0.9 }).addTo(lg);
+      tracked.push({ layer: pl });
       L.circleMarker(pts[0], { radius: 5, color: '#059669', fillColor: '#10b981', fillOpacity: 1 }).addTo(lg);
       L.circleMarker(pts[pts.length - 1], { radius: 5, color: '#dc2626', fillColor: '#ef4444', fillOpacity: 1 }).addTo(lg);
     }
@@ -210,7 +217,8 @@ export default function OsmMapImpl({
         if (seg.length < 2) continue;
         const pts = seg.map(([la, lo]) => toMapCoord(la, lo));
         pts.forEach((p) => boundsPts.push(p));
-        L.polyline(pts, { color: accent, weight: 2.5, opacity: 0.78 }).addTo(lg);
+        const pl = L.polyline(pts, { color: curAccent, weight: 2.5, opacity: 0.78 }).addTo(lg);
+        tracked.push({ layer: pl });
       }
     }
 
@@ -218,17 +226,20 @@ export default function OsmMapImpl({
       for (const pin of pins) {
         const pt = toMapCoord(pin.lat, pin.lon);
         boundsPts.push(pt);
-        L.circleMarker(pt, {
+        const c = pin.color || curAccent;
+        const cm = L.circleMarker(pt, {
           radius: pin.radiusPx ?? 6,
-          color: pin.color || accent,
-          fillColor: pin.color || accent,
+          color: c,
+          fillColor: c,
           fillOpacity: 0.85,
           weight: 2,
         })
           .bindTooltip(escHtml(pin.label))
           .addTo(lg);
+        tracked.push({ layer: cm, customColor: pin.color });
       }
     }
+    themedLayersRef.current = tracked;
 
     if (boundsPts.length >= 2) {
       map.invalidateSize({ animate: false });
@@ -244,7 +255,15 @@ export default function OsmMapImpl({
       userMovedRef.current = false;
       lastZoomPropRef.current = zoom;
     }
-  }, [polyline, polylines, pins, gcj02, accent]);
+  }, [polyline, polylines, pins, gcj02]);
+
+  useEffect(() => {
+    for (const item of themedLayersRef.current) {
+      if (!item.customColor) {
+        item.layer.setStyle({ color: accent, fillColor: accent });
+      }
+    }
+  }, [accent]);
 
   const hasOverlays = Boolean(polyline?.length || polylines?.length || pins?.length);
 

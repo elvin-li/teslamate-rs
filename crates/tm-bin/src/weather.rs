@@ -9,6 +9,10 @@ use tm_db::extensions::{
 
 use crate::actor::AppState;
 
+pub type WeatherInflightMap = std::sync::Mutex<
+    std::collections::HashMap<(i32, i32, NaiveDateTime), std::sync::Arc<tokio::sync::Notify>>,
+>;
+
 #[derive(Deserialize)]
 struct OpenMeteoResponse {
     hourly: Option<OpenMeteoHourly>,
@@ -66,30 +70,36 @@ pub async fn fetch_or_get_weather(
     let date_utc = hour_utc.date();
     let day_anchor = date_utc.and_hms_opt(0, 0, 0)?;
     let flight_key = (glat, glon, day_anchor);
-    let already_inflight = {
+    let waiter_notify = {
         let mut inflight = state
             .weather_inflight
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        !inflight.insert(flight_key)
+        if let Some(existing) = inflight.get(&flight_key) {
+            Some(std::sync::Arc::clone(existing))
+        } else {
+            inflight.insert(flight_key, std::sync::Arc::new(tokio::sync::Notify::new()));
+            None
+        }
     };
-    if already_inflight {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    if let Some(notify) = waiter_notify {
+        let _ = tokio::time::timeout(Duration::from_secs(6), notify.notified()).await;
         return get_cached_weather(&state.pool, glat, glon, hour_utc)
             .await
             .ok()
             .flatten();
     }
-    struct InflightGuard<'a>(
-        &'a std::sync::Mutex<std::collections::HashSet<(i32, i32, NaiveDateTime)>>,
-        (i32, i32, NaiveDateTime),
-    );
+    struct InflightGuard<'a>(&'a WeatherInflightMap, (i32, i32, NaiveDateTime));
     impl Drop for InflightGuard<'_> {
         fn drop(&mut self) {
-            self.0
+            if let Some(notify) = self
+                .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.1);
+                .remove(&self.1)
+            {
+                notify.notify_waiters();
+            }
         }
     }
     let _guard = InflightGuard(&state.weather_inflight, flight_key);

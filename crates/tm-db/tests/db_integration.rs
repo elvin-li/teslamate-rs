@@ -1246,6 +1246,7 @@ async fn dashboards_stream_close_and_batcher_poison_isolation() {
             to_ms: Some(1_900_000_000_000),
             vars,
             tz_offset_mins: Some(480),
+            tz_name: Some("America/Los_Angeles".to_owned()),
             panel_ids: None,
         };
         let resp = tm_db::grafana_engine::query_grafana_dashboard(&pool, &norm, &uid, &req)
@@ -2251,6 +2252,253 @@ async fn close_drive_pins_same_timestamp_positions_by_insertion_id_upstream_6100
     assert!((closed.distance.unwrap() - 2.50).abs() < 1e-6);
     assert_eq!(closed.ascent, Some(20));
     assert_eq!(closed.descent, Some(10));
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn close_drive_saturates_extreme_elevation_at_i16_max_instead_of_zero() {
+    use chrono::TimeZone;
+
+    let pool = reset_test_db().await;
+    run_migrations(&pool).await.unwrap();
+    let cid = upsert_car(
+        &pool,
+        &CarUpsert {
+            eid: 7100,
+            vid: 71000,
+            vin: "5YJ3E1EA1KF007100".to_owned(),
+            name: Some("Everest".to_owned()),
+            model: Some("3".to_owned()),
+            trim_badging: Some("74D".to_owned()),
+            marketing_name: None,
+            exterior_color: None,
+            spoiler_type: None,
+            wheel_type: None,
+        },
+    )
+    .await
+    .unwrap()
+    .car
+    .id;
+    let mut batcher = PositionBatcher::new(pool.clone());
+
+    let t0 = Utc.with_ymd_and_hms(2026, 7, 1, 0, 0, 0).unwrap().naive_utc();
+    let drive_id = tm_db::queries::start_drive(&pool, cid, t0).await.unwrap();
+
+    // Accumulate 40 * +1,000m climbs and 40 * -1,000m descents = 40,000m (> 32,767 i16::MAX).
+    let mut cur_t = t0;
+    let mut odo = 1_000.0;
+    for step in 0..81_i64 {
+        let elev = if step % 2 == 0 { 500 } else { 1500 };
+        let mut p = sample_pos(cid, Some(drive_id), cur_t, odo, 60, elev);
+        p.latitude = Decimal::new(31_230_416 + step * 500, 6);
+        batcher.enqueue(p).await.unwrap();
+        cur_t += chrono::Duration::seconds(15);
+        odo += 1.0;
+    }
+    batcher.flush().await.unwrap();
+
+    let outcome = close_drive(&pool, drive_id).await.unwrap();
+    let CloseDriveOutcome::Closed(closed) = outcome else {
+        panic!("expected closed drive");
+    };
+    assert_eq!(closed.ascent, Some(32767));
+    assert_eq!(closed.descent, Some(32767));
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn explain_json_verifies_partial_index_scans_on_hot_grafana_queries() {
+    use std::collections::{HashMap, HashSet};
+    use tm_db::extensions::ensure_extensions_schema;
+    use tm_db::grafana_engine::compile_grafana_sql_with_texts_and_tz;
+    use tm_db::grafana_rewrites::optimize_panel_raw_sql;
+
+    fn plan_has_seq_scan_on_positions(node: &serde_json::Value) -> bool {
+        let is_seq_positions = node.get("Node Type").and_then(|v| v.as_str()) == Some("Seq Scan")
+            && node.get("Relation Name").and_then(|v| v.as_str()) == Some("positions");
+        if is_seq_positions {
+            return true;
+        }
+        if let Some(plans) = node.get("Plans").and_then(|v| v.as_array()) {
+            return plans.iter().any(plan_has_seq_scan_on_positions);
+        }
+        false
+    }
+
+    let pool = reset_test_db().await;
+    run_migrations(&pool).await.unwrap();
+    ensure_extensions_schema(&pool).await.unwrap();
+    let cid = upsert_car(
+        &pool,
+        &CarUpsert {
+            eid: 7200,
+            vid: 72000,
+            vin: "5YJ3E1EA1KF007200".to_owned(),
+            name: Some("ExplainCar".to_owned()),
+            model: Some("Y".to_owned()),
+            trim_badging: Some("74D".to_owned()),
+            marketing_name: None,
+            exterior_color: None,
+            spoiler_type: None,
+            wheel_type: None,
+        },
+    )
+    .await
+    .unwrap()
+    .car
+    .id;
+
+    let mut vars = HashMap::new();
+    vars.insert("car_id".to_owned(), cid.to_string());
+    vars.insert("length_unit".to_owned(), "km".to_owned());
+    vars.insert("alternative_length_unit".to_owned(), "m".to_owned());
+    vars.insert("temp_unit".to_owned(), "C".to_owned());
+    vars.insert("preferred_range".to_owned(), "ideal".to_owned());
+    vars.insert("bucket_width".to_owned(), "7200".to_owned());
+    vars.insert("include_average_percentiles".to_owned(), "1".to_owned());
+    vars.insert("days_moving_average_percentiles".to_owned(), "60".to_owned());
+    vars.insert("min_dist".to_owned(), "0".to_owned());
+    vars.insert("min_speed".to_owned(), "0".to_owned());
+    vars.insert("geofence".to_owned(), "-1".to_owned());
+    vars.insert("efficiency".to_owned(), "slope-adjusted".to_owned());
+
+    let mut texts = HashMap::new();
+    texts.insert("bucket_width".to_owned(), "2h".to_owned());
+
+    let from_ms = 1_700_000_000_000_i64;
+    let span_ms = 365 * 86_400_000_i64;
+    let to_ms = from_ms + span_ms;
+
+    let cases = [
+        ("../../dashboards_builtin/charge-level.json", "WopVO_mgz", 2_i64, "A"),
+        ("../../dashboards_builtin/charge-level.json", "WopVO_mgz", 2_i64, "C"),
+        ("../../dashboards_builtin/trip.json", "FkUpJpQZk", 6_i64, "A"),
+        ("../../dashboards_builtin/trip.json", "FkUpJpQZk", 8_i64, "A"),
+        ("../../dashboards_builtin/trip.json", "FkUpJpQZk", 42_i64, "A"),
+        ("../../dashboards_builtin/temperatures.json", "teslamate-temperatures", 3_i64, "A"),
+        ("../../dashboards_builtin/temperatures.json", "teslamate-temperatures", 8_i64, "A"),
+        ("../../dashboards_builtin/visited.json", "RG_DxSmgk", 10_i64, "Positions"),
+        ("../../dashboards_builtin/drives.json", "Y8upc6ZRk", 2_i64, "A"),
+    ];
+
+    let mut tx = pool.begin().await.unwrap();
+    // Force planner to reveal whether index paths exist even on tiny test table cardinality.
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SET LOCAL TimeZone = 'UTC'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    for (file, uid, pid, ref_id) in cases {
+        let raw_dash: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let norm = tm_db::grafana_engine::normalize_dashboard(&raw_dash, "", "builtin").unwrap();
+        let panel = norm.panels.iter().find(|p| p.id == pid).unwrap();
+        let target = panel.targets.iter().find(|t| t.ref_id == ref_id).unwrap();
+        let rewritten = optimize_panel_raw_sql(uid, pid, ref_id, span_ms, &target.raw_sql);
+        let compiled = compile_grafana_sql_with_texts_and_tz(
+            &rewritten,
+            from_ms,
+            to_ms,
+            480,
+            &vars,
+            &texts,
+            &HashSet::new(),
+            Some("America/Los_Angeles"),
+        );
+        let explain_sql = format!("EXPLAIN (FORMAT JSON) {compiled}");
+        let plan_json: serde_json::Value = sqlx::query_scalar(&explain_sql)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("{uid} P{pid}{ref_id} EXPLAIN failed: {e}\nSQL={compiled}"));
+        assert!(
+            !plan_has_seq_scan_on_positions(&plan_json[0]["Plan"]),
+            "{uid} P{pid}{ref_id} fell back to Seq Scan on positions: {plan_json}"
+        );
+    }
+
+    let _ = tx.rollback().await;
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "on-demand read-only 1-year cold benchmark against an existing teslamate database"]
+async fn bench_live_readonly_1y_dashboards() {
+    use std::collections::HashMap;
+    use std::time::Instant;
+    use tm_db::create_analytics_pool;
+    use tm_db::grafana_engine::{GrafanaQueryRequest, normalize_dashboard, query_grafana_dashboard};
+
+    let db_name = std::env::var("BENCH_DB").unwrap_or_else(|_| "teslamate".to_owned());
+    let mut cfg = test_db_config(30, &db_name);
+    cfg.pool_size = 4;
+    let pool = create_analytics_pool(&cfg).await.expect("connect bench db");
+
+    let pos_count: i64 = sqlx::query_scalar("SELECT reltuples::bigint FROM pg_class WHERE oid = 'public.positions'::regclass")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0);
+    let cars: Vec<(i16,)> = sqlx::query_as("SELECT id FROM public.cars ORDER BY id ASC")
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default();
+    println!("=== Live Read-Only 1Y Cold Benchmark (positions ~ {pos_count} rows, cars={cars:?}) ===");
+
+    let now_ms = Utc::now().timestamp_millis();
+    let from_ms = now_ms - 365 * 86_400_000;
+
+    let cases = [
+        ("../../dashboards_builtin/charge-level.json", "Charge Level"),
+        ("../../dashboards_builtin/trip.json", "Trip"),
+        ("../../dashboards_builtin/temperatures.json", "Temperatures"),
+        ("../../dashboards_builtin/visited.json", "Visited"),
+        ("../../dashboards_builtin/drives.json", "Drives"),
+        ("../../dashboards_builtin/tire-pressure.json", "Tire Pressure"),
+        ("../../dashboards_builtin/timeline.json", "Timeline"),
+    ];
+
+    for (cid,) in cars {
+    println!("--- car_id={cid} ---");
+    for (file, label) in cases {
+        let raw_dash: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let norm = normalize_dashboard(&raw_dash, "", "builtin").unwrap();
+        let mut vars = HashMap::new();
+        vars.insert("car_id".to_owned(), cid.to_string());
+        let req = GrafanaQueryRequest {
+            from_ms: Some(from_ms),
+            to_ms: Some(now_ms),
+            vars,
+            tz_offset_mins: Some(-480),
+            tz_name: Some("Asia/Shanghai".to_owned()),
+            panel_ids: None,
+        };
+        let t0 = Instant::now();
+        let resp = query_grafana_dashboard(&pool, &norm, &norm.uid, &req)
+            .await
+            .unwrap();
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let json_bytes = serde_json::to_vec(&resp).unwrap().len();
+        for (pid, p) in &resp.panels {
+            assert!(
+                p.error.is_none(),
+                "{label} ({}) panel {pid} failed: {:?}",
+                norm.uid,
+                p.error
+            );
+        }
+        println!(
+            "  {label:15} ({:23}) -> {:7.2} ms | {:9} B",
+            norm.uid, wall_ms, json_bytes
+        );
+    }
+    }
 
     pool.close().await;
 }

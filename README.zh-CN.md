@@ -46,7 +46,7 @@
 | 对比维度 | 官方原版 (Elixir + Grafana) | TeslaMate-RS（`v0.9.5`） |
 | --- | --- | --- |
 | **二进制与技术栈** | Elixir BEAM + Phoenix + 独立 Grafana 容器 | **`~7.8 MB`** macOS / **`~8.4–10.0 MiB`** 静态 Linux 单文件（纯 `rustls` 零 OpenSSL，2 线程 Tokio 运行时，`512 KiB` 栈） |
-| **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9**（**`449.5 KiB`**，`460,299 bytes`，ECharts 6 与 Leaflet 1.9 均按需异步加载） |
+| **前端包体积** | Phoenix LiveView + Grafana（`~300 MB+`） | 编译期 Brotli-11 预压缩内嵌 **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9**（**`452.9 KiB`**，`463,787 bytes`，ECharts 6 与代码拆分的 Leaflet 1.9 均视口按需加载） |
 | **内存占用** | 多容器常驻 `~550–650 MB` RSS | `vmmap` 实测空闲仅 **`4.1 MB`** / 重负载 1 年多表查询后 **`11.0 MB`** |
 | **车辆休眠 DB 连接** | BEAM / Grafana 长连接池常驻 | **归零连接池**（`min_connections = 0`、`idle_timeout = 60s`，车辆休眠后 PG 活跃连接自动归 **`0`**） |
 | **磁盘写事务次数** | 逐帧写入 `positions` | `PositionBatcher` **`UNNEST` 微批原子写入**（满 15 帧 / 5 秒 / 状态切换 / `SIGTERM` 强制落盘，减少 **`85%+`** 写事务） |
@@ -73,12 +73,12 @@
 
 前端资源体量（预压缩）
   Grafana + Phoenix 前端        ████████████████████  ~300 MB+
-  TeslaMate-RS Brotli-11 SPA    ▏                     449.5 KiB  （ECharts 6 与 Leaflet 1.9 Canvas 均按需懒加载）
+  TeslaMate-RS Brotli-11 SPA    ▏                     452.9 KiB  （ECharts 6 与代码拆分 Leaflet 1.9 均视口懒加载）
 ```
 
 没有任何玄学——核心在于消除了每一层的无效开销：
-- **零跨进程序列化跳转**：看板 SQL 直接在进程内通过 `BEGIN TRANSACTION READ ONLY` 与服务端降采样执行，告别 Phoenix → HTTP → Grafana → 浏览器多跳转发。
-- **毫秒级缓存与极简前端**：单调 `ETag` + `304` + 实时 `gzip` 让二次打开低至 **`1.1 ms`**；内嵌 **`449.5 KiB`** Brotli-11 SPA 严格按需异步加载 ECharts 与 Leaflet，首屏秒开。
+- **零跨进程序列化跳转**：看板 SQL 直接在进程内通过 `BEGIN TRANSACTION READ ONLY`、单次排序移动分位数与服务端降采样执行，告别 Phoenix → HTTP → Grafana → 浏览器多跳转发。
+- **毫秒级缓存与极简前端**：单调 `ETag` + `304` + 原地零拷贝 `GrafanaStore` 单飞缓存让二次打开低至 **`1.1 ms`**；内嵌 **`452.9 KiB`** Brotli-11 SPA 对 Leaflet CSS/JS 独立分块并基于视口按需加载，首屏秒开。
 - **`UNNEST` 批量原子落盘（写事务 `-85%+`）**：`PositionBatcher` 把高频坐标打包为数组一次写入，显著减少 WAL 写入放大，延长树莓派 SD 卡与 SSD 寿命。
 - **连接池休眠归零与受限运行时**：2-Worker Tokio（`512 KiB` 栈）搭配 `rustls`（零 OpenSSL），车辆休眠 60 秒后连接池自动缩容至 **`0`**。
 - **零堆内存地形直读**：SRTM `.hgt` 瓦片通过 `8 字节` `read_exact_at` 偏移直读，不把整块高程网格加载进内存。
@@ -482,11 +482,11 @@ flowchart TB
 
 | Crate | 核心职责 | 主要源码模块 |
 | --- | --- | --- |
-| [`crates/tm-db`](crates/tm-db) | 官方 Ecto 迁移执行器（`migrations_ecto/` 共 `109` 条 SQL）、`min_connections=0` 连接池、`UNNEST` 微批写入、`close_drive`、分时电价、功能开关/旅程/天气/令牌持久化、Grafana SQL 引擎与列式分析查询 | `migrate.rs`、`pool.rs`、`batcher.rs`、`grafana_engine.rs`、`tariffs.rs`、`extensions.rs`、`analytics.rs`、`maintenance.rs` |
+| [`crates/tm-db`](crates/tm-db) | 官方 Ecto 迁移执行器（`migrations_ecto/` 共 `109` 条 SQL）、`min_connections=0` 连接池、`UNNEST` 微批写入、`close_drive`、分时电价、功能开关/旅程/天气/令牌持久化、Grafana SQL 引擎与查询重写及列式分析查询 | `migrate.rs`、`pool.rs`、`batcher.rs`、`grafana_engine.rs`、`grafana_rewrites.rs`、`grafana_security.rs`、`tariffs.rs`、`extensions.rs`、`analytics.rs`、`maintenance.rs` |
 | [`crates/tm-crypto-api`](crates/tm-crypto-api) | `Cloak.Ciphers.AES.GCM`（`AES.GCM.V1`）加解密、多账号 OAuth Token 自动刷新、Owner API 与 Streaming WS（Text + Binary JSON 帧解码） | `vault.rs`、`oauth.rs`、`owner_api.rs`、`streaming.rs` |
 | [`crates/tm-core`](crates/tm-core) | 零 I/O 纯函数防唤醒车辆状态机、单位换算与实时遥测摘要 | `machine.rs`、`summary.rs`、`units.rs`、`types.rs` |
 | [`crates/tm-io`](crates/tm-io) | `rumqttc` 脏检查 MQTT 发布器 + 实时连接状态监控、HA 自动发现、零堆内存 8 字节 SRTM 高程直读、OSM 逆地理缓存与地理围栏 | `mqtt.rs`、`home_assistant.rs`、`srtm.rs`、`geocoder.rs`、`geofence.rs`、`importer.rs` |
-| [`crates/tm-bin`](crates/tm-bin) | 受限 2-Worker Tokio 入口、车辆监督 Actor、Axum REST/WS/GPX/CSV 服务、Basic Auth 与设备分权令牌、只读 MCP、纯 Rust Web Push（`ring 0.17`）、天气缓存、Brotli-11 静态资源路由、本地 `pg_dump` 与 FastCDC 增量云备份 | `main.rs`、`actor.rs`、`web.rs`、`mcp.rs`、`web_push.rs`、`device_auth.rs`、`weather.rs`、`assets.rs`、`grafana_store.rs`、`backup.rs`、`cloud_backup.rs`、`config.rs` |
+| [`crates/tm-bin`](crates/tm-bin) | 受限 2-Worker Tokio 入口、车辆监督 Actor、Axum REST/WS/GPX/CSV 服务、Basic Auth 与设备分权令牌、只读 MCP、纯 Rust Web Push（`ring 0.17`）、天气缓存、Brotli-11 静态资源路由、本地 `pg_dump` 与 FastCDC 增量云备份 | `main.rs`、`actor.rs`、`web.rs`、`web_middleware.rs`、`web_storage.rs`、`mcp.rs`、`web_push.rs`、`device_auth.rs`、`weather.rs`、`assets.rs`、`grafana_store.rs`、`backup.rs`、`cloud_backup.rs`、`config.rs` |
 
 ### 跟进上游官方演进
 根目录 [UPSTREAM_COMMIT](UPSTREAM_COMMIT) 记录了当前对齐的官方基准版本（`v4.6.0`，完整涵盖上游 `#6126`、`#6106`、`#6100`、`#5928`、`#5742` 等修复与看板对齐）。可通过 `./scripts/sync_upstream_check.sh` 配合 [UPSTREAM_UPGRADE_GUIDE.md](UPSTREAM_UPGRADE_GUIDE.md) 比对上游迁移、阈值、MQTT 主题与仪表盘 SQL 变更。

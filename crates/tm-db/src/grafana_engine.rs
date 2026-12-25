@@ -106,6 +106,8 @@ pub struct GrafanaQueryRequest {
     #[serde(default)]
     pub vars: HashMap<String, String>,
     pub tz_offset_mins: Option<i32>,
+    #[serde(default)]
+    pub tz_name: Option<String>,
     pub panel_ids: Option<Vec<i64>>,
 }
 
@@ -581,6 +583,75 @@ pub fn format_tz_offset(tz_mins: i32) -> String {
     format!("UTC{posix_sign}{:02}:{:02}", abs / 60, abs % 60)
 }
 
+/// Strictly validates an IANA timezone identifier (`America/Los_Angeles`, `Asia/Shanghai`, `UTC`)
+/// so it can never inject SQL tokens or path traversal sequences.
+pub fn sanitize_iana_tz_syntax(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.len() > 64
+        || t.contains("..")
+        || t.contains("//")
+        || t.starts_with('/')
+        || t.ends_with('/')
+    {
+        return None;
+    }
+    if !t
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'+' | b'-'))
+    {
+        return None;
+    }
+    if matches!(t, "UTC" | "GMT") {
+        return Some(t);
+    }
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "Africa/",
+        "America/",
+        "Antarctica/",
+        "Arctic/",
+        "Asia/",
+        "Atlantic/",
+        "Australia/",
+        "Brazil/",
+        "Canada/",
+        "Chile/",
+        "Etc/",
+        "Europe/",
+        "Indian/",
+        "Mexico/",
+        "Pacific/",
+        "US/",
+    ];
+    if ALLOWED_PREFIXES.iter().any(|p| t.starts_with(p)) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+async fn resolve_verified_timezone(pool: &PgPool, tz_name: Option<&str>, tz_mins: i32) -> String {
+    static PG_TZ_NAMES: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    if let Some(candidate) = tz_name.and_then(sanitize_iana_tz_syntax) {
+        if let Some(known) = PG_TZ_NAMES.get() {
+            if known.contains(candidate) {
+                return candidate.to_owned();
+            }
+        } else if let Ok(rows) = sqlx::query_scalar::<_, String>("SELECT name FROM pg_timezone_names")
+            .fetch_all(pool)
+            .await
+        {
+            let set: HashSet<String> = rows.into_iter().collect();
+            let matched = set.contains(candidate);
+            let _ = PG_TZ_NAMES.set(set);
+            if matched {
+                return candidate.to_owned();
+            }
+        }
+    }
+    format_tz_offset(tz_mins)
+}
+
 /// Compile Grafana macros and template variables into pure PostgreSQL SQL.
 pub fn compile_grafana_sql(
     raw_sql: &str,
@@ -590,7 +661,7 @@ pub fn compile_grafana_sql(
     vars: &HashMap<String, String>,
     trusted_raw_vars: &HashSet<String>,
 ) -> String {
-    compile_grafana_sql_with_texts(
+    compile_grafana_sql_with_texts_and_tz(
         raw_sql,
         from_ms,
         to_ms,
@@ -598,6 +669,7 @@ pub fn compile_grafana_sql(
         vars,
         &HashMap::new(),
         trusted_raw_vars,
+        None,
     )
 }
 
@@ -610,6 +682,30 @@ pub fn compile_grafana_sql_with_texts(
     vars: &HashMap<String, String>,
     var_texts: &HashMap<String, String>,
     trusted_raw_vars: &HashSet<String>,
+) -> String {
+    compile_grafana_sql_with_texts_and_tz(
+        raw_sql,
+        from_ms,
+        to_ms,
+        tz_mins,
+        vars,
+        var_texts,
+        trusted_raw_vars,
+        None,
+    )
+}
+
+/// Compile Grafana macros and template variables with an optional verified IANA timezone override.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_grafana_sql_with_texts_and_tz(
+    raw_sql: &str,
+    from_ms: i64,
+    to_ms: i64,
+    tz_mins: i32,
+    vars: &HashMap<String, String>,
+    var_texts: &HashMap<String, String>,
+    trusted_raw_vars: &HashSet<String>,
+    tz_override: Option<&str>,
 ) -> String {
     let from_dt = DateTime::<Utc>::from_timestamp_millis(from_ms).unwrap_or_else(Utc::now);
     let to_dt = DateTime::<Utc>::from_timestamp_millis(to_ms).unwrap_or_else(Utc::now);
@@ -624,7 +720,10 @@ pub fn compile_grafana_sql_with_texts(
     let from_ts_sql = format!("TIMESTAMP '{from_naive}'");
     let to_ts_sql = format!("TIMESTAMP '{to_naive}'");
     let interval_str = auto_interval_for_span(from_ms, to_ms);
-    let tz_str = format_tz_offset(tz_mins);
+    let tz_str = tz_override
+        .and_then(sanitize_iana_tz_syntax)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format_tz_offset(tz_mins));
 
     // Step 1: Substitute built-in time/interval tokens first
     let mut s = raw_sql.to_owned();
@@ -961,6 +1060,7 @@ pub async fn resolve_dashboard_vars_full(
 ) {
     let settings = get_global_settings(pool).await.ok();
     let tz_mins = req.tz_offset_mins.unwrap_or(0);
+    let tz_verified = resolve_verified_timezone(pool, req.tz_name.as_deref(), tz_mins).await;
 
     let mut vars = HashMap::new();
     let mut trusted_raw = HashSet::new();
@@ -1186,8 +1286,16 @@ pub async fn resolve_dashboard_vars_full(
                 if validate_read_only_sql(&pv.q_sql).is_err() {
                     continue;
                 }
-                let compiled =
-                    compile_grafana_sql(&pv.q_sql, from_ms, to_ms, tz_mins, &vars, &trusted_raw);
+                let compiled = compile_grafana_sql_with_texts_and_tz(
+                    &pv.q_sql,
+                    from_ms,
+                    to_ms,
+                    tz_mins,
+                    &vars,
+                    &HashMap::new(),
+                    &trusted_raw,
+                    Some(&tz_verified),
+                );
                 if validate_read_only_sql(&compiled).is_ok() {
                     match execute_on_conn(tx, "var", &compiled, QueryExecMode::TableOrShared).await {
                         Ok(df) => {
@@ -1723,6 +1831,7 @@ async fn execute_on_conn(
     }
 
     let mut col_defs: Vec<ColumnDef> = Vec::new();
+    let mut col_types: Vec<String> = Vec::new();
     let mut cols: Vec<Vec<Value>> = Vec::new();
     let mut row_count = 0usize;
     let mut seen = 0usize;
@@ -1737,11 +1846,13 @@ async fn execute_on_conn(
             match stream.try_next().await {
                 Ok(Some(row)) => {
                     if col_defs.is_empty() {
-                        col_defs = row
-                            .columns()
+                        let row_cols = row.columns();
+                        col_types = Vec::with_capacity(row_cols.len());
+                        col_defs = row_cols
                             .iter()
                             .map(|col| {
                                 let tname = col.type_info().name();
+                                col_types.push(tname.to_owned());
                                 let kind = match tname {
                                     "TIMESTAMPTZ" | "TIMESTAMP" => "time",
                                     "INT2" | "INT4" | "INT8" | "FLOAT4" | "FLOAT8" | "NUMERIC" => {
@@ -1765,8 +1876,8 @@ async fn execute_on_conn(
                     match mode {
                         QueryExecMode::TableOrShared => {
                             if row_count < MAX_TABLE_ROWS {
-                                for (c_idx, col) in row.columns().iter().enumerate() {
-                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, col.type_info().name()));
+                                for (c_idx, tname) in col_types.iter().enumerate() {
+                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, tname));
                                 }
                                 row_count += 1;
                             } else {
@@ -1776,8 +1887,8 @@ async fn execute_on_conn(
                         }
                         QueryExecMode::StateTimeline => {
                             if row_count < MAX_STATE_ROWS {
-                                for (c_idx, col) in row.columns().iter().enumerate() {
-                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, col.type_info().name()));
+                                for (c_idx, tname) in col_types.iter().enumerate() {
+                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, tname));
                                 }
                                 row_count += 1;
                             } else {
@@ -1786,8 +1897,8 @@ async fn execute_on_conn(
                             }
                         }
                         QueryExecMode::Series => {
-                            for (c_idx, col) in row.columns().iter().enumerate() {
-                                cols[c_idx].push(decode_pg_cell(&row, c_idx, col.type_info().name()));
+                            for (c_idx, tname) in col_types.iter().enumerate() {
+                                cols[c_idx].push(decode_pg_cell(&row, c_idx, tname));
                             }
                             row_count += 1;
                             if row_count >= MAX_SERIES_ROWS * 2 {
@@ -1809,8 +1920,8 @@ async fn execute_on_conn(
                                     compact_cols_half(&mut cols, &mut row_count);
                                     stride *= 2;
                                 }
-                                for (c_idx, col) in row.columns().iter().enumerate() {
-                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, col.type_info().name()));
+                                for (c_idx, tname) in col_types.iter().enumerate() {
+                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, tname));
                                 }
                                 row_count += 1;
                                 last_row_taken = true;
@@ -1845,11 +1956,10 @@ async fn execute_on_conn(
         && let Some(tail_row) = last_skipped_row
         && !cols.is_empty()
     {
-        let tail_vals: Vec<Value> = tail_row
-            .columns()
+        let tail_vals: Vec<Value> = col_types
             .iter()
             .enumerate()
-            .map(|(c_idx, col)| decode_pg_cell(&tail_row, c_idx, col.type_info().name()))
+            .map(|(c_idx, tname)| decode_pg_cell(&tail_row, c_idx, tname))
             .collect();
         if row_count < MAX_GEOMAP_ROWS {
             for (c_idx, val) in tail_vals.into_iter().enumerate() {
@@ -1995,196 +2105,7 @@ fn parse_panel_time_from(tf: &str, to_ms: i64) -> i64 {
     parse_relative_time(&normalized, to_ms)
 }
 
-fn optimize_panel_raw_sql<'a>(
-    uid: &str,
-    panel_id: i64,
-    ref_id: &str,
-    span_ms: i64,
-    raw_sql: &'a str,
-) -> std::borrow::Cow<'a, str> {
-    if uid == "_7WkNSyWk" && panel_id == 36 && ref_id == "A" {
-        return std::borrow::Cow::Borrowed(
-            "WITH drivedata AS ( \
-                SELECT \
-                    (ROUND(CASE WHEN '$length_unit' = 'mi' THEN p.speed::double precision * 0.0621371192 ELSE p.speed::double precision * 0.1 END) * 10)::double precision AS speed_section_${length_unit}, \
-                    EXTRACT(EPOCH FROM (LEAD(p.\"date\") OVER (PARTITION BY p.drive_id ORDER BY p.\"date\") - p.\"date\")) AS seconds_elapsed \
-                FROM positions p \
-                WHERE p.car_id = $car_id AND $__timeFilter(p.date) AND p.ideal_battery_range_km IS NOT NULL AND p.drive_id IS NOT NULL \
-            ) \
-            SELECT \
-                speed_section_${length_unit} AS \"Speed\", \
-                SUM(seconds_elapsed) * 100.0 / NULLIF(SUM(SUM(seconds_elapsed)) OVER (), 0) AS \"Elapsed\", \
-                TO_CHAR((SUM(seconds_elapsed) || ' second')::interval, 'HH24:MI:SS') AS \"Time\" \
-            FROM drivedata \
-            WHERE speed_section_${length_unit} > 0 \
-            GROUP BY speed_section_${length_unit} \
-            ORDER BY speed_section_${length_unit}",
-        );
-    }
-    if uid == "WopVO_mgz" && panel_id == 2 {
-        if ref_id == "A" && span_ms >= 14 * 86_400_000 {
-            return std::borrow::Cow::Owned(
-                raw_sql
-                    .replace("timezone('UTC', date)", "date")
-                    .replace("to_timestamp(${__from:date:seconds})", "TIMESTAMP '1970-01-01 00:00:00'"),
-            );
-        }
-        if ref_id == "C" && span_ms >= 90 * 86_400_000 {
-            return std::borrow::Cow::Owned(
-                raw_sql
-                    .replace("concat($bucket_width, ' seconds')::INTERVAL", "make_interval(secs => GREATEST($bucket_width::int, 14400))")
-                    .replace("86400 / $bucket_width", "86400 / GREATEST($bucket_width::int, 14400)"),
-            );
-        }
-    }
-    if uid == "teslamate-temperatures" {
-        if panel_id == 5 && !raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
-            return std::borrow::Cow::Owned(raw_sql.replace(
-                "WHERE car_id = $car_id",
-                "WHERE car_id = $car_id\n  AND ideal_battery_range_km IS NOT NULL",
-            ));
-        }
-        if panel_id == 8 && !raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
-            return std::borrow::Cow::Owned(raw_sql.replace(
-                "WHERE car_id = $car_id AND outside_temp IS NOT NULL",
-                "WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL AND outside_temp IS NOT NULL",
-            ));
-        }
-    }
-    if uid == "FkUpJpQZk" {
-        if panel_id == 42 {
-            let mut sql = if raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
-                raw_sql.to_owned()
-            } else {
-                raw_sql.replace(
-                    "AND car_id = $car_id\n",
-                    "AND car_id = $car_id AND ideal_battery_range_km IS NOT NULL\n",
-                )
-            };
-            if span_ms >= 14 * 86_400_000 {
-                sql = sql.replace("$__timeGroup(date, '5s')", "$__timeGroup(date, $__interval)");
-            }
-            return std::borrow::Cow::Owned(sql);
-        }
-        if span_ms >= 14 * 86_400_000 {
-            if panel_id == 6 && ref_id == "A" {
-                return std::borrow::Cow::Borrowed(if span_ms >= 90 * 86_400_000 {
-                    "SELECT time, drive_id, latitude, longitude \
-                    FROM ( \
-                        SELECT date AS time, \
-                               drive_id, \
-                               latitude, \
-                               longitude, \
-                               drive_id IS DISTINCT FROM lag(drive_id) OVER (ORDER BY date ASC) \
-                                 OR floor(extract(epoch FROM date) / 180) \
-                                      IS DISTINCT FROM floor(extract(epoch FROM lag(date) OVER (ORDER BY date ASC)) / 180) \
-                                 AS keep_pt \
-                        FROM positions \
-                        WHERE car_id = $car_id \
-                          AND ideal_battery_range_km IS NOT NULL \
-                          AND drive_id IS NOT NULL \
-                          AND latitude IS NOT NULL \
-                          AND longitude IS NOT NULL \
-                          AND $__timeFilter(date) \
-                    ) s \
-                    WHERE keep_pt \
-                    ORDER BY time ASC"
-                } else {
-                    "SELECT time, drive_id, latitude, longitude \
-                    FROM ( \
-                        SELECT date AS time, \
-                               drive_id, \
-                               latitude, \
-                               longitude, \
-                               drive_id IS DISTINCT FROM lag(drive_id) OVER (ORDER BY date ASC) \
-                                 OR floor(extract(epoch FROM date) / 30) \
-                                      IS DISTINCT FROM floor(extract(epoch FROM lag(date) OVER (ORDER BY date ASC)) / 30) \
-                                 AS keep_pt \
-                        FROM positions \
-                        WHERE car_id = $car_id \
-                          AND ideal_battery_range_km IS NOT NULL \
-                          AND drive_id IS NOT NULL \
-                          AND latitude IS NOT NULL \
-                          AND longitude IS NOT NULL \
-                          AND $__timeFilter(date) \
-                    ) s \
-                    WHERE keep_pt \
-                    ORDER BY time ASC"
-                });
-            }
-            if panel_id == 8 && ref_id == "A" {
-                return std::borrow::Cow::Borrowed(if span_ms >= 90 * 86_400_000 {
-                    "SELECT $__timeGroup(date, '15m') AS time, \
-                        ROUND(convert_m(avg(elevation), '$alternative_length_unit')) AS elevation_${alternative_length_unit} \
-                    FROM positions \
-                    WHERE car_id = $car_id \
-                      AND ideal_battery_range_km IS NOT NULL \
-                      AND elevation IS NOT NULL \
-                      AND $__timeFilter(date) \
-                    GROUP BY 1 \
-                    ORDER BY 1 ASC"
-                } else {
-                    "SELECT $__timeGroup(date, '5m') AS time, \
-                        ROUND(convert_m(avg(elevation), '$alternative_length_unit')) AS elevation_${alternative_length_unit} \
-                    FROM positions \
-                    WHERE car_id = $car_id \
-                      AND ideal_battery_range_km IS NOT NULL \
-                      AND elevation IS NOT NULL \
-                      AND $__timeFilter(date) \
-                    GROUP BY 1 \
-                    ORDER BY 1 ASC"
-                });
-            }
-        }
-    }
-    if uid == "kOuP_Fggz" {
-        if panel_id == 22 {
-            return std::borrow::Cow::Owned(
-                raw_sql
-                    .replace(
-                        "FROM positions, charge_dates\n\tWHERE\n\t\tcar_id = $car_id",
-                        "FROM positions, charge_dates\n\tWHERE\n\t\tcar_id = $car_id\n\t\tAND ideal_battery_range_km IS NOT NULL",
-                    )
-                    .replace(
-                        "FROM positions\n  WHERE car_id = $car_id",
-                        "FROM positions\n  WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL",
-                    ),
-            );
-        }
-        if span_ms >= 14 * 86_400_000 {
-            if panel_id == 13 && ref_id == "A" {
-                return std::borrow::Cow::Borrowed(
-                    "SELECT $__timeGroupAlias(date, $__interval, NULL), avg(battery_level) AS \"SOC\" \
-                    FROM ( \
-                        SELECT battery_level, date FROM positions WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL AND $__timeFilter(date) \
-                        UNION ALL \
-                        SELECT battery_level, date FROM charges c JOIN charging_processes p ON p.id = c.charging_process_id WHERE $__timeFilter(date) AND p.car_id = $car_id \
-                    ) AS data GROUP BY 1 ORDER BY 1 ASC",
-                );
-            }
-            if panel_id == 15 && ref_id == "B" {
-                return std::borrow::Cow::Borrowed(
-                    "SELECT $__timeGroupAlias(date, $__interval, NULL), \
-                    avg(charger_power) AS charger_power, \
-                    max(case when battery_heater_on then 1 when battery_heater then 1 else 0 end) as battery_heater, \
-                    avg(CASE WHEN c.fast_charger_present IS NOT TRUE THEN c.charger_actual_current END) AS charger_actual_current, \
-                    max(c.charge_energy_added) AS charge_energy_added \
-                    FROM charges c JOIN charging_processes p ON p.id = c.charging_process_id \
-                    WHERE $__timeFilter(date) AND p.car_id = $car_id GROUP BY 1 ORDER BY 1 ASC",
-                );
-            }
-            if panel_id == 15 && ref_id == "C" {
-                return std::borrow::Cow::Borrowed(
-                    "SELECT $__timeGroupAlias(date, $__interval, NULL), \
-                    avg(CASE WHEN c.fast_charger_present IS NOT TRUE THEN c.charger_voltage END) AS \"AC Input Voltage [V]\" \
-                    FROM charges c JOIN charging_processes p ON p.id = c.charging_process_id \
-                    WHERE $__timeFilter(date) AND p.car_id = $car_id GROUP BY 1 ORDER BY 1 ASC",
-                );
-            }
-        }
-    }
-    std::borrow::Cow::Borrowed(raw_sql)
-}
+use crate::grafana_rewrites::optimize_panel_raw_sql;
 
 fn fnum(v: Option<f64>) -> Value {
     v.and_then(serde_json::Number::from_f64)
@@ -3149,6 +3070,8 @@ pub async fn query_grafana_dashboard(
     let (mut vars, mut var_texts, trusted_raw, _, hidden_var_err) =
         resolve_dashboard_vars_full(pool, norm, req, from_ms, to_ms).await;
     let tz_mins = req.tz_offset_mins.unwrap_or(0);
+    let tz_verified: Arc<str> =
+        Arc::from(resolve_verified_timezone(pool, req.tz_name.as_deref(), tz_mins).await);
 
     // Scope internal detail dashboards automatically to the requested record OR latest record in [from_ms, to_ms]
     let mut from_dt = DateTime::<Utc>::from_timestamp_millis(from_ms).map(|dt| dt.naive_utc());
@@ -3392,6 +3315,7 @@ pub async fn query_grafana_dashboard(
         let texts_c = Arc::clone(&texts_arc);
         let trusted_c = Arc::clone(&trusted_arc);
         let hidden_err_c = Arc::clone(&hidden_err_arc);
+        let tz_c = Arc::clone(&tz_verified);
         let uid_c = dash_uid.clone();
         let is_shared_src = shared_src_ids.contains(&p.id);
         let exec_mode = QueryExecMode::from_panel(&p.panel_type, is_shared_src);
@@ -3433,7 +3357,7 @@ pub async fn query_grafana_dashboard(
                     continue;
                 }
                 let raw_sql = optimize_panel_raw_sql(&uid_c, p.id, &t.ref_id, panel_span_ms, &t.raw_sql);
-                let compiled = compile_grafana_sql_with_texts(
+                let compiled = compile_grafana_sql_with_texts_and_tz(
                     &raw_sql,
                     panel_from_ms,
                     to_ms,
@@ -3441,6 +3365,7 @@ pub async fn query_grafana_dashboard(
                     &vars_c,
                     &texts_c,
                     &trusted_c,
+                    Some(&tz_c),
                 );
                 if let Some(ref mut tx) = tx_opt {
                     match execute_on_conn(tx, &t.ref_id, &compiled, exec_mode).await {
@@ -3544,7 +3469,7 @@ pub async fn query_grafana_dashboard(
                         }
                     }
                 } else if !t.raw_sql.trim().is_empty() {
-                    let compiled = compile_grafana_sql_with_texts(
+                    let compiled = compile_grafana_sql_with_texts_and_tz(
                         &t.raw_sql,
                         panel_from_ms,
                         to_ms,
@@ -3552,6 +3477,7 @@ pub async fn query_grafana_dashboard(
                         &vars_arc,
                         &texts_arc,
                         &trusted_arc,
+                        Some(&tz_verified),
                     );
                     match execute_readonly_query_mode(pool, &t.ref_id, &compiled, exec_mode).await {
                         Ok(df) => frames.push(df),
@@ -3808,15 +3734,25 @@ mod tests {
         assert!(charge_lvl_p2a.contains("date_bin('1h', date, TIMESTAMP '1970-01-01 00:00:00')"));
         assert!(!charge_lvl_p2a.contains("timezone('UTC', date)"));
 
-        let charge_lvl_p2c = optimize_panel_raw_sql(
+        let charge_lvl_p2c_120d = optimize_panel_raw_sql(
+            "WopVO_mgz",
+            2,
+            "C",
+            120 * 86_400_000,
+            "SELECT concat($bucket_width, ' seconds')::INTERVAL, 86400 / $bucket_width FROM charges",
+        );
+        assert!(charge_lvl_p2c_120d.contains("make_interval(secs => GREATEST($bucket_width::int, 14400))"));
+        assert!(charge_lvl_p2c_120d.contains("86400 / GREATEST($bucket_width::int, 14400)"));
+
+        let charge_lvl_p2c_1y = optimize_panel_raw_sql(
             "WopVO_mgz",
             2,
             "C",
             365 * 86_400_000,
             "SELECT concat($bucket_width, ' seconds')::INTERVAL, 86400 / $bucket_width FROM charges",
         );
-        assert!(charge_lvl_p2c.contains("make_interval(secs => GREATEST($bucket_width::int, 14400))"));
-        assert!(charge_lvl_p2c.contains("86400 / GREATEST($bucket_width::int, 14400)"));
+        assert!(charge_lvl_p2c_1y.contains("make_interval(secs => GREATEST($bucket_width::int, 21600))"));
+        assert!(charge_lvl_p2c_1y.contains("86400 / GREATEST($bucket_width::int, 21600)"));
 
         assert_eq!(parse_interval_secs("6h", 0, 365 * 86_400_000), 21600);
         assert_eq!(parse_interval_secs("auto", 0, 365 * 86_400_000), 43200);
@@ -3927,35 +3863,39 @@ mod tests {
     }
 
     #[test]
-    fn optimize_panel_raw_sql_uses_streaming_window_and_avoids_duplicate_predicates() {
-        let mut vars = HashMap::new();
-        vars.insert("car_id".to_owned(), "2".to_owned());
+    fn iana_timezone_override_sanitizes_and_falls_back_cleanly() {
+        assert_eq!(sanitize_iana_tz_syntax("America/Los_Angeles"), Some("America/Los_Angeles"));
+        assert_eq!(sanitize_iana_tz_syntax("Asia/Shanghai"), Some("Asia/Shanghai"));
+        assert_eq!(sanitize_iana_tz_syntax("UTC"), Some("UTC"));
+        assert_eq!(sanitize_iana_tz_syntax("America/Los_Angeles'; DROP TABLE cars;--"), None);
+        assert_eq!(sanitize_iana_tz_syntax("../../etc/localtime"), None);
+        assert_eq!(sanitize_iana_tz_syntax("FakeRegion/Zone"), None);
 
-        for (days, expected_bucket) in [(30_i64, "/ 30"), (365_i64, "/ 180")] {
-            let span_ms = days * 86_400_000;
-            let rewritten = optimize_panel_raw_sql("FkUpJpQZk", 6, "A", span_ms, "SELECT 1");
-            assert!(rewritten.contains("lag(drive_id) OVER (ORDER BY date ASC)"));
-            assert!(rewritten.contains(expected_bucket));
-            assert!(!rewritten.contains("DISTINCT ON"));
-            let compiled = compile_grafana_sql(
-                &rewritten,
-                1_700_000_000_000,
-                1_700_000_000_000 + span_ms,
-                0,
-                &vars,
-                &HashSet::new(),
-            );
-            validate_read_only_sql(&compiled)
-                .unwrap_or_else(|e| panic!("Trip P6 ({days}d) failed read-only check: {e}; sql={compiled}"));
-        }
+        let vars = HashMap::new();
+        let trusted = HashSet::new();
+        let sql = "SELECT date_trunc('day', bin, '$__timezone') FROM binned";
+        let compiled_iana = compile_grafana_sql_with_texts_and_tz(
+            sql,
+            1_700_000_000_000,
+            1_700_086_400_000,
+            480,
+            &vars,
+            &HashMap::new(),
+            &trusted,
+            Some("America/Los_Angeles"),
+        );
+        assert!(compiled_iana.contains("'America/Los_Angeles'"));
 
-        let temp_p5 = "SELECT outside_temp FROM positions WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL";
-        let rewritten_temp = optimize_panel_raw_sql("teslamate-temperatures", 5, "A", 86_400_000, temp_p5);
-        assert_eq!(rewritten_temp.matches("ideal_battery_range_km IS NOT NULL").count(), 1);
-
-        let trip_p42 = "SELECT $__timeGroup(date, '5s') AS time FROM positions WHERE $__timeFilter(date) AND car_id = $car_id AND ideal_battery_range_km IS NOT NULL\nGROUP BY 1";
-        let rewritten_p42 = optimize_panel_raw_sql("FkUpJpQZk", 42, "A", 30 * 86_400_000, trip_p42);
-        assert_eq!(rewritten_p42.matches("ideal_battery_range_km IS NOT NULL").count(), 1);
-        assert!(rewritten_p42.contains("$__timeGroup(date, $__interval)"));
+        let compiled_fallback = compile_grafana_sql_with_texts_and_tz(
+            sql,
+            1_700_000_000_000,
+            1_700_086_400_000,
+            480,
+            &vars,
+            &HashMap::new(),
+            &trusted,
+            Some("Invalid'; --"),
+        );
+        assert!(compiled_fallback.contains("'UTC-08:00'"));
     }
 }

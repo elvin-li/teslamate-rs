@@ -91,55 +91,92 @@ export function mergeRowTables(frames: ColumnarDataFrame[]): TableRowFrame {
   return { columns: cols, rows };
 }
 
+export function compareGrafanaCellValues(va: any, vb: any): number {
+  if (va == null && vb == null) return 0;
+  if (va == null) return 1;
+  if (vb == null) return -1;
+  if (typeof va === 'number' && typeof vb === 'number') {
+    if (Number.isNaN(va) && Number.isNaN(vb)) return 0;
+    if (Number.isNaN(va)) return 1;
+    if (Number.isNaN(vb)) return -1;
+    return va - vb;
+  }
+  const sa = typeof va === 'string' ? va.trim() : '';
+  const sb = typeof vb === 'string' ? vb.trim() : '';
+  const na = typeof va === 'number' ? va : sa !== '' ? Number(sa) : NaN;
+  const nb = typeof vb === 'number' ? vb : sb !== '' ? Number(sb) : NaN;
+  if (Number.isFinite(na) && Number.isFinite(nb)) {
+    return na - nb;
+  }
+  return String(va).localeCompare(String(vb), undefined, { numeric: true });
+}
+
 export function joinFramesByField(frames: ColumnarDataFrame[], byField?: string): TableRowFrame {
   if (frames.length <= 1) return mergeRowTables(frames);
   const keyName = byField || frames[0].columns[0]?.name || 'time';
-  const base = frameToRowTable(frames[0]);
-  const baseKeyIdx = base.columns.findIndex((c) => c.name === keyName);
+  const baseKeyIdx = frames[0].columns.findIndex((c) => c.name === keyName);
   if (baseKeyIdx < 0) return mergeRowTables(frames);
 
-  const byKey = new Map<string, any[]>();
-  for (const r of base.rows) {
-    byKey.set(String(r[baseKeyIdx]), [...r]);
-  }
-
-  const cols: TableColumn[] = [...base.columns];
+  // Pass 1: Pre-compute full union column schema across all participating frames
+  // so every joined row array is allocated once at exact final width.
+  const cols: TableColumn[] = frames[0].columns.map((c) => ({ ...c, refId: frames[0].ref_id }));
   const colIndexByName = new Map<string, number>();
   cols.forEach((c, idx) => colIndexByName.set(c.name, idx));
 
+  const framePlans: { f: ColumnarDataFrame; kIdx: number; dstIdxForCol: number[] }[] = [];
   for (let fi = 1; fi < frames.length; fi++) {
-    const cur = frameToRowTable(frames[fi]);
-    const kIdx = cur.columns.findIndex((c) => c.name === keyName);
+    const f = frames[fi];
+    const kIdx = f.columns.findIndex((c) => c.name === keyName);
     if (kIdx < 0) continue;
-
-    // Map each non-key column of `cur` either to an existing column of same name (coalesce)
-    // or append a new column slot (eliminates Statistics 4x duplicate 'display' column bug).
-    const dstIdxForCurCol: number[] = cur.columns.map((c, ci) => {
+    const dstIdxForCol = f.columns.map((c, ci) => {
       if (ci === kIdx) return baseKeyIdx;
       const existing = colIndexByName.get(c.name);
       if (existing != null) return existing;
       const nextIdx = cols.length;
-      cols.push(c);
+      cols.push({ ...c, refId: f.ref_id });
       colIndexByName.set(c.name, nextIdx);
       return nextIdx;
     });
+    framePlans.push({ f, kIdx, dstIdxForCol });
+  }
 
-    for (const rowArr of byKey.values()) {
-      while (rowArr.length < cols.length) rowArr.push(null);
+  let nullSeq = 0;
+  const makeJoinKey = (v: any): string => {
+    if (v === null || v === undefined) return `\u0000null_${nullSeq++}`;
+    if (typeof v === 'number') return `n:${v}`;
+    const s = String(v);
+    if (s !== '' && /^[-+]?\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      if (Number.isFinite(n)) return `n:${n}`;
     }
+    return `s:${s}`;
+  };
 
-    for (const r of cur.rows) {
-      const k = String(r[kIdx]);
+  const totalWidth = cols.length;
+  const byKey = new Map<string, any[]>();
+  const baseFrame = frames[0];
+  for (let r = 0; r < baseFrame.row_count; r++) {
+    const row = new Array(totalWidth).fill(null);
+    for (let c = 0; c < baseFrame.columns.length; c++) {
+      row[c] = baseFrame.cols[c]?.[r] ?? null;
+    }
+    byKey.set(makeJoinKey(row[baseKeyIdx]), row);
+  }
+
+  for (const { f, kIdx, dstIdxForCol } of framePlans) {
+    for (let r = 0; r < f.row_count; r++) {
+      const rawKey = f.cols[kIdx]?.[r] ?? null;
+      const k = makeJoinKey(rawKey);
       let target = byKey.get(k);
       if (!target) {
-        target = new Array(cols.length).fill(null);
-        target[baseKeyIdx] = r[kIdx];
+        target = new Array(totalWidth).fill(null);
+        target[baseKeyIdx] = rawKey;
         byKey.set(k, target);
       }
-      for (let i = 0; i < cur.columns.length; i++) {
+      for (let i = 0; i < f.columns.length; i++) {
         if (i === kIdx) continue;
-        const dst = dstIdxForCurCol[i];
-        const val = r[i];
+        const dst = dstIdxForCol[i];
+        const val = f.cols[i]?.[r] ?? null;
         if (target[dst] == null || target[dst] === '') {
           target[dst] = val;
         } else if (val != null && val !== '' && cols[dst]?.name !== 'display') {
@@ -157,7 +194,9 @@ function compileGrafanaPattern(pat?: string): RegExp | null {
   const slashMatch = /^\/(.*)\/([a-z]*)$/i.exec(trimmed);
   try {
     if (slashMatch) {
-      return new RegExp(slashMatch[1], slashMatch[2]);
+      // Strip stateful 'g' / 'y' flags so repeated `.test()` calls never alternate on `lastIndex`.
+      const safeFlags = slashMatch[2].replace(/[gy]/gi, '');
+      return new RegExp(slashMatch[1], safeFlags);
     }
     return new RegExp(trimmed);
   } catch {
@@ -544,23 +583,26 @@ export function applyGrafanaTransformations(
         table = { columns: outCols, rows: outRows };
       }
     } else if (id === 'sortBy' && Array.isArray(opt.sort) && opt.sort.length > 0) {
-      const s = opt.sort[0];
-      const idx = table.columns.findIndex((c) => c.name === s.field);
-      if (idx >= 0) {
-        const desc = !!s.desc;
+      const specs = opt.sort
+        .map((s: any) => ({
+          idx: table.columns.findIndex((c) => c.name === s?.field),
+          desc: Boolean(s?.desc),
+        }))
+        .filter((s: { idx: number; desc: boolean }) => s.idx >= 0);
+      if (specs.length > 0) {
         table = {
           ...table,
           rows: [...table.rows].sort((a, b) => {
-            const va = a[idx];
-            const vb = b[idx];
-            if (va == null && vb == null) return 0;
-            if (va == null) return 1;
-            if (vb == null) return -1;
-            const cmp =
-              typeof va === 'number' && typeof vb === 'number'
-                ? va - vb
-                : String(va).localeCompare(String(vb));
-            return desc ? -cmp : cmp;
+            for (const { idx, desc } of specs) {
+              const va = a[idx];
+              const vb = b[idx];
+              if (va == null && vb == null) continue;
+              if (va == null) return 1;
+              if (vb == null) return -1;
+              const cmp = compareGrafanaCellValues(va, vb);
+              if (cmp !== 0) return desc ? -cmp : cmp;
+            }
+            return 0;
           }),
         };
       }
@@ -593,7 +635,8 @@ export function resolveFieldConfig(
   col: TableColumn,
   vars: Record<string, string> = {},
   dynamicConfig?: DynamicPanelConfig,
-  varTexts: Record<string, string> = {}
+  varTexts: Record<string, string> = {},
+  isLight?: boolean
 ): ResolvedFieldConfig {
   const defs = panel.field_config?.defaults || {};
   const defDisplayName = defs.displayName ? interpolateVarString(defs.displayName, vars, varTexts) : undefined;
@@ -603,7 +646,7 @@ export function resolveFieldConfig(
       defDisplayName && !defDisplayName.includes('__cell_') ? defDisplayName : undefined,
     unit: defs.unit ? interpolateVarString(defs.unit, vars, varTexts) : undefined,
     decimals: defs.decimals != null ? Number(defs.decimals) : undefined,
-    color: defs.color?.fixedColor ? mapGrafanaColorName(defs.color.fixedColor) : undefined,
+    color: defs.color?.fixedColor ? mapGrafanaColorName(defs.color.fixedColor, isLight) : undefined,
     colorMode: defColorMode,
     thresholds: dynamicConfig?.thresholds || defs.thresholds,
     min: dynamicConfig?.min ?? (defs.min != null ? Number(defs.min) : undefined),
@@ -677,7 +720,7 @@ export function resolveFieldConfig(
           break;
         case 'color':
           if (val?.mode) out.colorMode = val.mode;
-          if (val?.fixedColor) out.color = mapGrafanaColorName(val.fixedColor);
+          if (val?.fixedColor) out.color = mapGrafanaColorName(val.fixedColor, isLight);
           break;
         case 'custom.hideFrom.viz':
         case 'custom.hidden':
@@ -763,14 +806,18 @@ function interpolateVarString(s: string, vars: Record<string, string>, varTexts?
     .replace(/\$([a-zA-Z0-9_]+)/g, (_, k) => vars[k] ?? `$${k}`);
 }
 
-export function applyValueMappings(val: any, mappings?: any[]): { text: string; color?: string } | null {
+export function applyValueMappings(
+  val: any,
+  mappings?: any[],
+  isLight?: boolean
+): { text: string; color?: string } | null {
   if (!mappings || !mappings.length) return null;
   const resolveResult = (res: any, fallbackText: string): { text: string; color?: string } => {
     const isTransparent = res?.color === 'transparent';
     const rawText = res?.text;
     return {
       text: isTransparent && rawText === '.' ? '' : (rawText ?? fallbackText),
-      color: isTransparent ? 'transparent' : (res?.color ? mapGrafanaColorName(res.color) : undefined),
+      color: isTransparent ? 'transparent' : (res?.color ? mapGrafanaColorName(res.color, isLight) : undefined),
     };
   };
   for (const m of mappings) {
@@ -921,13 +968,19 @@ export function formatGrafanaValue(
     case 'm': {
       // Grafana uses 'm' for minutes in stat panels & duration overrides, vs 'lengthm' for meters
       if (unit === 'lengthm') return `${fmtNum(num, decimals ?? 0)} m`;
-      const mins = Math.round(num);
-      if (lang === 'zh') {
-        if (mins >= 60) return `${Math.floor(mins / 60)}时 ${mins % 60}分`;
-        return `${mins} 分`;
+      const sign = num < 0 ? '-' : '';
+      const abs = Math.abs(num);
+      if (abs > 0 && abs < 1) {
+        const subSecs = Math.max(1, Math.round(abs * 60));
+        return lang === 'zh' ? `${sign}${subSecs} 秒` : `${sign}${subSecs} s`;
       }
-      if (mins >= 60) return `${Math.floor(mins / 60)}h ${mins % 60}m`;
-      return `${mins} min`;
+      const mins = Math.round(abs);
+      if (lang === 'zh') {
+        if (mins >= 60) return `${sign}${Math.floor(mins / 60)}时 ${mins % 60}分`;
+        return `${sign}${mins} 分`;
+      }
+      if (mins >= 60) return `${sign}${Math.floor(mins / 60)}h ${mins % 60}m`;
+      return `${sign}${mins} min`;
     }
     case 'lengthft':
     case 'feet':
@@ -947,28 +1000,34 @@ export function formatGrafanaValue(
     case 'pressurepsi':
       return `${num.toFixed(decimals ?? 1)} psi`;
     case 'ms':
-      return num >= 1000 ? `${(num / 1000).toFixed(1)} s` : `${num.toFixed(0)} ms`;
+      return Math.abs(num) >= 1000 ? `${(num / 1000).toFixed(1)} s` : `${num.toFixed(0)} ms`;
     case 's':
     case 'dtdurations': {
-      const secs = Math.max(0, Math.round(num));
+      const rounded = Math.round(num);
+      const sign = rounded < 0 ? '-' : '';
+      const secs = Math.abs(rounded);
       const d = Math.floor(secs / 86400);
       const h = Math.floor((secs % 86400) / 3600);
       const m = Math.floor((secs % 3600) / 60);
       if (lang === 'zh') {
-        if (d > 0) return `${d}天 ${h}时`;
-        if (h > 0) return `${h}时 ${m}分`;
-        return `${m}分`;
+        if (d > 0) return `${sign}${d}天 ${h}时`;
+        if (h > 0) return `${sign}${h}时 ${m}分`;
+        if (secs < 60) return `${sign}${secs}秒`;
+        return `${sign}${m}分`;
       }
-      if (d > 0) return `${d}d ${h}h`;
-      if (h > 0) return `${h}h ${m}m`;
-      return `${m}m`;
+      if (d > 0) return `${sign}${d}d ${h}h`;
+      if (h > 0) return `${sign}${h}h ${m}m`;
+      if (secs < 60) return `${sign}${secs}s`;
+      return `${sign}${m}m`;
     }
     case 'clocks': {
-      const totalSec = Math.max(0, Math.round(num));
+      const rounded = Math.round(num);
+      const sign = rounded < 0 ? '-' : '';
+      const totalSec = Math.abs(rounded);
       const h = Math.floor(totalSec / 3600);
       const m = Math.floor((totalSec % 3600) / 60);
       const s = totalSec % 60;
-      return `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+      return `${sign}${pad2(h)}:${pad2(m)}:${pad2(s)}`;
     }
     case 'bytes': {
       if (num >= 1024 * 1024 * 1024) return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
@@ -988,42 +1047,73 @@ export function formatGrafanaValue(
   }
 }
 
-export function resolveSemanticThresholdColor(val: any, fieldConfigOrObj: any): string | undefined {
+function normalizeThresholdSteps(steps: any[]): any[] {
+  let ordered = true;
+  let prev = -Infinity;
+  for (let i = 0; i < steps.length; i++) {
+    const rawV = steps[i]?.value;
+    const cur = rawV == null ? -Infinity : Number(rawV);
+    if (cur < prev) {
+      ordered = false;
+      break;
+    }
+    prev = cur;
+  }
+  if (ordered) return steps;
+  return [...steps].sort((a, b) => {
+    const av = a?.value == null ? -Infinity : Number(a.value);
+    const bv = b?.value == null ? -Infinity : Number(b.value);
+    return av - bv;
+  });
+}
+
+export function resolveSemanticThresholdColor(
+  val: any,
+  fieldConfigOrObj: any,
+  isLight?: boolean
+): string | undefined {
   const num = Number(val);
   if (val == null || Number.isNaN(num)) return undefined;
-  const steps = fieldConfigOrObj?.steps || fieldConfigOrObj?.defaults?.thresholds?.steps;
-  if (!Array.isArray(steps) || steps.length <= 1) return undefined;
+  const rawSteps = fieldConfigOrObj?.steps || fieldConfigOrObj?.defaults?.thresholds?.steps;
+  if (!Array.isArray(rawSteps) || rawSteps.length <= 1) return undefined;
+  const steps = normalizeThresholdSteps(rawSteps);
   let matchedRawColor: string | undefined;
   for (const st of steps) {
-    if (st.value == null || num >= Number(st.value)) {
-      matchedRawColor = st.color;
+    if (st?.value == null || num >= Number(st.value)) {
+      matchedRawColor = st?.color;
     }
   }
   if (!matchedRawColor || /^(text|white|(?:(?:super|semi|dark|light)-)*blue)$/i.test(String(matchedRawColor))) {
     return undefined;
   }
-  return mapGrafanaColorName(matchedRawColor);
+  return mapGrafanaColorName(matchedRawColor, isLight);
 }
 
-export function resolveGrafanaThresholdColor(val: any, fieldConfigOrObj: any): string | undefined {
+export function resolveGrafanaThresholdColor(
+  val: any,
+  fieldConfigOrObj: any,
+  isLight?: boolean
+): string | undefined {
   const num = Number(val);
   if (val == null || Number.isNaN(num)) return undefined;
-  const steps = fieldConfigOrObj?.steps || fieldConfigOrObj?.defaults?.thresholds?.steps;
-  if (!Array.isArray(steps) || steps.length === 0) return undefined;
+  const rawSteps = fieldConfigOrObj?.steps || fieldConfigOrObj?.defaults?.thresholds?.steps;
+  if (!Array.isArray(rawSteps) || rawSteps.length === 0) return undefined;
+  const steps = normalizeThresholdSteps(rawSteps);
   let picked: string | undefined;
   for (const st of steps) {
-    if (st.value == null || num >= Number(st.value)) {
-      picked = mapGrafanaColorName(st.color);
+    if (st?.value == null || num >= Number(st.value)) {
+      picked = mapGrafanaColorName(st?.color, isLight);
     }
   }
   return picked;
 }
 
-export function mapGrafanaColorName(name?: string): string | undefined {
+export function mapGrafanaColorName(name?: string, explicitIsLight?: boolean): string | undefined {
   if (!name || name === 'transparent') return undefined;
   const isLight =
-    typeof document !== 'undefined' &&
-    document.documentElement.getAttribute('data-theme') === 'light';
+    explicitIsLight ??
+    (typeof document !== 'undefined' &&
+      document.documentElement.getAttribute('data-theme') === 'light');
 
   switch (name) {
     case 'text':

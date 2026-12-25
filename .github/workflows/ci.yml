@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "0 3 * * 1"
 
 permissions:
   contents: read
@@ -20,11 +22,12 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Build frontend
-        run: cd web && npm ci && npm run build
+      - name: Test and build frontend
+        run: cd web && npm ci && npm test && npm run build
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.101.0"
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -64,7 +67,9 @@ jobs:
       - name: Build frontend
         run: cd web && npm ci && npm run build
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
 
       - uses: Swatinem/rust-cache@v2
 
@@ -87,7 +92,9 @@ jobs:
       - name: Verify CycloneDX 1.5 SBOM generation
         run: python3 scripts/generate-sbom.py --version dev --output /tmp/sbom.cdx.json && ls -lh /tmp/sbom.cdx.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
 
       - name: Verify active dependency graph invariants
         run: |
@@ -123,3 +130,30 @@ jobs:
             --ignore RUSTSEC-2026-0099 \
             --ignore RUSTSEC-2026-0104 \
             --ignore RUSTSEC-2026-0382
+
+  clippy-latest-stable:
+    name: Clippy Advisory (Latest Stable)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build frontend
+        run: cd web && npm ci && npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: latest-stable-advisory
+
+      - name: Run Clippy on rolling stable
+        run: cargo clippy --workspace --all-targets -- -D warnings

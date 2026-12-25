@@ -735,4 +735,93 @@ mod tests {
         assert!(validate_read_only_sql("SHOW server_version").is_ok());
         assert!(validate_read_only_sql("SELECT éE'\\'; DROP TABLE cars; --'").is_err());
     }
+
+    #[test]
+    fn fuzz_5000_adversarial_sql_and_variable_smuggling_cases() {
+        let mut seed: u64 = 0xDEAD_BEEF_2026_0905;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let smuggling_prefixes = [
+            "SELECT 1 ",
+            "SELECT /* nested /* comment */ */ 1 ",
+            "WITH cte AS (SELECT 1) SELECT * FROM cte ",
+            "SELECT 'ok' ",
+            "SELECT E'escaped \\' quote' ",
+        ];
+        let attacks = [
+            "; DROP TABLE cars",
+            "-- comment\rDELETE FROM drives",
+            "-- comment\nINSERT INTO settings VALUES (1)",
+            "FROM private.tokens",
+            "FROM tm_accounts",
+            "FROM tm_device_tokens",
+            ", pg_read_file('/etc/passwd')",
+            ", pg_sleep(10)",
+            ", dblink('host=attacker')",
+            ", lo_import('/etc/hosts')",
+            ", current_setting('hba_file')",
+            "WHERE U&'\\0074\\006f\\006b\\0065\\006e\\0073' IS NOT NULL",
+            "WHERE $tag$secret$tag$ IS NOT NULL; TRUNCATE cars",
+            "WHERE $é$smuggle$é$ IS NOT NULL",
+            "; COPY cars TO PROGRAM 'id'",
+            "; DO $$ BEGIN PERFORM 1; END $$",
+        ];
+
+        for i in 0..5_000 {
+            let p = smuggling_prefixes[(next_u64() as usize) % smuggling_prefixes.len()];
+            let a = attacks[(next_u64() as usize) % attacks.len()];
+            let mutated_case = if i % 3 == 0 {
+                a.to_ascii_uppercase()
+            } else if i % 3 == 1 {
+                a.to_ascii_lowercase()
+            } else {
+                a.to_owned()
+            };
+            let candidate = format!("{p}{mutated_case}");
+            assert!(
+                validate_read_only_sql(&candidate).is_err(),
+                "adversarial SQL case #{i} unexpectedly passed: {candidate}"
+            );
+
+            // Single-pass variable substitution fuzz: injected `$other` tokens inside untrusted values
+            // must never recursively expand to `other`'s secret/numeric value.
+            let mut vars = HashMap::new();
+            let injected_token = if i % 2 == 0 { "$secret_var" } else { "${secret_var:raw}" };
+            vars.insert(
+                "user_filter".to_owned(),
+                PreparedVarValues {
+                    raw_val: injected_token.to_owned(),
+                    safe_val: injected_token.to_owned(),
+                    bare_val: injected_token.to_owned(),
+                    text_val: injected_token.to_owned(),
+                    sqlstring_val: format!("'{injected_token}'"),
+                    is_trusted_raw: false,
+                    is_strict_numeric: false,
+                },
+            );
+            vars.insert(
+                "secret_var".to_owned(),
+                PreparedVarValues {
+                    raw_val: "EXPANDED_SENTINEL_777".to_owned(),
+                    safe_val: "EXPANDED_SENTINEL_777".to_owned(),
+                    bare_val: "EXPANDED_SENTINEL_777".to_owned(),
+                    text_val: "EXPANDED_SENTINEL_777".to_owned(),
+                    sqlstring_val: "'EXPANDED_SENTINEL_777'".to_owned(),
+                    is_trusted_raw: false,
+                    is_strict_numeric: false,
+                },
+            );
+            let tpl = "SELECT * FROM drives WHERE name ILIKE '%$user_filter%' AND tag = ${user_filter:sqlstring}";
+            let out = substitute_vars_single_pass(tpl, &vars);
+            assert!(
+                !out.contains("EXPANDED_SENTINEL_777"),
+                "recursive expansion occurred on fuzz iteration #{i}: {out}"
+            );
+        }
+    }
 }

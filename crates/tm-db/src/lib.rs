@@ -5,6 +5,7 @@ pub mod close_drive;
 pub mod error;
 pub mod extensions;
 pub mod grafana_engine;
+pub mod grafana_rewrites;
 pub mod grafana_security;
 pub mod maintenance;
 pub mod migrate;

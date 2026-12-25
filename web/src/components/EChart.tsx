@@ -45,6 +45,7 @@ interface Props {
   option: EChartsCoreOption;
   height?: number;
   onHoverTimeMs?: (tsMs: number | null) => void;
+  onResizeWidth?: (widthPx: number) => void;
 }
 
 function withThemeTooltip(
@@ -87,13 +88,15 @@ function withThemeTooltip(
   return { ...(option as any), animation: false, tooltip: mergedTip };
 }
 
-export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
+export function EChart({ option, height = 240, onHoverTimeMs, onResizeWidth }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
   const lastSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const resizeRafRef = useRef<number | null>(null);
   const hoverRef = useRef(onHoverTimeMs);
   hoverRef.current = onHoverTimeMs;
+  const resizeWidthCbRef = useRef(onResizeWidth);
+  resizeWidthCbRef.current = onResizeWidth;
   const { isDark, surface, border, text } = useThemeColors();
 
   const scheduleResize = () => {
@@ -110,8 +113,10 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
         return;
       }
       if (w !== lastSizeRef.current.w || h !== lastSizeRef.current.h) {
+        const widthChanged = w !== lastSizeRef.current.w;
         lastSizeRef.current = { w, h };
         ch.resize({ width: w, height: h });
+        if (widthChanged) resizeWidthCbRef.current?.(w);
       }
     });
   };
@@ -121,10 +126,10 @@ export function EChart({ option, height = 240, onHoverTimeMs }: Props) {
     if (!el) return;
     const chart = echarts.init(el, undefined, { renderer: 'canvas' });
     chartRef.current = chart;
-    lastSizeRef.current = {
-      w: Math.round(el.clientWidth),
-      h: Math.round(el.clientHeight),
-    };
+    const initW = Math.round(el.clientWidth);
+    const initH = Math.round(el.clientHeight);
+    lastSizeRef.current = { w: initW, h: initH };
+    if (initW > 0) resizeWidthCbRef.current?.(initW);
 
     chart.on('updateAxisPointer', (ev: any) => {
       if (!hoverRef.current) return;

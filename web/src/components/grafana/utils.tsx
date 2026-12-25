@@ -38,10 +38,17 @@ export const NUMERIC_STATE_FALLBACK: Record<string, string> = {
 
 export type MobileSpan = 'full' | 'half' | 'third';
 
+export interface PrecomputedPanelTransform {
+  table: TableRowFrame;
+  dynamicConfig: DynamicPanelConfig;
+  dataFrames: ColumnarDataFrame[];
+}
+
 export interface GrafanaPanelProps {
   panel: NormalizedPanel;
   result?: PanelQueryResult;
   allPanelResults?: Record<string, PanelQueryResult>;
+  precomputed?: PrecomputedPanelTransform;
   settings: GlobalSettings;
   vars: Record<string, string>;
   varTexts?: Record<string, string>;

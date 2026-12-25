@@ -98,7 +98,8 @@ pub struct AppState {
     pub feature_prefs: Arc<RwLock<tm_db::extensions::FeaturePrefs>>,
     pub pair_limiter: Arc<tokio::sync::Mutex<crate::device_auth::PairingRateLimiter>>,
     pub verified_tokens: crate::device_auth::VerifiedTokenCache,
-    pub weather_inflight: std::sync::Mutex<HashSet<(i32, i32, NaiveDateTime)>>,
+    pub weather_inflight:
+        std::sync::Mutex<HashMap<(i32, i32, NaiveDateTime), Arc<tokio::sync::Notify>>>,
     pub reconcile_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -579,6 +580,37 @@ fn stop_stream_handle(handle: Option<(watch::Sender<bool>, JoinHandle<()>)>) {
     }
 }
 
+async fn flush_batcher_with_retry(batcher: &mut PositionBatcher, car_id: i16, stage: &str) {
+    if batcher.pending_len() == 0 {
+        return;
+    }
+    for (attempt, backoff_ms) in [(1u8, 200u64), (2, 500), (3, 1000), (4, 0)] {
+        match batcher.flush().await {
+            Ok(_) => return,
+            Err(e) if backoff_ms > 0 => {
+                warn!(
+                    car_id,
+                    stage,
+                    attempt,
+                    pending = batcher.pending_len(),
+                    error = %e,
+                    "position flush failed during teardown; retrying"
+                );
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+            Err(e) => {
+                error!(
+                    car_id,
+                    stage,
+                    unflushed = batcher.pending_len(),
+                    error = %e,
+                    "position flush failed after retries"
+                );
+            }
+        }
+    }
+}
+
 async fn run_vehicle_actor(
     app: Arc<AppState>,
     cws: CarWithSettings,
@@ -807,9 +839,7 @@ async fn run_vehicle_actor(
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     info!(car_id = car.id, pending = batcher.pending_len(), "flushing buffered positions before shutdown");
-                    if let Err(e) = batcher.flush().await {
-                        error!(car_id = car.id, error = %e, "shutdown position flush error");
-                    }
+                    flush_batcher_with_retry(&mut batcher, car.id, "shutdown").await;
                     app.set_active_drive(car.id, None).await;
                     app.set_active_charge(car.id, None).await;
                     stop_stream_handle(stream_task.take());
@@ -890,7 +920,9 @@ async fn run_vehicle_actor(
                         }
                     }
                 }
-                while let Some(&cid) = pending_complete_charges.front() {
+                while !flush_failed_this_tick
+                    && let Some(&cid) = pending_complete_charges.front()
+                {
                     match complete_charging_process(&app.pool, cid).await {
                         Ok(_) => {
                             pending_complete_charges.pop_front();
@@ -1059,9 +1091,7 @@ async fn run_vehicle_actor(
                         next_fetch_at = tokio::time::Instant::now();
                     }
                     CarActorCmd::Stop => {
-                        if let Err(e) = batcher.flush().await {
-                            warn!(car_id = car.id, error = %e, "flush before actor stop failed");
-                        }
+                        flush_batcher_with_retry(&mut batcher, car.id, "actor_stop").await;
                         app.set_active_drive(car.id, None).await;
                         app.set_active_charge(car.id, None).await;
                         stop_stream_handle(stream_task.take());
@@ -1521,7 +1551,9 @@ async fn run_vehicle_actor(
                     Effect::StartCharging { ts_ms } => {
                         parked_baseline_soc = None;
                         last_charge_ts_ms = None;
-                        let _ = batcher.flush().await;
+                        if let Err(e) = batcher.flush().await {
+                            warn!(car_id = car.id, error = %e, "pre-charge position batch flush failed");
+                        }
                         let use_srtm = should_use_srtm(settings.use_streaming_api, &machine_state);
                         if let Some(pos) =
                             build_position(car.id, None, &last_data, &app.srtm, use_srtm)
@@ -1704,10 +1736,14 @@ async fn run_vehicle_actor(
                         ts_ms,
                     } => {
                         let ver = version.unwrap_or_default();
-                        let _ = finish_update(&app.pool, update_id, &ver, ts_ms_to_naive(ts_ms)).await;
+                        if let Err(e) = finish_update(&app.pool, update_id, &ver, ts_ms_to_naive(ts_ms)).await {
+                            warn!(car_id = car.id, update_id, error = %e, "finish_update failed");
+                        }
                     }
                     Effect::CancelUpdate { update_id } => {
-                        let _ = cancel_update(&app.pool, update_id).await;
+                        if let Err(e) = cancel_update(&app.pool, update_id).await {
+                            warn!(car_id = car.id, update_id, error = %e, "cancel_update failed");
+                        }
                     }
                     Effect::BroadcastSummary => {
                         if last_broadcast_summary.as_ref() != Some(&summary) {
@@ -1955,19 +1991,24 @@ async fn run_stream_supervisor(
                     break;
                 }
             }
-            Ok(StreamSessionEnd::Timeout { had_data }) => {
+            Ok(StreamSessionEnd::Timeout {
+                had_data,
+                active_motion,
+            }) => {
                 consecutive_failures = 0;
                 if had_data {
                     had_any_data = true;
-                    consecutive_timeouts = 0;
                     consecutive_token_expiries = 0;
+                }
+                if had_data && !active_motion {
+                    consecutive_timeouts = 0;
                 } else {
                     consecutive_timeouts = consecutive_timeouts.saturating_add(1);
-                    if had_any_data && consecutive_timeouts % 10 == 5 {
+                    if !active_motion && had_any_data && consecutive_timeouts % 10 == 5 {
                         let _ = inner_tx.send(StreamEvent::Inactive).await;
                     }
                 }
-                let wait = if !had_data && consecutive_timeouts >= 4 {
+                let wait = if !active_motion && !had_data && consecutive_timeouts >= 4 {
                     15
                 } else {
                     1
@@ -2546,7 +2587,7 @@ mod tests {
                 crate::device_auth::PairingRateLimiter::default(),
             )),
             verified_tokens: crate::device_auth::VerifiedTokenCache::default(),
-            weather_inflight: std::sync::Mutex::new(HashSet::new()),
+            weather_inflight: std::sync::Mutex::new(HashMap::new()),
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
 

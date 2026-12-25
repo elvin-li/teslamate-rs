@@ -89,14 +89,18 @@ pub fn gunzip_bytes(gz: &[u8]) -> std::io::Result<Bytes> {
     Ok(Bytes::from(raw))
 }
 
-fn mark_cached_true_and_gzip(raw: &[u8]) -> Option<Bytes> {
-    // GrafanaQueryResponse places `cached: false` as the trailing field; patch in place without cloning the response AST.
+fn mark_cached_true_and_gzip_inplace(raw: &mut Vec<u8>) -> Option<Bytes> {
+    // GrafanaQueryResponse places `cached: false` as the trailing field; patch the last 6 bytes
+    // in place without allocating a second multi-hundred-KB buffer.
     const NEEDLE: &[u8] = b"\"cached\":false}";
     if raw.ends_with(NEEDLE) {
-        let mut patched = Vec::with_capacity(raw.len());
-        patched.extend_from_slice(&raw[..raw.len() - NEEDLE.len()]);
-        patched.extend_from_slice(b"\"cached\":true}");
-        return gzip_bytes_fast(&patched).ok();
+        let keep = raw.len() - 6;
+        raw.truncate(keep);
+        raw.extend_from_slice(b"true}");
+        let res = gzip_bytes_fast(raw).ok();
+        raw.truncate(keep);
+        raw.extend_from_slice(b"false}");
+        return res;
     }
     let mut v: Value = serde_json::from_slice(raw).ok()?;
     if let Some(obj) = v.as_object_mut() {
@@ -106,21 +110,30 @@ fn mark_cached_true_and_gzip(raw: &[u8]) -> Option<Bytes> {
     gzip_bytes_fast(&serialized).ok()
 }
 
-#[derive(Clone, Debug)]
+#[cfg(test)]
+fn mark_cached_true_and_gzip(raw: &[u8]) -> Option<Bytes> {
+    let mut buf = raw.to_vec();
+    mark_cached_true_and_gzip_inplace(&mut buf)
+}
+
+#[derive(Debug)]
 struct CachedEntry {
     inserted_at: Instant,
     ttl: Duration,
+    last_access_seq: AtomicU64,
     gzip_bytes: Bytes,
 }
 
 pub struct DashCache {
     entries: RwLock<HashMap<String, CachedEntry>>,
+    access_clock: AtomicU64,
 }
 
 impl DashCache {
     pub fn new() -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
+            access_clock: AtomicU64::new(1),
         }
     }
 
@@ -138,14 +151,13 @@ impl DashCache {
     }
 
     async fn get(&self, key: &str) -> Option<Bytes> {
-        let entry = {
-            let map = self.entries.read().await;
-            map.get(key).cloned()
-        };
-        if let Some(entry) = entry
+        let map = self.entries.read().await;
+        if let Some(entry) = map.get(key)
             && entry.inserted_at.elapsed() < entry.ttl
         {
-            return Some(entry.gzip_bytes);
+            let seq = self.access_clock.fetch_add(1, Ordering::Relaxed);
+            entry.last_access_seq.store(seq, Ordering::Relaxed);
+            return Some(entry.gzip_bytes.clone());
         }
         None
     }
@@ -165,14 +177,17 @@ impl DashCache {
                 evicted_any = true;
             }
             let mut total_bytes: usize = map.values().map(|e| e.gzip_bytes.len()).sum();
+            if let Some(existing) = map.remove(&key) {
+                total_bytes = total_bytes.saturating_sub(existing.gzip_bytes.len());
+            }
             while (map.len() >= MAX_CACHE_ENTRIES || total_bytes + gz_len > MAX_CACHE_TOTAL_BYTES)
                 && !map.is_empty()
             {
-                if let Some(oldest_k) = map
+                if let Some(lru_k) = map
                     .iter()
-                    .min_by_key(|(_, v)| v.inserted_at)
+                    .min_by_key(|(_, v)| v.last_access_seq.load(Ordering::Relaxed))
                     .map(|(k, _)| k.clone())
-                    && let Some(removed) = map.remove(&oldest_k)
+                    && let Some(removed) = map.remove(&lru_k)
                 {
                     total_bytes = total_bytes.saturating_sub(removed.gzip_bytes.len());
                     evicted_any = true;
@@ -180,6 +195,7 @@ impl DashCache {
                     break;
                 }
             }
+            let seq = self.access_clock.fetch_add(1, Ordering::Relaxed);
             map.insert(
                 key,
                 CachedEntry {
@@ -189,6 +205,7 @@ impl DashCache {
                     } else {
                         Duration::from_secs(45)
                     },
+                    last_access_seq: AtomicU64::new(seq),
                     gzip_bytes,
                 },
             );
@@ -268,8 +285,28 @@ pub struct GrafanaStore {
     override_dir: Option<PathBuf>,
     catalog: RwLock<HashMap<String, CatalogEntry>>,
     norm_cache: RwLock<HashMap<String, CachedNorm>>,
+    inflight_norms: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    inflight_queries: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     version: AtomicU64,
     pub cache: DashCache,
+}
+
+struct SingleflightGuard<'a> {
+    map: &'a std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    key: String,
+}
+
+impl Drop for SingleflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(notify) = self
+            .map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key)
+        {
+            notify.notify_waiters();
+        }
+    }
 }
 
 impl GrafanaStore {
@@ -283,6 +320,8 @@ impl GrafanaStore {
             override_dir,
             catalog: RwLock::new(catalog),
             norm_cache: RwLock::new(HashMap::new()),
+            inflight_norms: std::sync::Mutex::new(HashMap::new()),
+            inflight_queries: std::sync::Mutex::new(HashMap::new()),
             version: AtomicU64::new(1),
             cache: DashCache::new(),
         }
@@ -293,11 +332,21 @@ impl GrafanaStore {
     }
 
     pub async fn reload_overrides(&self) {
-        let mut fresh = HashMap::new();
-        register_builtin_catalog(&mut fresh);
-        if let Some(dir) = &self.override_dir {
-            load_dir_overrides(dir, dir, &mut fresh);
-        }
+        let dir_opt = self.override_dir.clone();
+        let fresh = tokio::task::spawn_blocking(move || {
+            let mut m = HashMap::new();
+            register_builtin_catalog(&mut m);
+            if let Some(dir) = &dir_opt {
+                load_dir_overrides(dir, dir, &mut m);
+            }
+            m
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let mut m = HashMap::new();
+            register_builtin_catalog(&mut m);
+            m
+        });
         *self.catalog.write().await = fresh;
         self.norm_cache.write().await.clear();
         self.cache.clear().await;
@@ -335,6 +384,31 @@ impl GrafanaStore {
                 return Ok(Arc::clone(&hit.norm));
             }
         }
+
+        let waiter = {
+            let mut inflight = self
+                .inflight_norms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = inflight.get(uid) {
+                Some(Arc::clone(n))
+            } else {
+                inflight.insert(uid.to_owned(), Arc::new(tokio::sync::Notify::new()));
+                None
+            }
+        };
+        if let Some(notify) = waiter {
+            let _ = tokio::time::timeout(Duration::from_secs(10), notify.notified()).await;
+            let now2 = Instant::now();
+            if let Some(hit) = self.norm_cache.read().await.get(uid) {
+                hit.touch(now2);
+                return Ok(Arc::clone(&hit.norm));
+            }
+        }
+        let _sf_guard = SingleflightGuard {
+            map: &self.inflight_norms,
+            key: uid.to_owned(),
+        };
 
         let entry = {
             let map = self.catalog.read().await;
@@ -416,49 +490,67 @@ impl GrafanaStore {
         let norm = self.load_norm(uid).await?;
         let cache_key = build_cache_key(uid, req);
         if let Some(gz_bytes) = self.cache.get(&cache_key).await {
-            if accept_gzip {
-                return Ok((gz_bytes, true));
-            }
-            let raw = if gz_bytes.len() >= 16 * 1024 {
-                tokio::task::spawn_blocking(move || gunzip_bytes(&gz_bytes))
-                    .await
-                    .map_err(|e| format!("cache gunzip join error: {e}"))?
-                    .map_err(|e| format!("cache gunzip error: {e}"))?
-            } else {
-                gunzip_bytes(&gz_bytes).map_err(|e| format!("cache gunzip error: {e}"))?
-            };
-            return Ok((raw, false));
+            return Self::decode_cached_hit(gz_bytes, accept_gzip).await;
         }
+
+        let waiter = {
+            let mut inflight = self
+                .inflight_queries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = inflight.get(&cache_key) {
+                Some(Arc::clone(n))
+            } else {
+                inflight.insert(cache_key.clone(), Arc::new(tokio::sync::Notify::new()));
+                None
+            }
+        };
+        if let Some(notify) = waiter {
+            let _ = tokio::time::timeout(Duration::from_secs(30), notify.notified()).await;
+            if let Some(gz_bytes) = self.cache.get(&cache_key).await {
+                return Self::decode_cached_hit(gz_bytes, accept_gzip).await;
+            }
+        }
+        let _sf_guard = SingleflightGuard {
+            map: &self.inflight_queries,
+            key: cache_key.clone(),
+        };
 
         let resp = query_grafana_dashboard(pool, &norm, uid, req)
             .await
             .map_err(|e| e.to_string())?;
-        let raw_vec = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+        let mut raw_vec = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
         drop(resp);
 
         let raw_len = raw_vec.len();
         let (gz_cached, out) = if raw_len >= 16 * 1024 {
             tokio::task::spawn_blocking(move || -> Result<(Option<Bytes>, (Bytes, bool)), String> {
-                let gz_cached = mark_cached_true_and_gzip(&raw_vec);
-                let out = if accept_gzip && raw_len >= 1024 {
+                if accept_gzip && raw_len >= 1024 {
                     let gz = gzip_bytes_fast(&raw_vec).map_err(|e| e.to_string())?;
-                    (gz, true)
+                    let gz_cached = if gz.len() <= MAX_SINGLE_ENTRY_BYTES {
+                        mark_cached_true_and_gzip_inplace(&mut raw_vec)
+                    } else {
+                        None
+                    };
+                    Ok((gz_cached, (gz, true)))
                 } else {
-                    (Bytes::from(raw_vec), false)
-                };
-                Ok((gz_cached, out))
+                    let gz_cached = mark_cached_true_and_gzip_inplace(&mut raw_vec);
+                    Ok((gz_cached, (Bytes::from(raw_vec), false)))
+                }
             })
             .await
             .map_err(|e| format!("gzip task failed: {e}"))??
-        } else {
-            let gz_cached = mark_cached_true_and_gzip(&raw_vec);
-            let out = if accept_gzip && raw_len >= 1024 {
-                let gz = gzip_bytes_fast(&raw_vec).map_err(|e| e.to_string())?;
-                (gz, true)
+        } else if accept_gzip && raw_len >= 1024 {
+            let gz = gzip_bytes_fast(&raw_vec).map_err(|e| e.to_string())?;
+            let gz_cached = if gz.len() <= MAX_SINGLE_ENTRY_BYTES {
+                mark_cached_true_and_gzip_inplace(&mut raw_vec)
             } else {
-                (Bytes::from(raw_vec), false)
+                None
             };
-            (gz_cached, out)
+            (gz_cached, (gz, true))
+        } else {
+            let gz_cached = mark_cached_true_and_gzip_inplace(&mut raw_vec);
+            (gz_cached, (Bytes::from(raw_vec), false))
         };
 
         if let Some(gz_cached) = gz_cached {
@@ -471,6 +563,21 @@ impl GrafanaStore {
             trim_allocator_memory_async().await;
         }
         Ok(out)
+    }
+
+    async fn decode_cached_hit(gz_bytes: Bytes, accept_gzip: bool) -> Result<(Bytes, bool), String> {
+        if accept_gzip {
+            return Ok((gz_bytes, true));
+        }
+        let raw = if gz_bytes.len() >= 16 * 1024 {
+            tokio::task::spawn_blocking(move || gunzip_bytes(&gz_bytes))
+                .await
+                .map_err(|e| format!("cache gunzip join error: {e}"))?
+                .map_err(|e| format!("cache gunzip error: {e}"))?
+        } else {
+            gunzip_bytes(&gz_bytes).map_err(|e| format!("cache gunzip error: {e}"))?
+        };
+        Ok((raw, false))
     }
 
     pub async fn import_json(&self, raw: Value) -> Result<DashboardListItem, String> {
@@ -500,11 +607,16 @@ impl GrafanaStore {
             .as_ref()
             .ok_or_else(|| "GRAFANA_DASHBOARDS_DIR or BACKUP_DIR must be set for custom dashboards".to_owned())?;
         let custom_dir = dir.join("custom");
-        fs::create_dir_all(&custom_dir)
-            .map_err(|e| format!("failed to create custom dashboards dir: {e}"))?;
         let path = custom_dir.join(format!("{uid}.json"));
         let pretty = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
-        fs::write(&path, &pretty).map_err(|e| format!("failed to save dashboard: {e}"))?;
+        let path_write = path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            fs::create_dir_all(&custom_dir)
+                .map_err(|e| format!("failed to create custom dashboards dir: {e}"))?;
+            fs::write(&path_write, &pretty).map_err(|e| format!("failed to save dashboard: {e}"))
+        })
+        .await
+        .map_err(|e| format!("dashboard write join error: {e}"))??;
 
         let meta = DashboardListItem {
             uid: uid.clone(),
@@ -556,13 +668,17 @@ impl GrafanaStore {
             .ok_or_else(|| "GRAFANA_DASHBOARDS_DIR is not configured".to_owned())?;
         let candidate = dir.join("custom").join(format!("{uid}.json"));
         let synced = dir.join(format!("{uid}.json"));
-        if candidate.is_file() {
-            fs::remove_file(&candidate).map_err(|e| e.to_string())?;
-        } else if synced.is_file() {
-            fs::remove_file(&synced).map_err(|e| e.to_string())?;
-        } else {
-            return Err("cannot delete built-in dashboard (only synced/custom overrides)".to_owned());
-        }
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if candidate.is_file() {
+                fs::remove_file(&candidate).map_err(|e| e.to_string())
+            } else if synced.is_file() {
+                fs::remove_file(&synced).map_err(|e| e.to_string())
+            } else {
+                Err("cannot delete built-in dashboard (only synced/custom overrides)".to_owned())
+            }
+        })
+        .await
+        .map_err(|e| format!("dashboard delete join error: {e}"))??;
         self.reload_overrides().await;
         Ok(())
     }
@@ -776,7 +892,15 @@ fn build_cache_key(uid: &str, req: &GrafanaQueryRequest) -> String {
             s.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
         })
         .unwrap_or_default();
-    format!("{uid}|{bucket_from}|{bucket_to}|{}|{vars_str}|{pids}", req.tz_offset_mins.unwrap_or(0))
+    let tz_key = req
+        .tz_name
+        .as_deref()
+        .and_then(tm_db::grafana_engine::sanitize_iana_tz_syntax)
+        .unwrap_or("");
+    format!(
+        "{uid}|{bucket_from}|{bucket_to}|{}|{tz_key}|{vars_str}|{pids}",
+        req.tz_offset_mins.unwrap_or(0)
+    )
 }
 
 #[cfg(test)]

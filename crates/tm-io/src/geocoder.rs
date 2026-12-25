@@ -58,9 +58,12 @@ impl OsmGeocoder {
             return Some(cached.id);
         }
 
-        // Enforce >= 1.1s spacing per Nominatim usage policy
+        // Enforce >= 1.1s spacing per Nominatim usage policy & re-check DB cache under lock
         {
             let mut guard = self.last_request.lock().await;
+            if let Ok(Some(cached)) = find_address_near(pool, lat, lon, 35.0).await {
+                return Some(cached.id);
+            }
             if let Some(prev) = *guard {
                 let elapsed = prev.elapsed();
                 if elapsed < self.min_interval {

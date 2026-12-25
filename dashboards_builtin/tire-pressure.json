@@ -117,7 +117,7 @@
           "calcs": [
             "lastNotNull"
           ],
-          "fields": "",
+          "fields": "/^Front Left/",
           "values": false
         },
         "textMode": "value"
@@ -131,7 +131,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT convert_tire_pressure(tpms_pressure_fl, '$pressure_unit') AS \"Front Left [$pressure_unit]\"\nFROM positions\nWHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL AND tpms_pressure_fl IS NOT NULL\nORDER BY date DESC\nLIMIT 1",
+          "rawSql": "WITH recent AS (\n  SELECT tpms_pressure_fl, tpms_pressure_fr, tpms_pressure_rl, tpms_pressure_rr, date\n  FROM positions\n  WHERE car_id = $car_id\n    AND ideal_battery_range_km IS NOT NULL\n    AND (tpms_pressure_fl IS NOT NULL OR tpms_pressure_fr IS NOT NULL OR tpms_pressure_rl IS NOT NULL OR tpms_pressure_rr IS NOT NULL)\n  ORDER BY date DESC\n  LIMIT 16\n)\nSELECT\n  convert_tire_pressure((SELECT tpms_pressure_fl FROM recent WHERE tpms_pressure_fl IS NOT NULL ORDER BY date DESC LIMIT 1), '$pressure_unit') AS \"Front Left [$pressure_unit]\",\n  convert_tire_pressure((SELECT tpms_pressure_fr FROM recent WHERE tpms_pressure_fr IS NOT NULL ORDER BY date DESC LIMIT 1), '$pressure_unit') AS \"Front Right [$pressure_unit]\",\n  convert_tire_pressure((SELECT tpms_pressure_rl FROM recent WHERE tpms_pressure_rl IS NOT NULL ORDER BY date DESC LIMIT 1), '$pressure_unit') AS \"Rear Left [$pressure_unit]\",\n  convert_tire_pressure((SELECT tpms_pressure_rr FROM recent WHERE tpms_pressure_rr IS NOT NULL ORDER BY date DESC LIMIT 1), '$pressure_unit') AS \"Rear Right [$pressure_unit]\"\n",
           "refId": "A"
         }
       ],
@@ -140,8 +140,8 @@
     },
     {
       "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "TeslaMate"
+        "type": "datasource",
+        "uid": "-- Dashboard --"
       },
       "description": "Latest reading, regardless of the selected time range.",
       "fieldConfig": {
@@ -216,7 +216,7 @@
           "calcs": [
             "lastNotNull"
           ],
-          "fields": "",
+          "fields": "/^Front Right/",
           "values": false
         },
         "textMode": "value"
@@ -224,13 +224,10 @@
       "targets": [
         {
           "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "TeslaMate"
+            "type": "datasource",
+            "uid": "-- Dashboard --"
           },
-          "editorMode": "code",
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT convert_tire_pressure(tpms_pressure_fr, '$pressure_unit') AS \"Front Right [$pressure_unit]\"\nFROM positions\nWHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL AND tpms_pressure_fr IS NOT NULL\nORDER BY date DESC\nLIMIT 1",
+          "panelId": 1,
           "refId": "A"
         }
       ],
@@ -239,8 +236,8 @@
     },
     {
       "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "TeslaMate"
+        "type": "datasource",
+        "uid": "-- Dashboard --"
       },
       "description": "Latest reading, regardless of the selected time range.",
       "fieldConfig": {
@@ -315,7 +312,7 @@
           "calcs": [
             "lastNotNull"
           ],
-          "fields": "",
+          "fields": "/^Rear Left/",
           "values": false
         },
         "textMode": "value"
@@ -323,13 +320,10 @@
       "targets": [
         {
           "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "TeslaMate"
+            "type": "datasource",
+            "uid": "-- Dashboard --"
           },
-          "editorMode": "code",
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT convert_tire_pressure(tpms_pressure_rl, '$pressure_unit') AS \"Rear Left [$pressure_unit]\"\nFROM positions\nWHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL AND tpms_pressure_rl IS NOT NULL\nORDER BY date DESC\nLIMIT 1",
+          "panelId": 1,
           "refId": "A"
         }
       ],
@@ -338,8 +332,8 @@
     },
     {
       "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "TeslaMate"
+        "type": "datasource",
+        "uid": "-- Dashboard --"
       },
       "description": "Latest reading, regardless of the selected time range.",
       "fieldConfig": {
@@ -414,7 +408,7 @@
           "calcs": [
             "lastNotNull"
           ],
-          "fields": "",
+          "fields": "/^Rear Right/",
           "values": false
         },
         "textMode": "value"
@@ -422,13 +416,10 @@
       "targets": [
         {
           "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "TeslaMate"
+            "type": "datasource",
+            "uid": "-- Dashboard --"
           },
-          "editorMode": "code",
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT convert_tire_pressure(tpms_pressure_rr, '$pressure_unit') AS \"Rear Right [$pressure_unit]\"\nFROM positions\nWHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL AND tpms_pressure_rr IS NOT NULL\nORDER BY date DESC\nLIMIT 1",
+          "panelId": 1,
           "refId": "A"
         }
       ],
@@ -778,7 +769,7 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "WITH d AS (\n  SELECT id, start_date, start_date - lag(end_date) OVER (ORDER BY start_date) AS parked\n  FROM drives\n  WHERE car_id = $car_id\n), cold AS (\n  SELECT\n    d.start_date AS t,\n    avg(p.tpms_pressure_fl) AS fl,\n    avg(p.tpms_pressure_fr) AS fr,\n    avg(p.tpms_pressure_rl) AS rl,\n    avg(p.tpms_pressure_rr) AS rr,\n    avg(p.outside_temp) AS temp\n  FROM d\n  JOIN positions p ON p.drive_id = d.id\n    AND p.date BETWEEN d.start_date + interval '1 minute' AND d.start_date + interval '5 minutes'\n  WHERE d.parked > interval '3 hours'\n    AND p.car_id = $car_id\n    AND p.ideal_battery_range_km IS NOT NULL\n    AND p.tpms_pressure_fl IS NOT NULL\n    AND $__timeFilter(d.start_date)\n    AND $__timeFilter(p.date)\n  GROUP BY d.id, d.start_date\n)\nSELECT\n  $__timeGroupAlias(t, $__interval),\n  convert_tire_pressure(avg((fl + 1.01325) * 293.15 / NULLIF(temp + 273.15, 0) - 1.01325), '$pressure_unit') AS \"Front Left [$pressure_unit]\",\n  convert_tire_pressure(avg((fr + 1.01325) * 293.15 / NULLIF(temp + 273.15, 0) - 1.01325), '$pressure_unit') AS \"Front Right [$pressure_unit]\",\n  convert_tire_pressure(avg((rl + 1.01325) * 293.15 / NULLIF(temp + 273.15, 0) - 1.01325), '$pressure_unit') AS \"Rear Left [$pressure_unit]\",\n  convert_tire_pressure(avg((rr + 1.01325) * 293.15 / NULLIF(temp + 273.15, 0) - 1.01325), '$pressure_unit') AS \"Rear Right [$pressure_unit]\"\nFROM cold\nWHERE temp IS NOT NULL\nGROUP BY 1\nORDER BY 1",
+          "rawSql": "WITH d_scoped AS (\n  (SELECT id, start_date, end_date\n   FROM drives\n   WHERE car_id = $car_id AND start_date < $__timeFrom()::timestamp\n   ORDER BY start_date DESC LIMIT 1)\n  UNION ALL\n  (SELECT id, start_date, end_date\n   FROM drives\n   WHERE car_id = $car_id AND $__timeFilter(start_date))\n), d AS (\n  SELECT id, start_date, start_date - lag(end_date) OVER (ORDER BY start_date) AS parked\n  FROM d_scoped\n), cold AS (\n  SELECT\n    d.start_date AS t,\n    avg(p.tpms_pressure_fl) AS fl,\n    avg(p.tpms_pressure_fr) AS fr,\n    avg(p.tpms_pressure_rl) AS rl,\n    avg(p.tpms_pressure_rr) AS rr,\n    avg(p.outside_temp) AS temp\n  FROM d\n  JOIN positions p ON p.drive_id = d.id\n    AND p.date BETWEEN d.start_date + interval '1 minute' AND d.start_date + interval '5 minutes'\n  WHERE d.parked > interval '3 hours'\n    AND p.car_id = $car_id\n    AND p.ideal_battery_range_km IS NOT NULL\n    AND p.tpms_pressure_fl IS NOT NULL\n    AND $__timeFilter(d.start_date)\n    AND $__timeFilter(p.date)\n  GROUP BY d.id, d.start_date\n)\nSELECT\n  $__timeGroupAlias(t, $__interval),\n  convert_tire_pressure(avg((fl + 1.01325) * 293.15 / NULLIF(temp + 273.15, 0) - 1.01325), '$pressure_unit') AS \"Front Left [$pressure_unit]\",\n  convert_tire_pressure(avg((fr + 1.01325) * 293.15 / NULLIF(temp + 273.15, 0) - 1.01325), '$pressure_unit') AS \"Front Right [$pressure_unit]\",\n  convert_tire_pressure(avg((rl + 1.01325) * 293.15 / NULLIF(temp + 273.15, 0) - 1.01325), '$pressure_unit') AS \"Rear Left [$pressure_unit]\",\n  convert_tire_pressure(avg((rr + 1.01325) * 293.15 / NULLIF(temp + 273.15, 0) - 1.01325), '$pressure_unit') AS \"Rear Right [$pressure_unit]\"\nFROM cold\nWHERE temp IS NOT NULL\nGROUP BY 1\nORDER BY 1",
           "refId": "A"
         }
       ],

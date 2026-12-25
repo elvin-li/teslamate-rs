@@ -9,7 +9,9 @@ mod mcp;
 mod token_manager;
 mod weather;
 mod web;
+mod web_middleware;
 mod web_push;
+mod web_storage;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -208,7 +210,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
             device_auth::PairingRateLimiter::default(),
         )),
         verified_tokens: device_auth::VerifiedTokenCache::default(),
-        weather_inflight: std::sync::Mutex::new(HashSet::new()),
+        weather_inflight: std::sync::Mutex::new(HashMap::new()),
         reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
     });
 

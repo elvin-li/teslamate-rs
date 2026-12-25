@@ -102,12 +102,11 @@ function buildPointItem(
   xv: number,
   yv: number,
   metaRef: PointMetaRef,
-  ptColor?: string
+  cv?: number
 ) {
   return {
-    value: [xv, yv],
+    value: cv !== undefined ? [xv, yv, cv] : [xv, yv],
     metaRef,
-    ...(ptColor ? { itemStyle: { color: ptColor } } : {}),
   };
 }
 
@@ -143,6 +142,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
     let xAxisFc: ResolvedFieldConfig | undefined;
     let yAxisFc: ResolvedFieldConfig | undefined;
     const builtSeries: any[] = [];
+    const visualMaps: any[] = [];
 
     if (manualSeries && manualSeries.length > 0) {
       manualSeries.forEach((sOpt: any, si: number) => {
@@ -247,15 +247,31 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         }
 
         const isReverseRamp = yFc.colorMode === 'continuous-RdYlGr';
-        const dataItems = rawRows.map((row) => {
-          let ptColor: string | undefined;
-          if (!isLine && yFc.colorMode?.startsWith('continuous') && Number.isFinite(cMin) && cMax > cMin) {
-            const rawV = row.cv ?? row.yv;
-            const ratio = (rawV - cMin) / (cMax - cMin);
-            ptColor = interpolateRdYlGr(isReverseRamp ? ratio : 1 - ratio, theme.isDark);
-          }
-          return buildPointItem(row.xv, row.yv, row.metaRef, ptColor);
-        });
+        const useContinuousMap =
+          !isLine && Boolean(yFc.colorMode?.startsWith('continuous')) && Number.isFinite(cMin) && cMax > cMin;
+        const dataItems = rawRows.map((row) =>
+          buildPointItem(
+            row.xv,
+            row.yv,
+            row.metaRef,
+            useContinuousMap ? (row.cv ?? row.yv) : undefined
+          )
+        );
+
+        if (useContinuousMap) {
+          const ramp = [0, 0.25, 0.5, 0.75, 1].map((tVal) =>
+            interpolateRdYlGr(isReverseRamp ? tVal : 1 - tVal, theme.isDark)
+          );
+          visualMaps.push({
+            show: false,
+            type: 'continuous',
+            seriesIndex: builtSeries.length,
+            dimension: 2,
+            min: cMin,
+            max: cMax,
+            inRange: { color: ramp },
+          });
+        }
 
         const baseColor =
           yFc.color ||
@@ -282,8 +298,8 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           emphasis: isLine ? { scale: 1.5 } : { scale: 1.8 },
           lineStyle: isLine ? { width: yFc.lineWidth ?? 2, color: baseColor } : undefined,
           itemStyle: { color: baseColor, opacity: isLine ? 0.95 : 0.85 },
-          large: !isLine && !yFc.colorMode?.startsWith('continuous') && dataItems.length > 2000,
-          largeThreshold: 2000,
+          large: !isLine && dataItems.length > 1500,
+          largeThreshold: 1500,
           data: dataItems,
         });
       });
@@ -344,8 +360,8 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           emphasis: isLine ? { scale: 1.5 } : { scale: 1.8 },
           lineStyle: isLine ? { width: yc.fc.lineWidth ?? 2, color: c } : undefined,
           itemStyle: { color: c, opacity: isLine ? 0.95 : 0.85 },
-          large: !isLine && pts.length > 2000,
-          largeThreshold: 2000,
+          large: !isLine && pts.length > 1500,
+          largeThreshold: 1500,
           data: pts,
         });
       });
@@ -355,6 +371,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
     if (!hasData) return null;
 
     return {
+      ...(visualMaps.length > 0 ? { visualMap: visualMaps } : {}),
       tooltip: {
         trigger: 'item',
         confine: true,

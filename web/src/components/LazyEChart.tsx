@@ -6,6 +6,7 @@ export interface LazyEChartProps {
   option: EChartsCoreOption;
   height?: number;
   onHoverTimeMs?: (tsMs: number | null) => void;
+  onResizeWidth?: (widthPx: number) => void;
   eager?: boolean;
   lang?: Lang;
 }
@@ -37,6 +38,7 @@ export function LazyEChart({
   option,
   height = 240,
   onHoverTimeMs,
+  onResizeWidth,
   eager = false,
   lang = 'en',
 }: LazyEChartProps) {
@@ -121,5 +123,5 @@ export function LazyEChart({
       </div>
     );
   }
-  return <Comp option={option} height={height} onHoverTimeMs={onHoverTimeMs} />;
+  return <Comp option={option} height={height} onHoverTimeMs={onHoverTimeMs} onResizeWidth={onResizeWidth} />;
 }

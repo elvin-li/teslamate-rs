@@ -72,7 +72,7 @@ export default defineConfig(({ command }) => ({
   },
   build: {
     target: 'es2022',
-    cssCodeSplit: false,
+    cssCodeSplit: true,
     sourcemap: false,
     chunkSizeWarningLimit: 700,
     rollupOptions: {

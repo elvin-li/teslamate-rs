@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useMemo, useState } from 'preact/hooks';
 import {
   formatGrafanaValue,
   mapGrafanaColorName,
@@ -86,33 +86,17 @@ export function TimeSeriesPanel({
     onToggleInfo,
   } = ctx;
 
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const [containerW, setContainerW] = useState<number>(() =>
-    typeof window !== 'undefined' ? window.innerWidth : 1024
-  );
+  const [containerW, setContainerW] = useState<number>(() => {
+    const winW = typeof window !== 'undefined' ? window.innerWidth : 1024;
+    const approxW = winW <= 768 ? winW - 32 : Math.round((winW * Math.min(24, Math.max(1, panelW))) / 24);
+    return Math.max(240, Math.round(approxW / 32) * 32);
+  });
 
-  useEffect(() => {
-    const el = wrapRef.current;
-    if (!el) return;
-    let rafTimer: number | undefined;
-    const applyWidth = () => {
-      const rawW = Math.round(el.clientWidth);
-      if (rawW > 0) {
-        const quantized = Math.max(240, Math.round(rawW / 32) * 32);
-        setContainerW((prev) => (Math.abs(quantized - prev) >= 32 ? quantized : prev));
-      }
-    };
-    applyWidth();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
-      if (rafTimer != null) window.clearTimeout(rafTimer);
-      rafTimer = window.setTimeout(applyWidth, 120);
-    });
-    ro.observe(el);
-    return () => {
-      if (rafTimer != null) window.clearTimeout(rafTimer);
-      ro.disconnect();
-    };
+  const handleChartResizeWidth = useCallback((rawW: number) => {
+    if (rawW > 0) {
+      const quantized = Math.max(240, Math.round(rawW / 32) * 32);
+      setContainerW((prev) => (Math.abs(quantized - prev) >= 32 ? quantized : prev));
+    }
   }, []);
 
   const { option, hasTimeX, effectiveChartHeight } = useMemo(() => {
@@ -148,7 +132,7 @@ export function TimeSeriesPanel({
         .map((c, idx) => ({ ...c, idx, fc: colConfigs[idx] }))
         .filter((c) => c.idx !== catIdx && c.kind === 'number' && !c.fc.hidden);
       const sampledIndices =
-        isTimeX && table.rows.length > MAX_FRONTEND_SERIES_ROWS
+        isTimeX && table.rows.length > pixelCap
           ? selectSeriesIndices(
               table.rows.length,
               (ci, ri) => toFiniteOrNull(table.rows[ri][valCols[ci].idx]),
@@ -205,7 +189,7 @@ export function TimeSeriesPanel({
         if (visibleCols.length === 0) continue;
 
         const rowIndices =
-          isTimeX && f.row_count > MAX_FRONTEND_SERIES_ROWS
+          isTimeX && f.row_count > pixelCap
             ? selectSeriesIndices(
                 f.row_count,
                 (vi, ri) => toFiniteOrNull(f.cols[visibleCols[vi].ci]?.[ri]),
@@ -700,7 +684,7 @@ export function TimeSeriesPanel({
   ]);
 
   return (
-    <div ref={wrapRef} class={panelCls} style={gridStyle}>
+    <div class={panelCls} style={gridStyle}>
       <PanelHeader
         title={title}
         description={panel.description}
@@ -717,6 +701,7 @@ export function TimeSeriesPanel({
           height={effectiveChartHeight}
           lang={lang}
           onHoverTimeMs={hasTimeX ? onHoverTimeMs : undefined}
+          onResizeWidth={handleChartResizeWidth}
           option={option}
         />
       ) : (

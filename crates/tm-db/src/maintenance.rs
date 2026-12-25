@@ -483,11 +483,11 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
         Option<NaiveDateTime>,
     );
     let mut tx = pool.begin().await?;
-    let rows: Vec<DriveMergeRow> = sqlx::query_as(
+    let mut rows: Vec<DriveMergeRow> = sqlx::query_as(
         "SELECT id, car_id, start_address_id, end_address_id, start_date, end_date
          FROM public.drives
          WHERE id = ANY($1)
-         ORDER BY start_date ASC, id ASC
+         ORDER BY id ASC
          FOR UPDATE",
     )
     .bind(&ids)
@@ -504,6 +504,7 @@ pub async fn merge_drives(pool: &PgPool, drive_ids: &[i32]) -> Result<MergeDrive
     if rows.iter().any(|r| r.1 != car_id) {
         return Err(DbError::Config("drives belong to different cars".to_owned()));
     }
+    rows.sort_by_key(|r| (r.4, r.0));
 
     let primary_id = rows[0].0;
     let first_start_addr = rows.iter().find_map(|r| r.2);

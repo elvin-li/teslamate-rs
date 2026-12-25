@@ -12,6 +12,7 @@ use crate::error::Result;
 use crate::telemetry_gate::{PARKED_HEARTBEAT_SECS, ParkedPositionGate};
 
 pub const MAX_QUEUE_CAPACITY: usize = 2048;
+pub const MAX_EMERGENCY_QUEUE_CAPACITY: usize = 8192;
 pub const FLUSH_THRESHOLD_ROWS: usize = 15;
 pub const FLUSH_MAX_AGE: Duration = Duration::from_secs(5);
 
@@ -201,14 +202,27 @@ impl PositionBatcher {
         }
 
         let now = Instant::now();
-        if self.queue.len() >= MAX_QUEUE_CAPACITY {
-            self.flush().await?;
+        let mut cap_flush_err = None;
+        if self.queue.len() >= MAX_QUEUE_CAPACITY
+            && let Err(e) = self.flush().await
+        {
+            cap_flush_err = Some(e);
+            if self.queue.len() >= MAX_EMERGENCY_QUEUE_CAPACITY {
+                self.queue.pop_front();
+                warn!(
+                    emergency_cap = MAX_EMERGENCY_QUEUE_CAPACITY,
+                    "PositionBatcher emergency cap reached during extended DB outage; evicted oldest point"
+                );
+            }
         }
         if self.queue.is_empty() {
             self.first_enqueued_at = Some(now);
         }
         self.queue.push_back(pos);
 
+        if let Some(e) = cap_flush_err {
+            return Err(e);
+        }
         if self.should_flush(now) {
             self.flush().await
         } else {
@@ -478,6 +492,7 @@ impl PositionBatcher {
 
         let mut ordered_bounds: Vec<(i32, (i32, i32))> = drive_bounds.into_iter().collect();
         ordered_bounds.sort_unstable_by_key(|(did, _)| *did);
+        let mut touched_drives = Vec::new();
         for (did, (first_id, last_id)) in ordered_bounds {
             let should_update = drive_last_touched
                 .get(&did)
@@ -496,11 +511,14 @@ impl PositionBatcher {
                 .bind(last_id)
                 .execute(&mut *tx)
                 .await?;
-                drive_last_touched.insert(did, now);
+                touched_drives.push(did);
             }
         }
 
         tx.commit().await?;
+        for did in touched_drives {
+            drive_last_touched.insert(did, now);
+        }
         tx_count.fetch_add(1, Ordering::Relaxed);
         flushed_rows.fetch_add(n as u64, Ordering::Relaxed);
         debug!(rows = n, "flushed positions micro-batch via UNNEST");

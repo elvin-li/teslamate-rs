@@ -565,8 +565,9 @@ export function App() {
         }
       };
       cur.onclose = () => {
+        if (ws !== cur) return;
+        ws = null;
         setWsConnected(false);
-        if (ws === cur) ws = null;
         if (!closed) {
           const baseMs = Math.min(30000, 2000 * Math.pow(2, Math.min(retryAttempt, 4)));
           const jitterMs = Math.floor(Math.random() * 800);
@@ -594,6 +595,7 @@ export function App() {
       if (ws) {
         ws.onopen = null;
         ws.onmessage = null;
+        ws.onerror = null;
         ws.onclose = null;
         ws.close();
         ws = null;

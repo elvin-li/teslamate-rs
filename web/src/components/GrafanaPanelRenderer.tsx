@@ -1,3 +1,4 @@
+import { memo } from 'preact/compat';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import {
   applyGrafanaTransformations,
@@ -48,10 +49,11 @@ function useIsMobileViewport(): boolean {
   return isMobile;
 }
 
-export function GrafanaPanelRenderer({
+export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
   panel,
   result,
   allPanelResults,
+  precomputed,
   settings,
   vars,
   varTexts = {},
@@ -95,7 +97,6 @@ export function GrafanaPanelRenderer({
         ? allPanelResults?.[String(result.shared_from_panel_id)]?.error
         : null;
     const failedFrames = rawFrames.filter((f) => Boolean(f.error));
-    const okFrames = rawFrames.filter((f) => !f.error);
     const parts: string[] = [];
     if (result?.error) parts.push(result.error);
     else if (sharedErr) parts.push(sharedErr);
@@ -105,18 +106,26 @@ export function GrafanaPanelRenderer({
     const uniqueParts = Array.from(new Set(parts));
     const errText = uniqueParts.length > 0 ? uniqueParts.join('; ') : null;
     const refs = failedFrames.map((f) => f.ref_id).filter(Boolean);
-    const transformed = applyGrafanaTransformations(okFrames, panel.transformations, vars, varTexts);
+    const transformed =
+      precomputed ||
+      applyGrafanaTransformations(
+        rawFrames.filter((f) => !f.error),
+        panel.transformations,
+        vars,
+        varTexts
+      );
     return {
       ...transformed,
       combinedError: errText,
       partialError: errText,
       partialRefs: refs,
     };
-  }, [result, allPanelResults, panel.transformations, vars, varTexts]);
+  }, [result, allPanelResults, precomputed, panel.transformations, vars, varTexts]);
 
+  const isLight = !theme.isDark;
   const colConfigs = useMemo(
-    () => table.columns.map((c) => resolveFieldConfig(panel, c, vars, dynamicConfig, varTexts)),
-    [panel, table.columns, vars, varTexts, dynamicConfig]
+    () => table.columns.map((c) => resolveFieldConfig(panel, c, vars, dynamicConfig, varTexts, isLight)),
+    [panel, table.columns, vars, varTexts, dynamicConfig, isLight]
   );
 
   const rawTitle = replaceTitleVars(panel.title || '', vars, varTexts);
@@ -702,4 +711,4 @@ export function GrafanaPanelRenderer({
       onOpenGeofenceLink={onOpenGeofenceLink}
     />
   );
-}
+});

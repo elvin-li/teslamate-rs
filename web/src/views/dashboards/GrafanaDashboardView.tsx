@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   api,
   apiUrl,
@@ -19,7 +19,12 @@ import {
 import { Lang, t, translateGrafanaLabel, translateGrafanaOption } from '../../lib/i18n';
 import { GrafanaPanelRenderer } from '../../components/GrafanaPanelRenderer';
 import { preloadEChart } from '../../components/LazyEChart';
-import { MobileSpan, resolvePanelFrames, selectTargetColumns } from '../../components/grafana/utils';
+import {
+  MobileSpan,
+  PrecomputedPanelTransform,
+  resolvePanelFrames,
+  selectTargetColumns,
+} from '../../components/grafana/utils';
 
 const EMPTY_VAR_TEXTS: Record<string, string> = {};
 
@@ -57,23 +62,48 @@ interface Props {
   onOpenGeofenceLink?: (href: string) => void;
 }
 
-function parseRangeBoundMs(raw: string, endOfDay: boolean): number | undefined {
+function parseLocalBoundDate(raw: string, endOfDay: boolean): Date | null {
   const s = raw.trim();
-  if (!s) return undefined;
+  if (!s) return null;
   if (/^\d{10,13}$/.test(s)) {
     const n = Number(s);
-    return s.length <= 10 ? n * 1000 : n;
+    const d = new Date(s.length <= 10 ? n * 1000 : n);
+    return Number.isFinite(d.getTime()) ? d : null;
   }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
-    const dt = new Date(`${s}T${endOfDay ? '23:59:59.999' : '00:00:00'}`);
-    return Number.isFinite(dt.getTime()) ? dt.getTime() : undefined;
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (dateOnly) {
+    const d = new Date(
+      Number(dateOnly[1]),
+      Number(dateOnly[2]) - 1,
+      Number(dateOnly[3]),
+      endOfDay ? 23 : 0,
+      endOfDay ? 59 : 0,
+      endOfDay ? 59 : 0,
+      endOfDay ? 999 : 0
+    );
+    return Number.isFinite(d.getTime()) ? d : null;
   }
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) {
-    const dt = new Date(endOfDay ? `${s}:59.999` : `${s}:00`);
-    return Number.isFinite(dt.getTime()) ? dt.getTime() : undefined;
+  const naiveDt = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+  if (naiveDt) {
+    const hasSec = naiveDt[6] != null;
+    const d = new Date(
+      Number(naiveDt[1]),
+      Number(naiveDt[2]) - 1,
+      Number(naiveDt[3]),
+      Number(naiveDt[4]),
+      Number(naiveDt[5]),
+      hasSec ? Number(naiveDt[6]) : endOfDay ? 59 : 0,
+      !hasSec && endOfDay ? 999 : 0
+    );
+    return Number.isFinite(d.getTime()) ? d : null;
   }
   const dt = new Date(s);
-  return Number.isFinite(dt.getTime()) ? dt.getTime() : undefined;
+  return Number.isFinite(dt.getTime()) ? dt : null;
+}
+
+function parseRangeBoundMs(raw: string, endOfDay: boolean): number | undefined {
+  const dt = parseLocalBoundDate(raw, endOfDay);
+  return dt ? dt.getTime() : undefined;
 }
 
 function resolveRangeMs(tr: TimeRangeQuery, defaultFrom: string): { from_ms?: number; to_ms?: number } {
@@ -116,16 +146,9 @@ function resolveRangeMs(tr: TimeRangeQuery, defaultFrom: string): { from_ms?: nu
 function fmtUtcIsoBound(raw: string | undefined, endOfDay: boolean): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    const d = new Date(`${trimmed}T${endOfDay ? '23:59:59.999' : '00:00:00'}`);
-    return Number.isFinite(d.getTime()) ? d.toISOString() : trimmed;
-  }
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(trimmed)) {
-    const suffix = trimmed.length === 16 ? (endOfDay ? ':59.999' : ':00') : '';
-    const d = new Date(`${trimmed}${suffix}`);
-    return Number.isFinite(d.getTime()) ? d.toISOString() : trimmed;
-  }
-  return trimmed;
+  if (!trimmed) return undefined;
+  const d = parseLocalBoundDate(trimmed, endOfDay);
+  return d ? d.toISOString() : trimmed;
 }
 
 function fmtLocalPickerDate(raw?: string | null): string {
@@ -215,6 +238,7 @@ type MobileTier = 'full' | 'half' | 'third-eligible';
 function classifyMobilePanel(
   panel: NormalizedPanel,
   allResults: Record<string, PanelQueryResult> | undefined,
+  precomputedMap: Map<number, PrecomputedPanelTransform>,
   vars: Record<string, string>,
   varTexts: Record<string, string>
 ): { tier: MobileTier; hasSpark: boolean } {
@@ -225,10 +249,9 @@ function classifyMobilePanel(
   }
   if (panel.panel_type === 'bargauge') {
     const disp = String(panel.field_config?.defaults?.displayName || '');
-    const res = allResults?.[String(panel.id)];
-    const frames = resolvePanelFrames(res, allResults);
-    if (frames.length > 0) {
-      const { table } = applyGrafanaTransformations(frames, panel.transformations, vars, varTexts);
+    const pre = precomputedMap.get(panel.id);
+    if (pre && (pre.table.columns.length > 0 || pre.dataFrames.length > 0)) {
+      const { table } = pre;
       const hasLabelRows = table.columns.some((c) => c.kind === 'string') && table.rows.length > 1;
       const numCols = table.columns.filter((c) => c.kind === 'number').length;
       return { tier: !hasLabelRows && numCols <= 1 && h <= 3 ? 'half' : 'full', hasSpark: false };
@@ -248,11 +271,12 @@ function classifyMobilePanel(
   const unit = String(panel.field_config?.defaults?.unit || '');
   const ori = panel.options?.orientation || 'auto';
   const gm = panel.options?.graphMode || 'none';
+  const pre = precomputedMap.get(panel.id);
   const res = allResults?.[String(panel.id)];
   const frames = resolvePanelFrames(res, allResults);
 
-  if (frames.length > 0) {
-    const { table, dynamicConfig } = applyGrafanaTransformations(frames, panel.transformations, vars, varTexts);
+  if (frames.length > 0 && pre) {
+    const { table, dynamicConfig } = pre;
     const colConfigs = table.columns.map((c) => resolveFieldConfig(panel, c, vars, dynamicConfig, varTexts));
     const colIndices = selectTargetColumns(table.columns, colConfigs, panel.options?.reduceOptions?.fields).filter(
       (idx) => {
@@ -321,13 +345,14 @@ function classifyMobilePanel(
 function packMobileSpans(
   panels: NormalizedPanel[],
   allResults: Record<string, PanelQueryResult> | undefined,
+  precomputedMap: Map<number, PrecomputedPanelTransform>,
   vars: Record<string, string>,
   varTexts: Record<string, string>
 ): Map<number, MobileSpan> {
   const out = new Map<number, MobileSpan>();
   const cls = panels.map((p) => ({
     p,
-    ...classifyMobilePanel(p, allResults, vars, varTexts),
+    ...classifyMobilePanel(p, allResults, precomputedMap, vars, varTexts),
   }));
 
   let i = 0;
@@ -397,6 +422,9 @@ export function GrafanaDashboardView({
   const [detailNonce, setDetailNonce] = useState(0);
   const [loadedDetailKey, setLoadedDetailKey] = useState<string>('');
   const lastSingleDriveIdRef = useRef<string>('');
+  const initialVarsRef = useRef(initialVars);
+  initialVarsRef.current = initialVars;
+  const handleRetryQuery = useCallback(() => setQueryNonce((n) => n + 1), []);
   const detailLoaded = !isDetailDash || loadedDetailKey === curDetailKey;
 
   useEffect(() => {
@@ -437,8 +465,9 @@ export function GrafanaDashboardView({
             initVars[tv.name] = tv.current;
           }
         }
-        if (initialVars) {
-          for (const [k, v] of Object.entries(initialVars)) {
+        const curInit = initialVarsRef.current;
+        if (curInit) {
+          for (const [k, v] of Object.entries(curInit)) {
             if (k !== 'car_id' && v != null && v !== '') initVars[k] = v;
           }
         }
@@ -463,8 +492,9 @@ export function GrafanaDashboardView({
   useEffect(() => {
     if (prevInitialVarsKeyRef.current === initialVarsKey) return;
     prevInitialVarsKeyRef.current = initialVarsKey;
-    if (!initialVars) return;
-    const cleaned = stripCarId(initialVars);
+    const curInit = initialVarsRef.current;
+    if (!curInit) return;
+    const cleaned = stripCarId(curInit);
     setVars((prev) => ({ ...prev, ...cleaned }));
   }, [initialVarsKey]);
 
@@ -534,7 +564,7 @@ export function GrafanaDashboardView({
         setDetailOptions(items);
         setVars((prev) => {
           const next = { ...prev };
-          const wanted = next[varKey] || initialVars?.[varKey];
+          const wanted = next[varKey] || initialVarsRef.current?.[varKey];
           if (isDriveDetail && wanted === 'all') {
             next[varKey] = 'all';
           } else if (items.length > 0) {
@@ -689,6 +719,29 @@ export function GrafanaDashboardView({
     }));
   }, [dash, collapsedRows]);
 
+  const precomputedByPanelId = useMemo(() => {
+    const map = new Map<number, PrecomputedPanelTransform>();
+    const panelResults = activeQres?.panels;
+    if (!panelResults) return map;
+    const activeVars = activeQres?.resolved_vars || mergedVars;
+    const activeVarTexts = activeQres?.resolved_var_texts || EMPTY_VAR_TEXTS;
+    for (const sec of sections) {
+      if (sec.collapsed || !sec.panels.length) continue;
+      for (const { panel } of sec.panels) {
+        if (panel.panel_type === 'text' || panel.panel_type === 'dashlist') continue;
+        const res = panelResults[String(panel.id)];
+        const rawFrames = resolvePanelFrames(res, panelResults);
+        if (!rawFrames.length) continue;
+        const okFrames = rawFrames.filter((f) => !f.error);
+        map.set(
+          panel.id,
+          applyGrafanaTransformations(okFrames, panel.transformations, activeVars, activeVarTexts)
+        );
+      }
+    }
+    return map;
+  }, [sections, activeQres?.panels, activeQres?.resolved_vars, activeQres?.resolved_var_texts, mergedVars]);
+
   const mobSpanById = useMemo(() => {
     const m = new Map<number, MobileSpan>();
     const activeVars = activeQres?.resolved_vars || mergedVars;
@@ -698,13 +751,14 @@ export function GrafanaDashboardView({
       const packed = packMobileSpans(
         sec.panels.map((x) => x.panel),
         activeQres?.panels,
+        precomputedByPanelId,
         activeVars,
         activeVarTexts
       );
       packed.forEach((v, k) => m.set(k, v));
     }
     return m;
-  }, [sections, activeQres?.panels, activeQres?.resolved_vars, activeQres?.resolved_var_texts, mergedVars]);
+  }, [sections, activeQres?.panels, precomputedByPanelId, activeQres?.resolved_vars, activeQres?.resolved_var_texts, mergedVars]);
 
   const isCsvDash = uid === 'Y8upc6ZRk' || uid === 'TSmNYvRRk';
   const { csvHref, csvRangeLabel } = useMemo(() => {
@@ -1162,6 +1216,7 @@ export function GrafanaDashboardView({
                       panel={panel}
                       result={activeQres?.panels[String(panel.id)]}
                       allPanelResults={activeQres?.panels}
+                      precomputed={precomputedByPanelId.get(panel.id)}
                       settings={settings}
                       vars={activeQres?.resolved_vars || mergedVars}
                       varTexts={activeQres?.resolved_var_texts || EMPTY_VAR_TEXTS}
@@ -1173,7 +1228,7 @@ export function GrafanaDashboardView({
                       mobSpan={mobSpanById.get(panel.id) ?? 'full'}
                       querying={isPendingQuery}
                       queryErr={err}
-                      onRetry={() => setQueryNonce((n) => n + 1)}
+                      onRetry={handleRetryQuery}
                       onOpenDrive={onOpenDrive}
                       onOpenCharge={onOpenCharge}
                       onOpenDashboard={onOpenDashboard}

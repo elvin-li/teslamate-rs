@@ -84,7 +84,7 @@ impl AppState {
             .map(|d| d.join(format!(".rotated_token_acct_{account_id}.enc")))
     }
 
-    fn write_emergency_journal(
+    async fn write_emergency_journal(
         &self,
         vault: &Vault,
         entry: &EmergencyTokenJournal,
@@ -92,47 +92,58 @@ impl AppState {
         let path = self
             .emergency_journal_path(entry.account_id)
             .ok_or_else(|| "neither BACKUP_DIR nor IMPORT_DIR configured for emergency journal".to_owned())?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let json = serde_json::to_string(entry).map_err(|e| e.to_string())?;
         let enc = vault.encrypt(&json).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("enc.tmp");
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|e| e.to_string())?;
-            f.write_all(&enc).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(&tmp, &enc).map_err(|e| e.to_string())?;
-        }
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-        Ok(path)
+        tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let tmp = path.with_extension("enc.tmp");
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .map_err(|e| e.to_string())?;
+                f.write_all(&enc).map_err(|e| e.to_string())?;
+                f.sync_all().map_err(|e| e.to_string())?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::write(&tmp, &enc).map_err(|e| e.to_string())?;
+            }
+            fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+            Ok(path)
+        })
+        .await
+        .map_err(|e| format!("emergency journal task join error: {e}"))?
     }
 
     pub(crate) fn remove_emergency_journal(&self, account_id: i32) {
         if let Some(jpath) = self.emergency_journal_path(account_id) {
-            let _ = fs::remove_file(jpath);
+            tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_file(jpath);
+            });
         }
     }
 
     async fn try_replay_emergency_journal_unlocked(&self, account_id: i32) -> Option<CachedTokenPair> {
         let vault = self.vault.as_ref()?;
         let path = self.emergency_journal_path(account_id)?;
-        if !path.is_file() {
-            return None;
-        }
-        let raw = fs::read(&path).ok()?;
+        let p_read = path.clone();
+        let raw = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+            if !p_read.is_file() {
+                return None;
+            }
+            fs::read(&p_read).ok()
+        })
+        .await
+        .ok()??;
         let json_str = vault.decrypt(&raw).ok()?;
         let entry: EmergencyTokenJournal = serde_json::from_str(&json_str).ok()?;
         // Verify account still exists, is enabled, and DB row is not newer before replaying!
@@ -426,7 +437,7 @@ impl AppState {
                 refresh: refreshed.refresh_token,
                 saved_at_unix: now,
             };
-            match self.write_emergency_journal(vault, &journal) {
+            match self.write_emergency_journal(vault, &journal).await {
                 Ok(path) => {
                     error!(
                         account_id,

@@ -575,10 +575,36 @@ export function preloadOsmMap() {
 }
 
 export function OsmMap(props: OsmMapProps) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [nearView, setNearView] = useState(
+    () => Boolean(cachedOsmMap) || typeof IntersectionObserver === 'undefined'
+  );
   const [Comp, setComp] = useState<ComponentType<OsmMapProps> | null>(() => cachedOsmMap);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
+
   useEffect(() => {
+    if (nearView) return;
+    const el = boxRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setNearView(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setNearView(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: '100% 0px' }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [nearView]);
+
+  useEffect(() => {
+    if (!nearView || Comp) return;
     let alive = true;
     setFailed(false);
     loadOsmMap()
@@ -591,16 +617,18 @@ export function OsmMap(props: OsmMapProps) {
     return () => {
       alive = false;
     };
-  }, [attempt]);
+  }, [nearView, Comp, attempt]);
+
+  const boxStyle = props.fillParent
+    ? { minHeight: `${props.height ?? 175}px`, height: '100%', flex: 1 }
+    : { height: `${props.height ?? 175}px`, flex: 1 };
+
   if (failed) {
     return (
       <div
+        ref={boxRef}
         class="tm-osm-map-wrap is-flex is-align-items-center is-justify-content-center"
-        style={
-          props.fillParent
-            ? { minHeight: `${props.height ?? 175}px`, height: '100%', flex: 1 }
-            : { height: `${props.height ?? 175}px`, flex: 1 }
-        }
+        style={boxStyle}
       >
         <button
           type="button"
@@ -612,17 +640,8 @@ export function OsmMap(props: OsmMapProps) {
       </div>
     );
   }
-  if (!Comp) {
-    return (
-      <div
-        class="tm-osm-map-wrap"
-        style={
-          props.fillParent
-            ? { minHeight: `${props.height ?? 175}px`, height: '100%', flex: 1 }
-            : { height: `${props.height ?? 175}px`, flex: 1 }
-        }
-      />
-    );
+  if (!Comp || !nearView) {
+    return <div ref={boxRef} class="tm-osm-map-wrap" style={boxStyle} />;
   }
   return <Comp {...props} />;
 }

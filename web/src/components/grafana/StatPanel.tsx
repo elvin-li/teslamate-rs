@@ -1,4 +1,4 @@
-import { useId } from 'preact/hooks';
+import { useId, useMemo } from 'preact/hooks';
 import {
   applyValueMappings,
   formatGrafanaValue,
@@ -127,55 +127,58 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
   const reduceFieldsPat: string | undefined = panel.options?.reduceOptions?.fields;
   const hasExplicitPat = Boolean(reduceFieldsPat && reduceFieldsPat !== '' && reduceFieldsPat !== '/.*/');
 
-  const colIndices = selectTargetColumns(table.columns, colConfigs, reduceFieldsPat).filter(
-    (idx) => {
-      const col = table.columns[idx];
-      if (!col || col.kind !== 'time') return true;
-      const fc = colConfigs[idx];
-      return (
-        table.columns.length === 1 ||
-        hasExplicitPat ||
-        fc?.unit === 'dateTimeAsLocal' ||
-        Boolean(fc?.unit && fc.unit.startsWith('time:'))
-      );
-    }
-  );
-  const timeIdx = table.columns.findIndex((c) => c.kind === 'time');
-  const showArea = panel.options?.graphMode === 'area' && timeIdx >= 0 && table.rows.length > 1;
+  const isLight = !theme.isDark;
+  const items = useMemo(() => {
+    const colIndices = selectTargetColumns(table.columns, colConfigs, reduceFieldsPat).filter(
+      (idx) => {
+        const col = table.columns[idx];
+        if (!col || col.kind !== 'time') return true;
+        const fc = colConfigs[idx];
+        return (
+          table.columns.length === 1 ||
+          hasExplicitPat ||
+          fc?.unit === 'dateTimeAsLocal' ||
+          Boolean(fc?.unit && fc.unit.startsWith('time:'))
+        );
+      }
+    );
+    const timeIdx = table.columns.findIndex((c) => c.kind === 'time');
+    const showArea = panel.options?.graphMode === 'area' && timeIdx >= 0 && table.rows.length > 1;
 
-  const items = colIndices.map((idx) => {
-    const col = table.columns[idx];
-    const fc = colConfigs[idx];
-    const rawVal = reduceColumnValues(table.rows, idx, calc);
-    const inferredUnit = fc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
-    const formatted =
-      rawVal == null || rawVal === ''
-        ? fc.noValue || formatGrafanaValue(null, inferredUnit, fc.decimals, settings, fc.mappings, lang)
-        : formatGrafanaValue(rawVal, inferredUnit, fc.decimals, settings, fc.mappings, lang);
-    const display = trimTrailingComma(translateGrafanaLabel(lang, formatted));
-    const label = stripTrailingColon(resolveColLabel(fc, col.name, lang));
-    const mapped = applyValueMappings(rawVal, fc.mappings);
-    const semanticThreshold = fc.thresholds
-      ? resolveSemanticThresholdColor(rawVal, fc.thresholds)
-      : resolveSemanticThresholdColor(rawVal, panel.field_config);
-    const isNegativeDelta =
-      rawVal != null && Number(rawVal) < 0 && /diff|lost|loss|变化|衰减/i.test(`${label} ${col.name}`);
-    const colColor =
-      mapped?.color ||
-      semanticThreshold ||
-      (isNegativeDelta ? (theme.isDark ? '#fbbf24' : '#d97706') : undefined);
-    const sparkPoints: [number, number][] = showArea
-      ? table.rows
-          .map((r, rIdx) => {
-            const xv = r[timeIdx] != null ? Number(r[timeIdx]) : rIdx;
-            const yv = r[idx] != null ? Number(r[idx]) : NaN;
-            return Number.isFinite(xv) && Number.isFinite(yv) ? ([xv, yv] as [number, number]) : null;
-          })
-          .filter((pt): pt is [number, number] => pt !== null)
-          .sort((a, b) => a[0] - b[0])
-      : [];
-    return { name: label, display, color: colColor, sparkPoints };
-  });
+    return colIndices.map((idx) => {
+      const col = table.columns[idx];
+      const fc = colConfigs[idx];
+      const rawVal = reduceColumnValues(table.rows, idx, calc);
+      const inferredUnit = fc.unit || (col.kind === 'time' ? 'dateTimeAsLocal' : undefined);
+      const formatted =
+        rawVal == null || rawVal === ''
+          ? fc.noValue || formatGrafanaValue(null, inferredUnit, fc.decimals, settings, fc.mappings, lang)
+          : formatGrafanaValue(rawVal, inferredUnit, fc.decimals, settings, fc.mappings, lang);
+      const display = trimTrailingComma(translateGrafanaLabel(lang, formatted));
+      const label = stripTrailingColon(resolveColLabel(fc, col.name, lang));
+      const mapped = applyValueMappings(rawVal, fc.mappings, isLight);
+      const semanticThreshold = fc.thresholds
+        ? resolveSemanticThresholdColor(rawVal, fc.thresholds, isLight)
+        : resolveSemanticThresholdColor(rawVal, panel.field_config, isLight);
+      const isNegativeDelta =
+        rawVal != null && Number(rawVal) < 0 && /diff|lost|loss|变化|衰减/i.test(`${label} ${col.name}`);
+      const colColor =
+        mapped?.color ||
+        semanticThreshold ||
+        (isNegativeDelta ? (theme.isDark ? '#fbbf24' : '#d97706') : undefined);
+      const sparkPoints: [number, number][] = showArea
+        ? table.rows
+            .map((r, rIdx) => {
+              const xv = r[timeIdx] != null ? Number(r[timeIdx]) : rIdx;
+              const yv = r[idx] != null ? Number(r[idx]) : NaN;
+              return Number.isFinite(xv) && Number.isFinite(yv) ? ([xv, yv] as [number, number]) : null;
+            })
+            .filter((pt): pt is [number, number] => pt !== null)
+            .sort((a, b) => a[0] - b[0])
+        : [];
+      return { name: label, display, color: colColor, sparkPoints };
+    });
+  }, [table, colConfigs, reduceFieldsPat, hasExplicitPat, panel, calc, settings, lang, isLight, theme.isDark]);
 
   const showLabels = items.length > 1 || !title;
   const useHorizontalRows =
