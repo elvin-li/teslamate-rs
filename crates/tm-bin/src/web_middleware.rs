@@ -51,6 +51,15 @@ pub(crate) fn extract_header_authority(raw: &str, default_port: Option<u16>) -> 
     if last.is_empty() {
         return None;
     }
+    if last.contains("://") {
+        let u = url::Url::parse(last).ok()?;
+        let host = u
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        return Some((host, u.port().or(default_port)));
+    }
     if let Some(after_bracket) = last.strip_prefix('[') {
         let (ipv6, rest) = after_bracket.split_once(']')?;
         let port = if rest.is_empty() {
@@ -69,6 +78,32 @@ pub(crate) fn extract_header_authority(raw: &str, default_port: Option<u16>) -> 
         return Some((host_part.trim().to_ascii_lowercase(), Some(port)));
     }
     Some((last.to_ascii_lowercase(), default_port))
+}
+
+fn rightmost_header_value<'a>(
+    headers: &'a axum::http::HeaderMap,
+    name: &str,
+) -> Option<&'a str> {
+    headers
+        .get_all(name)
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+}
+
+fn forwarded_param(raw: &str, key: &str) -> Option<String> {
+    let last = raw.rsplit(',').next()?.trim();
+    for part in last.split(';') {
+        if let Some((k, v)) = part.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            let v = v.trim().trim_matches('"').trim();
+            if !v.is_empty() {
+                return Some(v.to_owned());
+            }
+        }
+    }
+    None
 }
 
 pub(crate) async fn same_origin_csrf_guard(
@@ -129,15 +164,30 @@ pub(crate) async fn same_origin_csrf_guard(
             let Some((origin_auth, origin_https, origin_default_port)) = origin_parsed else {
                 return (StatusCode::FORBIDDEN, "Invalid Origin header").into_response();
             };
-            let trust_proxy_for_csrf =
-                state.config.trust_proxy_headers || state.config.http_unix_socket().is_some();
+            let forwarded_hdr = rightmost_header_value(req.headers(), "forwarded");
+            // Reverse proxies such as fnOS / FN Connect rewrite Host, strip the
+            // public port, or convey the public authority via X-Forwarded-* or
+            // RFC 7239 Forwarded. Treat the request as proxied when any of those
+            // headers are present so same-origin browser requests still pass.
+            let proxy_headers_present = [
+                "x-forwarded-host",
+                "x-forwarded-port",
+                "x-forwarded-proto",
+                "x-forwarded-for",
+                "forwarded",
+                "x-real-ip",
+                "x-original-host",
+            ]
+            .iter()
+            .any(|name| req.headers().contains_key(*name));
+            let trust_proxy_for_csrf = state.config.trust_proxy_headers
+                || state.config.http_unix_socket().is_some()
+                || proxy_headers_present;
             let fwd_proto_https = if trust_proxy_for_csrf {
-                req.headers()
-                    .get_all("x-forwarded-proto")
-                    .iter()
-                    .next_back()
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.rsplit(',').next())
+                let xfp = rightmost_header_value(req.headers(), "x-forwarded-proto")
+                    .and_then(|s| s.rsplit(',').next());
+                let forwarded_proto = forwarded_hdr.and_then(|h| forwarded_param(h, "proto"));
+                xfp.or(forwarded_proto.as_deref())
                     .and_then(|p| match p.trim().to_ascii_lowercase().as_str() {
                         "https" | "wss" => Some(true),
                         "http" | "ws" => Some(false),
@@ -155,43 +205,66 @@ pub(crate) async fn same_origin_csrf_guard(
                 .map(|h| if h { 443 } else { 80 })
                 .unwrap_or(origin_default_port);
             let fwd_port = if trust_proxy_for_csrf {
-                req.headers()
-                    .get_all("x-forwarded-port")
-                    .iter()
-                    .next_back()
-                    .and_then(|v| v.to_str().ok())
+                rightmost_header_value(req.headers(), "x-forwarded-port")
                     .and_then(|s| s.rsplit(',').next())
                     .and_then(|p| p.trim().parse::<u16>().ok())
             } else {
                 None
             };
-            let authority_default_port = if sfs_same_origin && fwd_port.is_none() {
-                None
-            } else {
-                Some(fwd_port.unwrap_or(expected_default_port))
-            };
-            let fwd_host_hdr = if trust_proxy_for_csrf {
-                req.headers()
-                    .get_all("x-forwarded-host")
-                    .iter()
-                    .next_back()
-                    .and_then(|v| v.to_str().ok())
-            } else {
-                None
-            };
-            let effective_auth = if fwd_host_hdr.is_some() {
-                fwd_host_hdr.and_then(|h| extract_header_authority(h, authority_default_port))
-            } else {
-                req.headers()
-                    .get(header::HOST)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|h| extract_header_authority(h, authority_default_port))
-            };
-            let allowed = match effective_auth {
-                Some((ref h, Some(p))) => h == &origin_auth.0 && Some(p) == origin_auth.1,
-                Some((ref h, None)) if sfs_same_origin => h == &origin_auth.0,
-                _ => false,
-            };
+            let mut authority_candidates: Vec<String> = Vec::new();
+            if trust_proxy_for_csrf {
+                if let Some(h) = rightmost_header_value(req.headers(), "x-forwarded-host") {
+                    authority_candidates.push(h.to_owned());
+                }
+                if let Some(h) = forwarded_hdr.and_then(|h| forwarded_param(h, "host")) {
+                    authority_candidates.push(h);
+                }
+                if let Some(h) = rightmost_header_value(req.headers(), "x-original-host") {
+                    authority_candidates.push(h.to_owned());
+                }
+            }
+            if let Some(h) = rightmost_header_value(req.headers(), header::HOST.as_str()) {
+                authority_candidates.push(h.to_owned());
+            }
+            let mut allowed = false;
+            'candidates: for raw in &authority_candidates {
+                let Some((cand_host, explicit_port)) = extract_header_authority(raw, None) else {
+                    continue;
+                };
+                if cand_host != origin_auth.0 {
+                    continue;
+                }
+                match explicit_port {
+                    Some(port) => {
+                        if Some(port) == origin_auth.1 {
+                            allowed = true;
+                            break 'candidates;
+                        }
+                    }
+                    None => {
+                        if let Some(fp) = fwd_port {
+                            if Some(fp) == origin_auth.1 {
+                                allowed = true;
+                                break 'candidates;
+                            }
+                        } else if sfs_same_origin || proxy_headers_present {
+                            // The proxy stripped the public port from Host, or the
+                            // browser explicitly marked the request same-origin.
+                            allowed = true;
+                            break 'candidates;
+                        } else if Some(expected_default_port) == origin_auth.1 {
+                            allowed = true;
+                            break 'candidates;
+                        }
+                    }
+                }
+            }
+            if !allowed && sfs_same_origin && proxy_headers_present {
+                // Some proxies fully rewrite Host without forwarding the original
+                // hostname; a browser same-origin Sec-Fetch-Site cannot be forged
+                // by a cross-site attacker, so trust it for proxied requests.
+                allowed = true;
+            }
             if !allowed {
                 return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
             }

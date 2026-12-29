@@ -2203,6 +2203,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn csrf_guard_honors_fn_reverse_proxy_forwarded_headers() {
+        // trust_proxy_headers defaults to false; proxied requests must still work.
+        let app = make_test_router_with_opts(None, false);
+
+        // fnOS / FN Connect style: Host rewritten to upstream, public authority in X-Forwarded-*
+        let ok_rewritten_host = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "127.0.0.1:4000")
+            .header("x-forwarded-host", "192.0.2.10:5666")
+            .header("x-forwarded-proto", "http")
+            .header("x-real-ip", "198.51.100.20")
+            .header(header::ORIGIN, "http://192.0.2.10:5666")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(ok_rewritten_host).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // fnOS fingerprint: both Host and X-Forwarded-Host have the public port stripped.
+        let ok_stripped_port = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "192.0.2.10")
+            .header("x-forwarded-host", "192.0.2.10")
+            .header("x-forwarded-proto", "http")
+            .header("x-forwarded-for", "198.51.100.20")
+            .header(header::ORIGIN, "http://192.0.2.10:5666")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(ok_stripped_port).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // RFC 7239 Forwarded header is accepted as well.
+        let ok_forwarded = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "teslamate-rs:4000")
+            .header(
+                "forwarded",
+                "for=198.51.100.20;proto=https;host=\"nas.example.com:8443\"",
+            )
+            .header(header::ORIGIN, "https://nas.example.com:8443")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(ok_forwarded).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Host fully rewritten without X-Forwarded-Host: browser's same-origin hint is trusted.
+        let ok_proxy_sfs = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "teslamate-rs:4000")
+            .header("x-forwarded-proto", "https")
+            .header("x-real-ip", "198.51.100.20")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::ORIGIN, "https://nas.example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(ok_proxy_sfs).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Cross-origin requests through the proxy are still rejected.
+        let bad_origin = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "127.0.0.1:4000")
+            .header("x-forwarded-host", "nas.example.com:5666")
+            .header("x-forwarded-proto", "http")
+            .header(header::ORIGIN, "http://evil.example.com:5666")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(bad_origin).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let bad_cross_site = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::HOST, "127.0.0.1:4000")
+            .header("x-forwarded-host", "nas.example.com:5666")
+            .header("sec-fetch-site", "cross-site")
+            .header(header::ORIGIN, "http://evil.example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(bad_cross_site).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
     async fn csrf_guard_handles_sec_fetch_site_same_origin_and_same_site() {
         let app = make_test_router();
 
